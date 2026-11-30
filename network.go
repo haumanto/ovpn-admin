@@ -63,14 +63,21 @@ func initNetworkConfig() error {
 		return fmt.Errorf("--ovpn.server: %w", err)
 	}
 
+	plan, err := computeAddressPlan(v4, v6, strings.TrimSpace(*openvpnPoolRange))
+	if err != nil {
+		return fmt.Errorf("--ovpn.pool-range: %w", err)
+	}
+
 	ovpnNetworkV4 = v4
 	ovpnNetworkV6 = v6
 	ovpnServers = servers
+	currentAddrPlan = plan
 
 	log.Infof("OpenVPN IPv4 network: %s", ovpnNetworkV4)
 	if ovpnNetworkV6.IsValid() {
 		log.Infof("OpenVPN IPv6 network: %s", ovpnNetworkV6)
 	}
+	log.Info(plan.logLine())
 
 	return nil
 }

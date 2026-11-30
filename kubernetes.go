@@ -749,13 +749,24 @@ func (openVPNPKI *OpenVPNPKI) updateCcdOnDisk() error {
 			log.Warnf("updateCcdOnDisk: skipping secret %s with unsafe name label %q", secret.Name, name)
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(*ccdDir, name), ccd, 0644); err != nil {
+		if err := atomicWriteTemp(filepath.Join(*ccdDir, name), ccd, 0644); err != nil {
 			log.Error(err)
 			writeErr = err
 		}
 	}
 
 	return writeErr
+}
+
+// ccdPassAndPublish is one verified pass on the Kubernetes backend: every client secret is listed and written to the
+// ccd directory, and only when that completed without an error is the policy manifest published. A failed listing or
+// a failed write leaves the previous manifest byte for byte as it was, and the error is returned.
+func (openVPNPKI *OpenVPNPKI) ccdPassAndPublish() error {
+	if err := openVPNPKI.updateCcdOnDisk(); err != nil {
+		return fmt.Errorf("ccd pass incomplete, the policy manifest was not published: %w", err)
+	}
+	_, err := publishPolicyManifest(nil)
+	return err
 }
 
 //

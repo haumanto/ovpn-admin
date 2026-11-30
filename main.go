@@ -81,6 +81,7 @@ var (
 	masterSyncToken          = kingpin.Flag("master.sync-token", "master host data sync security token; empty disables the sync (a slave requires it); the example and built-in default values are refused").Default("").Envar("OVPN_MASTER_TOKEN").PlaceHolder("TOKEN").String()
 	openvpnNetwork           = kingpin.Flag("ovpn.network", "IPv4 NETWORK/MASK_PREFIX (or NETWORK/NETMASK) for OpenVPN server").Default("172.16.100.0/24").Envar("OVPN_NETWORK").String()
 	openvpnNetworkIPv6       = kingpin.Flag("ovpn.network.ipv6", "IPv6 NETWORK/PREFIX for OpenVPN server (server-ipv6), e.g. fd00:16:100::/64; empty disables IPv6").Default("").Envar("OVPN_NETWORK_IPV6").String()
+	openvpnPoolRange         = kingpin.Flag("ovpn.pool-range", "automatic address range FIRST-LAST inside --ovpn.network, e.g. 192.168.100.64-192.168.100.254; empty = the first three quarters. Must be set identically for the VPN container (OVPN_POOL_RANGE)").Default("").Envar("OVPN_POOL_RANGE").String()
 	openvpnServer            = kingpin.Flag("ovpn.server", "HOST:PORT:PROTOCOL for OpenVPN server, IPv6 hosts in brackets: [2001:db8::1]:1194:udp; can have multiple values").Default("127.0.0.1:7777:tcp").Envar("OVPN_SERVER").PlaceHolder("HOST:PORT:PROTOCOL").Strings()
 	openvpnServerBehindLB    = kingpin.Flag("ovpn.server.behindLB", "enable if your OpenVPN server is behind Kubernetes Service having the LoadBalancer type").Default("false").Envar("OVPN_LB").Bool()
 	openvpnServiceName       = kingpin.Flag("ovpn.service", "the name of Kubernetes Service having the LoadBalancer type if your OpenVPN server is behind it").Default("openvpn-external").Envar("OVPN_LB_SERVICE").Strings()
@@ -437,8 +438,13 @@ func (oAdmin *OvpnAdmin) userShowCcdHandler(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		status := http.StatusBadRequest
 		var notFound userNotFoundError
-		if errors.As(err, &notFound) {
+		var stateErr ccdStateError
+		switch {
+		case errors.As(err, &notFound):
 			status = http.StatusNotFound
+		case errors.As(err, &stateErr):
+			// the stored settings cannot be read, or hold a damaged list line: never answered as "no list"
+			status = http.StatusServiceUnavailable
 		}
 		http.Error(w, err.Error(), status)
 		return
@@ -470,16 +476,21 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	ccdApplied, applyStatus := oAdmin.modifyCcd(ccd)
+	status, applyStatus := oAdmin.modifyCcdStatus(ccd)
+	ccdApplied := status == http.StatusOK
+	appliedDetail := "client-config-dir entry written"
+	if ccd.AccessList != nil {
+		appliedDetail += fmt.Sprintf(" (access list: %d entries)", len(*ccd.AccessList)) // never the networks
+	}
 	adminAudit.fromRequest(r, auditActUserCcdApply, ccd.User, ccdApplied,
-		auditDetail(ccdApplied, "client-config-dir entry written", applyStatus))
+		auditDetail(ccdApplied, appliedDetail, applyStatus))
 
 	if ccdApplied {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, applyStatus)
 		return
 	} else {
-		http.Error(w, applyStatus, http.StatusUnprocessableEntity)
+		http.Error(w, applyStatus, status)
 	}
 }
 
@@ -633,6 +644,21 @@ func main() {
 		*indexTxtPath = *easyrsaDirPath + "/pki/index.txt"
 	}
 
+	// the policy manifest is published at start (SPEC.md section 1), from a complete pass of the ccd directory. A slave
+	// takes the manifest of its master with the sync and never writes one of its own here. An error is logged and does
+	// not stop the panel: the VPN side then admits nobody until a manifest arrives, which is the intended fail-closed state.
+	if *ccdEnabled && *serverRole != "slave" {
+		var err error
+		if *storageBackend == "kubernetes.secrets" {
+			err = app.ccdPassAndPublish()
+		} else {
+			_, err = publishPolicyManifest(nil)
+		}
+		if err != nil {
+			log.Errorf("policy manifest not published at start: %v", err)
+		}
+	}
+
 	if *authByPassword || *authDataBaseInit {
 		ovpnUserPrepareDb()
 	}
@@ -701,6 +727,7 @@ func main() {
 
 	http.Handle(*listenBaseUrl, http.StripPrefix(strings.TrimRight(*listenBaseUrl, "/"), static))
 	http.HandleFunc(*listenBaseUrl+"api/server/settings", ovpnAdmin.serverSettingsHandler)
+	http.HandleFunc(*listenBaseUrl+"api/address-plan", ovpnAdmin.addressPlanHandler)
 	http.HandleFunc(*listenBaseUrl+"api/users/list", ovpnAdmin.userListHandler)
 	http.HandleFunc(*listenBaseUrl+"api/user/create", ovpnAdmin.userCreateHandler)
 	http.HandleFunc(*listenBaseUrl+"api/user/change-password", ovpnAdmin.userChangePasswordHandler)
@@ -2245,6 +2272,13 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 			if indexErr == nil {
 				if err := fWrite(*indexTxtPath, renderIndexTxt(usersFromIndexTxt)); err != nil {
 					problem("index.txt could not be written", err)
+				} else if *ccdEnabled {
+					// the set of names changed: the manifest drops the deleted user (SPEC.md section 1). The name is not a
+					// current user any more, so the policy-drop guard does not apply to it. When this fails, the old entry
+					// stays and the answer says so.
+					if _, err := publishPolicyManifest(nil); err != nil {
+						problem("the policy manifest could not be published", err)
+					}
 				}
 			}
 			if err := easyrsaGenCrl(); err != nil {
@@ -2520,7 +2554,8 @@ func (id caKeyIdentity) skipsContent(rel string, data []byte) bool {
 }
 
 func archiveCcd() (string, error) {
-	return archiveToTemp(*ccdDir, "ccd-*.tar.gz", nil, nil)
+	// a temporary file of an atomic write that is in flight (`+tmp-`) is not part of the policy
+	return archiveToTemp(*ccdDir, "ccd-*.tar.gz", func(rel string) bool { return strings.HasPrefix(rel, aclTmpPrefix) }, nil)
 }
 
 func archiveToTemp(dir, pattern string, skip func(rel string) bool, skipData func(rel string, data []byte) bool) (string, error) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -36,6 +37,9 @@ type Ccd struct {
 	ClientAddress     string     `json:"ClientAddress"`
 	ClientAddressIPv6 string     `json:"ClientAddressIPv6"`
 	CustomRoutes      []ccdRoute `json:"CustomRoutes"`
+	// AccessList is the per-user allow list (SPEC.md section 1). A pointer, so that a request that leaves the field out
+	// (or sends null) means "leave the list as it is" and `[]` means "remove it". GET always sends an array.
+	AccessList *[]ccdAccessEntry `json:"AccessList,omitempty"`
 }
 
 // ccdTemplateData is passed to ccd.tpl. It embeds Ccd so custom templates
@@ -130,46 +134,228 @@ func removeCcdFile(username string) error {
 	return nil
 }
 
+// ccdStateError: the old state of a user's ccd could not be read, or its list is damaged. The call stops with HTTP 503,
+// writes nothing and queues nothing (SPEC.md section 1, "Reading the old state").
+type ccdStateError struct {
+	user  string
+	cause error
+}
+
+func (e ccdStateError) Error() string {
+	return fmt.Sprintf("Cannot read the current settings of %s. Nothing was changed.", e.user)
+}
+
+func (e ccdStateError) Unwrap() error { return e.cause }
+
+// ccdOldState is the answer of the three-answer read of SPEC.md section 1: present (with its text), absent, or an error
+// (returned as ccdStateError, never as this value). ListErr is set when the file is readable but a list line in it is
+// damaged: that is an error for every save that leaves the list alone, and never "no list".
+type ccdOldState struct {
+	Present bool
+	Text    string
+	Ccd     Ccd
+	List    []ccdAccessEntry
+	ListErr error
+}
+
+// readCcdOldState reads the stored ccd of a user; username must be validated by the caller. On the file backend a file
+// that exists and is not a regular file, or cannot be read, is an error. On Kubernetes an error of the Secret lookup is
+// an error, and a Secret that has no ccd data is absent.
+func readCcdOldState(username string) (ccdOldState, error) {
+	var text string
+	present := false
+	if *storageBackend == "kubernetes.secrets" {
+		if app.KubeClient == nil {
+			return ccdOldState{}, ccdStateError{username, errors.New("kubernetes client is not initialized")}
+		}
+		secrets, err := app.secretsGetByLabels("name=" + username)
+		if err != nil {
+			return ccdOldState{}, ccdStateError{username, err}
+		}
+		switch len(secrets.Items) {
+		case 0:
+		case 1:
+			if data, ok := secrets.Items[0].Data["ccd"]; ok {
+				text, present = string(data), true
+			}
+		default:
+			return ccdOldState{}, ccdStateError{username, fmt.Errorf("found more than one secret named %s", username)}
+		}
+	} else {
+		path := filepath.Join(*ccdDir, username)
+		fi, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return ccdOldState{}, ccdStateError{username, err}
+		case !fi.Mode().IsRegular():
+			return ccdOldState{}, ccdStateError{username, errors.New("not a regular file")}
+		default:
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return ccdOldState{}, ccdStateError{username, err}
+			}
+			text, present = string(data), true
+		}
+	}
+	old := ccdOldState{Present: present, Text: text, Ccd: parseCcdText(username, text)}
+	old.List, old.ListErr = parseCcdAccessList(text)
+	return old, nil
+}
+
 func (oAdmin *OvpnAdmin) getCcd(username string) (Ccd, error) {
 	if err := checkCcdUser(username); err != nil {
 		return Ccd{}, err
 	}
-	return parseCcdText(username, readCcdText(username)), nil
+	old, err := readCcdOldState(username)
+	if err != nil {
+		return Ccd{}, err
+	}
+	if old.ListErr != nil {
+		// a damaged list line is an error, never "no list"
+		log.Errorf("ccd of %s: %v", username, old.ListErr)
+		return Ccd{}, ccdStateError{username, old.ListErr}
+	}
+	out := old.Ccd
+	list := old.List
+	out.AccessList = &list
+	return out, nil
 }
 
 func (oAdmin *OvpnAdmin) modifyCcd(ccd Ccd) (bool, string) {
+	status, msg := oAdmin.modifyCcdStatus(ccd)
+	return status == http.StatusOK, msg
+}
+
+// storedAddrs are the fixed addresses the stored file holds, as addresses (zero Addr for dynamic).
+func storedFixedAddrs(old ccdOldState) []netip.Addr {
+	var out []netip.Addr
+	for _, s := range []string{old.Ccd.ClientAddress, old.Ccd.ClientAddressIPv6} {
+		if isDynamicAddress(s) {
+			continue
+		}
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// modifyCcdStatus applies a ccd and answers with an HTTP status: 200, 422 (the request is refused, nothing changed),
+// or 503 (the old state could not be read, or the policy manifest could not be published).
+func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 	ccdMutex.Lock()
 	defer ccdMutex.Unlock()
 
-	normalized, err := validateCcd(ccd)
+	normalized, old, err := validateCcdFull(ccd)
 	if err != nil {
+		var stateErr ccdStateError
+		if errors.As(err, &stateErr) {
+			log.Errorf("modify ccd for user %q: %v: %v", ccd.User, err, stateErr.cause)
+			return http.StatusServiceUnavailable, err.Error()
+		}
 		log.Debugf("modify ccd for user %q: %s", ccd.User, err)
-		return false, err.Error()
+		return http.StatusUnprocessableEntity, err.Error()
 	}
+
+	// the list after this save: the one in the request, or, when the request leaves it out, the stored one
+	list := old.List
+	if normalized.AccessList != nil {
+		list = *normalized.AccessList
+	}
+	if list == nil {
+		list = []ccdAccessEntry{}
+	}
+	normalized.AccessList = &list
 
 	text, err := renderCcd(normalized)
 	if err != nil {
 		log.Errorf("modifyCcd: render ccd for user %s: %v", normalized.User, err)
-		return false, "failed to render ccd"
+		return http.StatusUnprocessableEntity, "failed to render ccd"
+	}
+	text = appendAccessList(text, list) // by code, after the template, never by the template
+
+	// a policy manifest is published when the policy block changed or the set of files did; a route-only save
+	// changes neither, sends nothing and does not depend on anything else
+	oldBlock, newBlock := policyBlockLines(old.Text), policyBlockLines(text)
+	publish := !old.Present || policyBlockHash(oldBlock) != policyBlockHash(newBlock)
+	if publish {
+		// the manifest is only ever written after a complete pass: look before the file is changed
+		if _, err := readPolicyPass(); err != nil {
+			log.Errorf("modifyCcd: policy pass for %s: %v", normalized.User, err)
+			return http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the ccd files of all users (%v). Nothing was changed.", err)
+		}
 	}
 
 	if *storageBackend == "kubernetes.secrets" {
 		if err := app.secretUpdateCcd(normalized.User, []byte(text)); err != nil {
 			log.Errorf("modifyCcd: %v", err)
-			return false, "failed to write ccd"
+			return http.StatusUnprocessableEntity, "failed to write ccd"
 		}
 	} else {
 		if err := os.MkdirAll(*ccdDir, 0755); err != nil {
 			log.Errorf("modifyCcd: create ccd dir: %v", err)
-			return false, "failed to write ccd"
+			return http.StatusUnprocessableEntity, "failed to write ccd"
 		}
-		if err := fWrite(filepath.Join(*ccdDir, normalized.User), text); err != nil {
-			log.Errorf("modifyCcd: fWrite(): %v", err)
-			return false, "failed to write ccd"
+		// temporary file and rename: a reader (OpenVPN, the hook) never sees a truncated file
+		if err := atomicWriteTemp(filepath.Join(*ccdDir, normalized.User), []byte(text), 0644); err != nil {
+			log.Errorf("modifyCcd: write ccd: %v", err)
+			return http.StatusUnprocessableEntity, "failed to write ccd"
 		}
 	}
 
-	return true, "ccd updated successfully"
+	msg := "ccd updated successfully"
+	if publish {
+		// a block that went from non-empty to empty is what this very call asked for: it built the new file
+		allowDrop := map[string]bool{}
+		if len(oldBlock) > 0 && len(newBlock) == 0 {
+			allowDrop[normalized.User] = true
+		}
+		if _, err := publishPolicyManifest(allowDrop); err != nil {
+			log.Errorf("modifyCcd: publish the policy manifest after the change of %s: %v", normalized.User, err)
+			return http.StatusServiceUnavailable, fmt.Sprintf("Saved, but the policy manifest could not be published: %v. %s will not be admitted by the VPN server until it is.", err, normalized.User)
+		}
+	}
+	if note := unconfirmedAddressNote(normalized, old, len(list) > 0); note != "" {
+		msg += "; " + note
+	}
+	return http.StatusOK, msg
+}
+
+// unconfirmedAddressNote: a new fixed address for a user without a list is accepted against the panel's own plan when the
+// VPN server's plan is not confirmed, and the answer says so (RANGE-SPLIT.md 4.1).
+func unconfirmedAddressNote(saved Ccd, old ccdOldState, hasList bool) string {
+	plan := activeAddressPlan()
+	if plan == nil || hasList {
+		return ""
+	}
+	stored := storedFixedAddrs(old)
+	var fresh []string
+	for _, s := range []string{saved.ClientAddress, saved.ClientAddressIPv6} {
+		if isDynamicAddress(s) {
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		known := false
+		for _, o := range stored {
+			if canonicalAddr(o) == canonicalAddr(a) {
+				known = true
+			}
+		}
+		if !known {
+			fresh = append(fresh, a.String())
+		}
+	}
+	if len(fresh) == 0 {
+		return ""
+	}
+	if st := serverPlanStatus(plan); st.State == planIncomplete {
+		return strings.Join(fresh, ", ") + " not confirmed against the VPN server (" + st.Reason + ")"
+	}
+	return ""
 }
 
 // parseCcdText parses a ccd file. It understands ifconfig-push, ifconfig-ipv6-push,
@@ -254,13 +440,32 @@ func parseCcdPushRoute(line string) (ccdRoute, bool) {
 // validateCcd checks a ccd received from the API and returns its normalized form.
 // Syntax and range checks go first, uniqueness of static addresses is checked last.
 func validateCcd(ccd Ccd) (Ccd, error) {
+	out, _, err := validateCcdFull(ccd)
+	return out, err
+}
+
+// validateCcdFull is validateCcd that also returns the old state it read, for the caller that writes the file. The old
+// state is read once the user name is known to be safe, and an error of that read ends the call before any other check
+// (ccdStateError, HTTP 503).
+func validateCcdFull(ccd Ccd) (Ccd, ccdOldState, error) {
 	if err := validateUsername(ccd.User); err != nil {
-		return Ccd{}, err
+		return Ccd{}, ccdOldState{}, err
 	}
 	if err := checkCcdUser(ccd.User); err != nil {
-		return Ccd{}, err
+		return Ccd{}, ccdOldState{}, err
 	}
+	old, err := readCcdOldState(ccd.User)
+	if err != nil {
+		return Ccd{}, ccdOldState{}, err
+	}
+	out, err := validateCcdAgainst(ccd, old)
+	if err != nil {
+		return Ccd{}, ccdOldState{}, err
+	}
+	return out, old, nil
+}
 
+func validateCcdAgainst(ccd Ccd, old ccdOldState) (Ccd, error) {
 	out := Ccd{User: ccd.User, CustomRoutes: []ccdRoute{}}
 
 	var staticAddrs []netip.Addr
@@ -291,6 +496,39 @@ func validateCcd(ccd Ccd) (Ccd, error) {
 			return Ccd{}, err
 		}
 		out.CustomRoutes = append(out.CustomRoutes, normalized)
+	}
+
+	// the access list: the one in the request, or, when the request leaves it out (absent or null), the stored one.
+	// Validation runs on the whole object, so a stored list holds a user's address in place even for an old client.
+	var listAfter []ccdAccessEntry
+	if ccd.AccessList != nil {
+		list, err := normalizeAccessList(*ccd.AccessList) // V1 to V7
+		if err != nil {
+			return Ccd{}, err
+		}
+		out.AccessList = &list
+		listAfter = list
+	} else {
+		if old.ListErr != nil {
+			// a damaged list line is an error and the save does not rewrite the file (H2)
+			return Ccd{}, ccdStateError{ccd.User, old.ListErr}
+		}
+		listAfter = old.List
+	}
+	if len(listAfter) > 0 {
+		if !v4.IsValid() { // V8
+			return Ccd{}, aclValidationError("An access list needs a static IPv4 address. Set ClientAddress or remove the access list")
+		}
+		if ovpnNetworkV6.IsValid() && !v6.IsValid() { // V9
+			return Ccd{}, aclValidationError("An access list needs a static IPv6 address on this server. Set ClientAddressIPv6 or remove the access list")
+		}
+		if capab := readAclCapability(); capab.State == "unsupported" || capab.State == "unreadable" { // V12
+			return Ccd{}, aclValidationError("Access lists cannot be enforced on this server: %s. Nothing was changed", capab.Reason)
+		}
+	}
+	// V10: the rules FA1 to FA4 of the address plan
+	if err := checkAddressPlanRules(ccd.User, staticAddrs, storedFixedAddrs(old), len(listAfter) > 0, len(listAfter) > 0 && len(old.List) == 0); err != nil {
+		return Ccd{}, err
 	}
 
 	if len(staticAddrs) > 0 {
@@ -559,7 +797,7 @@ func staticAddressesInUse(username string) (map[netip.Addr]string, error) {
 	}
 
 	for _, entry := range entries {
-		if entry.Name() == username || entry.IsDir() {
+		if entry.Name() == username || entry.IsDir() || strings.HasPrefix(entry.Name(), "+") {
 			continue
 		}
 		if !entry.Type().IsRegular() && entry.Type()&fs.ModeSymlink == 0 {
@@ -567,8 +805,8 @@ func staticAddressesInUse(username string) (map[netip.Addr]string, error) {
 		}
 		content, err := os.ReadFile(filepath.Join(*ccdDir, entry.Name()))
 		if err != nil {
-			log.Warnf("checking static addresses: %v", err)
-			continue
+			// a file that cannot be read is an error, not a skip (SPEC.md section 2, H2)
+			return nil, fmt.Errorf("checking static addresses: %w", err)
 		}
 		add(parseCcdText(entry.Name(), string(content)))
 	}
