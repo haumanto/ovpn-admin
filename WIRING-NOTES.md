@@ -139,5 +139,5 @@ none). The ban engine of the compose layout is untouched: `setup/` and the Go fi
 
 ### Commits
 
-Chart change and probes: see `git log` for the commit named `fix(chart): one shared control volume ...`; its hash is recorded in the handoff
-and in the next line once the commit exists.
+Chart change, probes and these notes: `407f866` on `master` (11 files, +404/-7), on top of `e405bbc`. This line was added by a second
+commit that touches only this file.
