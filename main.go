@@ -220,6 +220,7 @@ type OvpnAdmin struct {
 	role                   string
 	lastSyncTime           string
 	lastSuccessfulSyncTime string
+	lastSyncError          string // why the last import was not a success; empty after a complete one
 	masterHostBasicAuth    bool
 	masterSyncToken        string
 	clients                []OpenvpnClient
@@ -2317,6 +2318,17 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 		if *storageBackend == "kubernetes.secrets" {
 			if err := app.easyrsaDelete(username); err != nil {
 				problem("the certificate could not be retired in kubernetes", err)
+			} else if *ccdEnabled {
+				// T3 and T4 on this backend (SPEC.md section 5, K1): the file of the retired Secret goes in a complete pass of the
+				// directory against the Secrets, then the manifest drops the name. The name is not a current user any more, so the
+				// policy-drop guard does not apply to it.
+				if err := app.updateCcdOnDisk(); err != nil {
+					problem("the ccd files could not be reconciled with the secrets", err)
+				} else if n, err := publishPolicyManifest(nil); err != nil {
+					problem("the policy manifest could not be published", err)
+				} else {
+					retireSerial = n
+				}
 			}
 		} else {
 			uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
@@ -2666,28 +2678,6 @@ func removeArchive(name string) {
 	}
 }
 
-func unArchiveCerts() {
-	if err := os.MkdirAll(*easyrsaDirPath+"/pki", 0755); err != nil {
-		log.Warnf("unArchiveCerts(): error creating pki dir: %s", err)
-	}
-
-	err := extractFromArchive(certsArchivePath, *easyrsaDirPath+"/pki")
-	if err != nil {
-		log.Warnf("unArchiveCerts: extractFromArchive() %s", err)
-	}
-}
-
-func unArchiveCcd() {
-	if err := os.MkdirAll(*ccdDir, 0755); err != nil {
-		log.Warnf("unArchiveCcd(): error creating ccd dir: %s", err)
-	}
-
-	err := extractFromArchive(ccdArchivePath, *ccdDir)
-	if err != nil {
-		log.Warnf("unArchiveCcd: extractFromArchive() %s", err)
-	}
-}
-
 // ovpnUserPrepareDb creates the openvpn-user database when it is missing or empty and --auth.db-init
 // is set, and brings an existing one to the schema of openvpn-user 1.0.9:
 //   - db-init runs also for an existing database: it only adds missing tables, and the "migrations"
@@ -2963,43 +2953,51 @@ func confirmNotRevokedInCrl(username string) error {
 	return fmt.Errorf("index.txt has no certificate of %q that is not revoked", username)
 }
 
+// syncDataFromMaster is one import of the master's snapshot. Both archives are downloaded first; nothing live is touched
+// before both are there, and a sync is recorded as successful only when applyMasterSnapshot says the import was complete
+// and verified (F5, import.go). An error is logged and kept in lastSyncError, it is never swallowed.
 func (oAdmin *OvpnAdmin) syncDataFromMaster() {
 	retryCountMax := 3
-	certsDownloadFailed := true
-	ccdDownloadFailed := true
+	certsDownloaded := false
+	ccdDownloaded := false
+
+	importRecover() // an import that a crash interrupted is rolled back before a new one starts
 
 	for certsDownloadRetries := 0; certsDownloadRetries < retryCountMax; certsDownloadRetries++ {
 		log.Infof("Downloading archive with certificates from master. Attempt %d", certsDownloadRetries)
 		if oAdmin.downloadCerts() {
-			certsDownloadFailed = false
-			log.Info("Decompressing archive with certificates from master")
-			unArchiveCerts()
-			removeArchive(certsArchivePath)
-			log.Info("Decompression archive with certificates from master completed")
+			certsDownloaded = true
 			break
-		} else {
-			log.Warnf("Something goes wrong during downloading archive with certificates from master. Attempt %d", certsDownloadRetries)
 		}
+		log.Warnf("Something goes wrong during downloading archive with certificates from master. Attempt %d", certsDownloadRetries)
 	}
 
 	for ccdDownloadRetries := 0; ccdDownloadRetries < retryCountMax; ccdDownloadRetries++ {
 		log.Infof("Downloading archive with ccd from master. Attempt %d", ccdDownloadRetries)
 		if oAdmin.downloadCcd() {
-			ccdDownloadFailed = false
-			log.Info("Decompressing archive with ccd from master")
-			unArchiveCcd()
-			removeArchive(ccdArchivePath)
-			log.Info("Decompression archive with ccd from master completed")
+			ccdDownloaded = true
 			break
-		} else {
-			log.Warnf("Something goes wrong during downloading archive with ccd from master. Attempt %d", ccdDownloadRetries)
 		}
+		log.Warnf("Something goes wrong during downloading archive with ccd from master. Attempt %d", ccdDownloadRetries)
 	}
+	defer removeArchive(certsArchivePath)
+	defer removeArchive(ccdArchivePath)
 
 	oAdmin.lastSyncTime = time.Now().Format(stringDateFormat)
-	if !ccdDownloadFailed && !certsDownloadFailed {
-		oAdmin.lastSuccessfulSyncTime = time.Now().Format(stringDateFormat)
+	if !certsDownloaded || !ccdDownloaded {
+		oAdmin.lastSyncError = "the archives could not both be downloaded from the master, nothing was changed"
+		log.Errorf("sync with master: %s", oAdmin.lastSyncError)
+		return
 	}
+	log.Info("Applying the archives from master")
+	if err := applyMasterSnapshot(certsArchivePath, ccdArchivePath); err != nil {
+		oAdmin.lastSyncError = err.Error()
+		log.Errorf("sync with master: the import is NOT a success: %v", err)
+		return
+	}
+	oAdmin.lastSyncError = ""
+	oAdmin.lastSuccessfulSyncTime = time.Now().Format(stringDateFormat)
+	log.Info("Applying the archives from master completed")
 }
 
 func (oAdmin *OvpnAdmin) syncWithMaster() {

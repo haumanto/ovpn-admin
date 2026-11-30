@@ -497,9 +497,28 @@ func policyUsers() ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the certificate index: %w", err)
 	}
+	users := policyUsersFromIndexText(string(data))
+	// Kubernetes backend: the users of the current Secrets and of the open rotations (kubeReconcile). A user whose rotation
+	// stopped before the new certificate exists has no current line in the index; the retired Secret still holds its policy and
+	// its reservation (SPEC.md section 5, K1, Rev 3 R3-6), so the name stays a policy user
+	have := map[string]bool{}
+	for _, u := range users {
+		have[u] = true
+	}
+	for _, u := range kubePendingRotationUsers() {
+		if !have[u] && validateLegacyUsername(u) == nil {
+			users = append(users, u)
+		}
+	}
+	sort.Strings(users)
+	return users, nil
+}
+
+// policyUsersFromIndexText is the rule of policyUsers on the text of an index.txt.
+func policyUsersFromIndexText(text string) []string {
 	seen := map[string]bool{}
 	var users []string
-	for _, line := range indexTxtParser(string(data)) {
+	for _, line := range indexTxtParser(text) {
 		if isServerCertificate(line) || strings.Contains(line.Identity, "REVOKED") {
 			continue
 		}
@@ -510,7 +529,7 @@ func policyUsers() ([]string, error) {
 		users = append(users, line.Identity)
 	}
 	sort.Strings(users)
-	return users, nil
+	return users
 }
 
 // policyPass is one complete reading of the ccd directory for the current users.

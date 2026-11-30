@@ -133,7 +133,9 @@ func (v *fakeVPN) loop() {
 func (v *fakeVPN) classOf(user string) string {
 	data, err := os.ReadFile(filepath.Join(*ccdDir, user))
 	if err != nil {
-		return "u"
+		// F9: a name with no file has no record, and a rebuild reports that as "-" (SPEC.md 3.5 step 10). The fake used to
+		// say "u" here, which is the answer the panel wrongly accepted as a completed retirement.
+		return "-"
 	}
 	c, _ := classifyPolicyBlock(policyBlockLines(string(data)))
 	return string(c)
@@ -931,7 +933,8 @@ func TestParseAclFactsAndConfirmSync(t *testing.T) {
 		t.Errorf("another boot with the hold counted must confirm: %s", r)
 	}
 	retire := &aclJournalEntry{Kind: aclKindRetire, User: "alice", Expect: "u", Serial: 5}
-	for class, want := range map[string]bool{"u": true, "-": true, "r": false, "x": false} {
+	// F9: a retirement is confirmed only by "no record" (class -). Class u is a record: it was accepted here, which is the defect.
+	for class, want := range map[string]bool{"u": false, "-": true, "r": false, "x": false} {
 		a := good
 		a.Facts.Class = class
 		if r, _ := aclConfirmSync(a, retire); (r == "") != want {

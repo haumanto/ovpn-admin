@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -321,6 +320,13 @@ func (openVPNPKI *OpenVPNPKI) easyrsaGenCRL() (err error) {
 }
 
 func (openVPNPKI *OpenVPNPKI) easyrsaBuildClient(commonName string) (err error) {
+	return openVPNPKI.easyrsaBuildClientWithCcd(commonName, nil)
+}
+
+// easyrsaBuildClientWithCcd issues the certificate and creates its Secret. A non-nil ccd is written in the same create call,
+// with the policy annotation (SPEC.md 5, K1, R3-6 point 1: no gap by construction); nil makes a Secret without ccd data and
+// with the annotation `none`.
+func (openVPNPKI *OpenVPNPKI) easyrsaBuildClientWithCcd(commonName string, ccd []byte) (err error) {
 	// check certificate exists
 	_, err = openVPNPKI.secretGetByLabels("name=" + commonName)
 	if err == nil {
@@ -360,6 +366,10 @@ func (openVPNPKI *OpenVPNPKI) easyrsaBuildClient(commonName string) (err error) 
 	secretData := map[string][]byte{
 		certFileName:    clientCertPEM.Bytes(),
 		privKeyFileName: clientPrivKeyPEM.Bytes(),
+	}
+	secretMetaData.Annotations[annPolicy] = policyAnnotation(ccd)
+	if ccd != nil {
+		secretData["ccd"] = ccd
 	}
 
 	err = openVPNPKI.secretCreate(secretMetaData, secretData, v1.SecretTypeTLS)
@@ -490,49 +500,6 @@ func (openVPNPKI *OpenVPNPKI) easyrsaUnrevoke(commonName string) (err error) {
 	return
 }
 
-func (openVPNPKI *OpenVPNPKI) easyrsaRotate(commonName, newPassword string) (err error) {
-	secret, err := openVPNPKI.secretGetByLabels("name=" + commonName)
-	if err != nil {
-		return fmt.Errorf("reading the secret of %s: %w", commonName, err)
-	}
-	uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
-	secret.Annotations["commonName"] = "REVOKED-" + commonName + "-" + uniqHash
-	secret.Labels["name"] = "REVOKED" + commonName
-	secret.Labels["revokedForever"] = "true"
-
-	_, err = openVPNPKI.KubeClient.CoreV1().Secrets(namespace).Update(context.TODO(), secret, metav1.UpdateOptions{})
-	if err != nil {
-		return
-	}
-
-	err = openVPNPKI.easyrsaBuildClient(commonName)
-	if err != nil {
-		return
-	}
-
-	err = openVPNPKI.transferRoutes(secret, commonName)
-	if err != nil {
-		return
-	}
-
-	err = openVPNPKI.indexTxtUpdate()
-	if err != nil {
-		return
-	}
-
-	err = openVPNPKI.updateIndexTxtOnDisk()
-	if err != nil {
-		return
-	}
-
-	err = openVPNPKI.easyrsaGenCRL()
-	if err != nil {
-		return fmt.Errorf("rebuilding the CRL: %w", err)
-	}
-
-	err = openVPNPKI.updateCRLOnDisk()
-	return
-}
 func (openVPNPKI *OpenVPNPKI) easyrsaDelete(commonName string) (err error) {
 	secret, err := openVPNPKI.secretGetByLabels("name=" + commonName)
 	if err != nil {
@@ -716,6 +683,11 @@ func (openVPNPKI *OpenVPNPKI) secretUpdateCcd(commonName string, ccd []byte) err
 		secret.Data = map[string][]byte{}
 	}
 	secret.Data["ccd"] = ccd
+	// the marker of SPEC.md 5, K1 (R3-6 point 2): set in the same update as the data
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[annPolicy] = policyAnnotation(ccd)
 
 	err = openVPNPKI.secretUpdate(secret.ObjectMeta, secret.Data, v1.SecretTypeTLS)
 	if err != nil {
@@ -723,50 +695,6 @@ func (openVPNPKI *OpenVPNPKI) secretUpdateCcd(commonName string, ccd []byte) err
 	}
 
 	return openVPNPKI.updateCcdOnDisk()
-}
-
-// updateCcdOnDisk writes the ccd of every client secret to the ccd dir shared with OpenVPN.
-// Secrets with an empty ccd get an empty file, so that a previously written static
-// address does not stay active after it was cleared.
-func (openVPNPKI *OpenVPNPKI) updateCcdOnDisk() error {
-	secrets, err := openVPNPKI.secretsGetByLabels("index.txt=,type=clientAuth")
-	if err != nil {
-		return err
-	}
-
-	if err := os.MkdirAll(*ccdDir, 0755); err != nil {
-		return err
-	}
-
-	var writeErr error
-	for _, secret := range secrets.Items {
-		ccd, ok := secret.Data["ccd"]
-		if !ok {
-			continue
-		}
-		name := secret.Labels[labelKeyName]
-		if !usernameIsPathSafe(name) {
-			log.Warnf("updateCcdOnDisk: skipping secret %s with unsafe name label %q", secret.Name, name)
-			continue
-		}
-		if err := atomicWriteTemp(filepath.Join(*ccdDir, name), ccd, 0644); err != nil {
-			log.Error(err)
-			writeErr = err
-		}
-	}
-
-	return writeErr
-}
-
-// ccdPassAndPublish is one verified pass on the Kubernetes backend: every client secret is listed and written to the
-// ccd directory, and only when that completed without an error is the policy manifest published. A failed listing or
-// a failed write leaves the previous manifest byte for byte as it was, and the error is returned.
-func (openVPNPKI *OpenVPNPKI) ccdPassAndPublish() error {
-	if err := openVPNPKI.updateCcdOnDisk(); err != nil {
-		return fmt.Errorf("ccd pass incomplete, the policy manifest was not published: %w", err)
-	}
-	_, err := publishPolicyManifest(nil)
-	return err
 }
 
 //
@@ -844,15 +772,4 @@ func (openVPNPKI *OpenVPNPKI) secretCheckExists(name string) (bool, string) {
 		return false, ""
 	}
 	return true, secret.ResourceVersion
-}
-
-// transferRoutes transfers configured routes from revoked certs to a new one
-func (openVPNPKI *OpenVPNPKI) transferRoutes(revokedSecret *v1.Secret, newNameCert string) error {
-	ccd, ok := revokedSecret.Data["ccd"]
-	if !ok || len(ccd) == 0 {
-		log.Infof("No CCD data found in secret %s", revokedSecret.Name)
-		return nil
-	}
-
-	return openVPNPKI.secretUpdateCcd(newNameCert, ccd)
 }
