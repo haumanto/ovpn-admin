@@ -141,3 +141,102 @@ none). The ban engine of the compose layout is untouched: `setup/` and the Go fi
 
 Chart change, probes and these notes: `407f866` on `master` (11 files, +404/-7), on top of `e405bbc`. This line was added by a second
 commit that touches only this file.
+
+## Card t_aba998a6: `client-to-client` removed from the chart (D1; local only, no push, no tag)
+
+**Result in one line:** the line is gone and the fence still holds, but **a chart install still refuses every access list with a 422**, now for a
+different reason: `the data path is not shown to be user space: set disable-dco`. Removing `client-to-client` alone does not make a chart save work.
+Named below under "The second blocker". `disable-dco` was not added to the chart, as the card says.
+
+### The line removed
+
+`charts/openvpn-admin/templates/configmap.yaml`, the line `    client-to-client` (it was line 40, between `keepalive 10 60` and `persist-key`).
+One deletion, nothing else in that file. `duplicate-cn` (line 45, now 44) is untouched. `setup/`, `aclproto.go`, `ccd.go`, `main.go`, `frontend/`
+are untouched.
+
+### Render proof (`sh probes/c2c-render.sh`, helm in `alpine/helm`, `--set ingress.basicAuth.user=tu --set ingress.basicAuth.password=tp123456`)
+
+```
+helm template exit=0 (stderr: 0 bytes)
+--- grep -c client-to-client (must be 0), rendered openvpn.conf:            0
+--- grep -c client-to-client (whole rendered manifest, comments included):  0
+--- grep -c duplicate-cn (must be 1), rendered openvpn.conf:                1
+--- helm lint:  [INFO] Chart.yaml: icon is recommended / 1 chart(s) linted, 0 chart(s) failed / helm lint exit=0
+```
+
+The rendered `openvpn.conf` (49 lines) runs `keepalive 10 60`, `persist-key`, `persist-tun`, `cipher AES-256-GCM`, `duplicate-cn`, `server 172.16.200.0
+255.255.255.0 nopool` and has no `client-to-client`. The chart has no template tests (`charts/openvpn-admin/ci/` holds one values file); no Go test reads
+the chart (`grep -ln "charts/" *_test.go` finds none), so nothing of the chart's own broke.
+
+### The fence still holds (`sh probes/c2c-dco-run.sh; sh probes/c2c-fence.sh`)
+
+`setup/ovpn-acl.sh` has no `check` verb; its server check is `check_server` (line 351 is still `reasons.append("client-to-client is set")`), run by every
+`sync`, and its verdict is the first line of `acl-capability`. Product image `v0.1.13`, the repo's `setup/`, real `openvpn` running with the RENDERED conf,
+each conf judged by `ovpn-acl.sh sync` into a scratch dir:
+
+```
+[A] rendered chart conf, unedited      client-to-client lines 0  -> unsupported: the data path is not shown to be user space: set disable-dco          (mentions client-to-client: 0)
+[B] rendered conf + client-to-client   client-to-client lines 1  -> unsupported: client-to-client is set; the data path is not shown to be user space: set disable-dco   (mentions: 1)
+[C] rendered + disable-dco + client-to-client                    -> unsupported: client-to-client is set                                           (mentions: 1)
+[D] rendered + disable-dco                                       -> ok
+```
+
+B and C: the script still refuses a synthetic config that sets the line. A: the newly rendered chart config is not refused for that reason. D: with the
+DCO reason out of the way, nothing else refuses the chart config (so `client-to-client` was the first of two blockers, not the only one).
+
+### The save with no hand edit (`sh probes/shared-control-run.sh after`, chart rendered fresh, nothing edited)
+
+```
+HTTP 422  Content-Type: text/plain; charset=utf-8
+Access lists cannot be enforced on this server: the data path is not shown to be user space: set disable-dco. Nothing was changed
+ccd directory seen from the VPN container: +ovpn-acl-manifest only (no alice file: nothing was changed)
+```
+
+So with no edit a save is still a 422. The queue, watcher and panel work (the same run's ban probe is answered by the watcher). It is the second blocker.
+
+For the record, the same run with exactly one edit, `TEST_DISABLE_DCO=1`, which appends the line `disable-dco` to the rendered copy and removes nothing
+(the probe's `grep -v '^client-to-client'` now matches no line, the rendered conf has none):
+
+```
+HTTP 200  {"Saved":"yes","Enforcement":"confirmed","Message":"ccd updated successfully"}
+watcher: acl-hold -> ok, acl-sync -> ok, acl-release -> ok      ccd: +ovpn-acl-manifest and alice
+```
+
+So the only edit a save needs on the chart config is now `disable-dco` (before this card: that plus removing `client-to-client`). This is a test variant, not the product.
+Not run with a Kubernetes cluster (none on this host), as in the previous card.
+
+### The second blocker, and the `disable-dco` measurement (`sh probes/c2c-dco-run.sh`)
+
+Setup: the product image `v0.1.13` (OpenVPN 2.7.7, built with DCO), the pod's capabilities (drop ALL, add NET_ADMIN NET_RAW MKNOD SETGID SETUID), the
+RENDERED `entrypoint.sh` and `openvpn.conf` unedited, the REAL `openvpn` (no stub), a throwaway PKI made with openssl, on this host (kernel 7.0.0-44, `ovpn`
+module loaded, so kernel DCO is available). Measured:
+
+```
+openvpn log:  --user specified but lacking CAP_SETPCAP. Cannot retain CAP_NET_ADMIN. Disabling data channel offload
+              disable_dco = ENABLED      TUN/TAP device tun0 opened      Initialization Sequence Completed
+device:       tun0 ... "tun type tun"   /sys/class/net: eth0 lo tun0   tun0 tun_flags: 0x3001   (a plain user space tun device)
+rule script, openvpn running, rendered conf:   acl-capability = unsupported: the data path is not shown to be user space: set disable-dco
+same conf, line "dev tun" replaced by "dev tun0" in a scratch copy:   acl-capability = ok
+```
+
+**What a chart install does today when the image has DCO:** it refuses every access list, and the refusal is wrong about the data path. In the chart's own pod
+OpenVPN switches DCO off by itself (the chart sets `user nobody` and does not grant `SETPCAP`, so OpenVPN cannot keep `CAP_NET_ADMIN` after dropping root and
+logs "Disabling data channel offload"), and the real device is a plain `tun0`. The rule script cannot see that: the chart says `dev tun` (no number), the
+script's fallback looks for `/sys/class/net/<name>/tun_flags` with `<name>` = `tun`, and no such device ever exists (the device is `tun0`; also that check runs at
+`sync --boot`, before OpenVPN creates it). So the fallback can never pass for this conf, and only the literal `disable-dco` option passes it. Verdict: **refused,
+and the refusal is conservative and unclear rather than a true statement about this pod**, since DCO is off here for another reason (a capability, not a setting). This
+is measured on this host's kernel and OpenVPN 2.7.7 only; a different image (different OpenVPN) or a deployer who adds `SETPCAP` or removes `user nobody`
+could get DCO on, and then the refusal would be true. Not measured: a client session or traffic (as D11 says of its own measurement). The decision (add `disable-dco`
+to the chart, fix the device-name test in `ovpn-acl.sh`, or leave the refusal as D11 documents) is not made here. Note for whoever decides: D11 says v0.2.0 ships with
+the DCO refusal on a normal install, and that is what this measurement shows for the chart too.
+
+### Docs updated
+
+`charts/openvpn-admin/README.md:7` and `docs/hardening/README.md:243` now say the chart sets `duplicate-cn` and no longer sets `client-to-client`. I also made
+the same edit in `charts/openvpn-admin/README.md.gotmpl:7`, the template that generates the README (otherwise the next helm-docs run would put the stale sentence back).
+Not edited: `RELEASE-v0.1.11.md:105`, a record of that release that was true then.
+
+### Probes and commit
+
+New: `probes/c2c-render.sh`, `probes/c2c-dco-run.sh` (+ `c2c-dco-inner.sh`), `probes/c2c-fence.sh`, `probes/c2c-dco-measure.sh`, `probes/c2c-clean.sh`. All
+containers and volumes of this card were removed (`probes/c2c-clean.sh`: no leftovers). Commit: see the line below.

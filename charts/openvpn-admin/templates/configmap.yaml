@@ -37,7 +37,6 @@ data:
     #fragment 1300
 
     keepalive 10 60
-    client-to-client
     persist-key
     persist-tun
 
