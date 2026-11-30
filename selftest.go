@@ -266,6 +266,11 @@ func (s *selfTest) Run() selfTestReport {
 		status, detail := s.runOne(c, &rep)
 		rep.Checks = append(rep.Checks, selfTestCheck{Name: c.name, Status: status, Detail: selfTestSanitize(detail)})
 	}
+	// D4 (F2): an old fixed address inside the automatic range is named here, in every report that has one. The lines
+	// are WARN, never FAIL: D4 names the conflict and rewrites nothing. A clean plan adds no line.
+	for _, line := range s.addressPlanLines(&rep) {
+		rep.Checks = append(rep.Checks, selfTestCheck{Name: selfTestAddressPlanName, Status: selfTestWarn, Detail: selfTestSanitize(line)})
+	}
 	rep.Verdict = selfTestPass
 	for _, c := range rep.Checks {
 		if c.Status == selfTestFail {
@@ -1148,4 +1153,48 @@ func (oAdmin *OvpnAdmin) selfTestLoop(firstDelay, interval time.Duration, stop <
 			return
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// address_plan (D4, F2): the users whose fixed address is inside the automatic range
+
+const selfTestAddressPlanName = "address_plan"
+
+// selfTestAddressPlanPerLine is how many users one line names. A line is bounded (selfTestMaxDetail) and a bound must
+// not hide a name, so a long list is several lines, each complete.
+const selfTestAddressPlanPerLine = 4
+
+// addressPlanLines is empty for a plan without a conflict. Otherwise it names every user and every address, says that the
+// address was kept and not changed, and says what the user cannot do until the address is moved. It reads the same inventory
+// as GET api/address-plan (buildAddressPlanJSON), so the page, the API and the self-test name the same users. A panic in the
+// scan is a FAIL line of the harness, like any check.
+func (s *selfTest) addressPlanLines(rep *selfTestReport) (lines []string) {
+	defer func() {
+		if r := recover(); r != nil {
+			rep.internal = true
+			lines = nil
+		}
+	}()
+	plan := activeAddressPlan()
+	if plan == nil {
+		return nil
+	}
+	conflicts := buildAddressPlanJSON(plan).Conflicts
+	if len(conflicts) == 0 {
+		return nil
+	}
+	var named []string
+	for _, c := range conflicts {
+		named = append(named, fmt.Sprintf("%s %s", c.User, c.Address))
+	}
+	total := len(named)
+	for i := 0; i < total; i += selfTestAddressPlanPerLine {
+		j := min(i+selfTestAddressPlanPerLine, total)
+		line := fmt.Sprintf("%d user(s) with a fixed address inside the automatic range, the address was kept and not changed: %s", total, strings.Join(named[i:j], ", "))
+		if total > selfTestAddressPlanPerLine {
+			line += fmt.Sprintf(" (%d to %d of %d)", i+1, j, total)
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
