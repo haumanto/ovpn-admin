@@ -114,6 +114,9 @@ services:
       OVPN_SLAVE: "1"
       # automatic address range, must match OVPN_POOL_RANGE of the openvpn service above: the same shell variable feeds both (empty = the default split)
       OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
+      # the policy gate of the import (the master's policy manifest) needs client-config-dir enabled; --ccd.path in the command
+      # only names the directory and does not enable it. Without this the slave cannot enforce the policy and refuses the snapshot
+      OVPN_CCD: "true"
       # HTTP Basic Auth of this slave's web UI and API (/ping stays open), compose refuses to start if they are unset
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"

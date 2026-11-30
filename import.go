@@ -29,6 +29,10 @@ package main
 //     that was meant. Then the rule script is asked to rebuild (acl-sync with the serial) and its answer is checked as for
 //     any save. Only then is the sync a success.
 //
+// When the ccd directory is NOT in use (no `--ccd`) the slave cannot check a policy: an archive that carries the master's
+// manifest is refused as a whole (nothing is changed, the run is not a success) instead of being laid over the live files
+// unchecked. An archive without a manifest, from a master that has no policy, takes the plain path.
+//
 // Not built (listed in the handoff): the `+ovpn-sync-pair` file of both archives, which needs the master to build both from
 // one snapshot, and a per-user hold during the swap (the hook already refuses a file whose block is newer than the
 // generation, SPEC.md 3.6 lines 4 and 5).
@@ -435,7 +439,14 @@ func applyMasterSnapshot(certsArchive, ccdArchive string) error {
 		return fmt.Errorf("the ccd archive: %w; nothing was changed", err)
 	}
 	if !*ccdEnabled {
-		// the ccd directory is not in use: there is no policy to check, but an extraction error still counts
+		// a slave without client-config-dir cannot check a policy. A master that publishes one is not served by this path: the
+		// snapshot is refused, not applied unchecked (the old path took it and recorded a success)
+		if _, err := readArchiveFile(ccdArchive, aclManifestName); err == nil {
+			return fmt.Errorf("the master's archive carries a policy manifest and this slave cannot enforce it, because client-config-dir is not enabled (set OVPN_CCD=true or --ccd); nothing was changed")
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("the ccd archive: %w; nothing was changed", err)
+		}
+		// the ccd directory is not in use and the master has no policy: there is nothing to check, but an extraction error still counts
 		if err := os.MkdirAll(*easyrsaDirPath+"/pki", 0755); err != nil {
 			return fmt.Errorf("creating the pki directory: %w", err)
 		}
