@@ -473,6 +473,10 @@ table.ov-routes { width: 100%; border-collapse: collapse; }
 .ov-routes td { padding: var(--sp-1); vertical-align: middle; }
 .ov-routes .ov-routes-act { text-align: right; white-space: nowrap; }
 .ov-routes .ov-newroute-cap td { padding-top: var(--sp-3); color: var(--c-text-muted); font-size: var(--fs-small); line-height: var(--lh-small); }
+.ov-acl { margin-top: var(--sp-6); }
+.ov-acl-h { margin: 0 0 var(--sp-2); font-size: var(--fs-base); line-height: var(--lh-base, 1.4); font-weight: 600; }
+.ov-acl > .ov-help { margin: 0 0 var(--sp-2); }
+.ov-alert-lines { white-space: pre-line; overflow-wrap: anywhere; }
 
 /* login history: event list on phones, table from 769 px */
 .ov-hist-state {
@@ -523,7 +527,7 @@ table.ov-hist { width: 100%; border-collapse: collapse; }
 .ov-toast-error .ov-toast-title { color: var(--c-danger-text); }
 .ov-toast-main { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .ov-toast-title { font-weight: 600; }
-.ov-toast-text { margin-top: 2px; color: var(--c-text-muted); font-size: var(--fs-small); line-height: var(--lh-small); }
+.ov-toast-text { white-space: pre-line; margin-top: 2px; color: var(--c-text-muted); font-size: var(--fs-small); line-height: var(--lh-small); }
 .ov-toast-x {
   flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: var(--tap); height: var(--tap);
   margin: calc(var(--sp-3) * -1) calc(var(--sp-4) * -1) calc(var(--sp-3) * -1) 0;
