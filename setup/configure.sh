@@ -42,6 +42,11 @@ BAN_MAX_ENTRIES="${OVPN_BAN_MAX_ENTRIES:-500}"
 # seconds between two runs of the expiry of temporary bans (the watcher, and the supervisor while the watcher is down)
 BAN_SWEEP_SECONDS="${OVPN_BAN_SWEEP_SECONDS:-30}"
 export OVPN_BAN_SWEEP_SECONDS="${BAN_SWEEP_SECONDS}"
+# seconds between two runs of "ovpn-acl.sh sync" by the watcher while no request is waiting (F1): it reads a manifest that was published
+# without a request and it renews the lease of the connect hook (OVPN_ACL_LEASE, default 120 s; a restricted user is refused when the last run
+# is older). The supervisor runs one sync too, whenever it found the watcher down. Not 0: the periodic sync is not something to switch off here.
+ACL_SYNC_SECONDS="${OVPN_ACL_SYNC_SECONDS:-30}"
+export OVPN_ACL_SYNC_SECONDS="${ACL_SYNC_SECONDS}"
 # the Telegram ban message carries the address and the user name unless this is false (default true since v0.1.12; v0.1.11 left both out)
 TG_INCLUDE_ADDRESS="${OVPN_TELEGRAM_INCLUDE_ADDRESS:-true}"
 # The enforced port and transport are derived below from OVPN_SERVER_PORT and OVPN_PROTO, the values of the openvpn command
@@ -63,12 +68,17 @@ for ban_bool in OVPN_BAN_ENABLED:"${BAN_ENABLED}" OVPN_BAN_REQUIRED:"${BAN_REQUI
     exit 1
   fi
 done
-for ban_num in OVPN_BAN_MAXRETRY:"${BAN_MAXRETRY}" OVPN_BAN_FINDTIME:"${BAN_FINDTIME}" OVPN_BAN_BANTIME:"${BAN_BANTIME:-3600}" OVPN_BAN_REPEAT_COUNT:"${BAN_REPEAT_COUNT:-2}" OVPN_BAN_DECAY_DAYS:"${BAN_DECAY_DAYS}" OVPN_BAN_MAX_ENTRIES:"${BAN_MAX_ENTRIES}" OVPN_BAN_SWEEP_SECONDS:"${BAN_SWEEP_SECONDS}" OVPN_LOG_MAX_BYTES:"${LOG_MAX_BYTES}" OVPN_LOG_KEEP:"${LOG_KEEP}" OVPN_LOG_ROTATE_INTERVAL:"${LOG_ROTATE_INTERVAL}"; do
+for ban_num in OVPN_BAN_MAXRETRY:"${BAN_MAXRETRY}" OVPN_BAN_FINDTIME:"${BAN_FINDTIME}" OVPN_BAN_BANTIME:"${BAN_BANTIME:-3600}" OVPN_BAN_REPEAT_COUNT:"${BAN_REPEAT_COUNT:-2}" OVPN_BAN_DECAY_DAYS:"${BAN_DECAY_DAYS}" OVPN_BAN_MAX_ENTRIES:"${BAN_MAX_ENTRIES}" OVPN_BAN_SWEEP_SECONDS:"${BAN_SWEEP_SECONDS}" OVPN_ACL_SYNC_SECONDS:"${ACL_SYNC_SECONDS}" OVPN_LOG_MAX_BYTES:"${LOG_MAX_BYTES}" OVPN_LOG_KEEP:"${LOG_KEEP}" OVPN_LOG_ROTATE_INTERVAL:"${LOG_ROTATE_INTERVAL}"; do
   if ! [[ "${ban_num#*:}" =~ ^[1-9][0-9]{0,9}$ ]]; then
     echo "ERROR: ${ban_num%%:*} must be a positive integer, got \"${ban_num#*:}\"" >&2
     exit 1
   fi
 done
+# a periodic sync that is slower than half the lease leaves restricted users refused between two runs (validated above: both are numbers)
+ACL_LEASE_SECONDS="${OVPN_ACL_LEASE:-120}"
+if [[ "${ACL_LEASE_SECONDS}" =~ ^[1-9][0-9]{0,9}$ ]] && [ $((ACL_SYNC_SECONDS * 2)) -gt "${ACL_LEASE_SECONDS}" ]; then
+  echo "WARNING: OVPN_ACL_SYNC_SECONDS=${ACL_SYNC_SECONDS} is more than half of OVPN_ACL_LEASE=${ACL_LEASE_SECONDS}: a missed run leaves users with an access list refused until the next one. Use at most $((ACL_LEASE_SECONDS / 2))." >&2
+fi
 if ! [[ "${BAN_IPV6_PREFIX}" =~ ^[0-9]{2,3}$ ]] || [ "${BAN_IPV6_PREFIX}" -lt 48 ] || [ "${BAN_IPV6_PREFIX}" -gt 128 ]; then
   echo "ERROR: OVPN_BAN_IPV6_PREFIX must be a whole number from 48 to 128, got \"${BAN_IPV6_PREFIX}\"" >&2
   exit 1
@@ -536,9 +546,30 @@ ban_control_alive() {
   [ -n "${st}" ] && [ "${st}" != "Z" ]
 }
 
+# supervisor_acl_sync: one "ovpn-acl.sh sync" (what the watcher does every OVPN_ACL_SYNC_SECONDS). Run by the supervisor when it found the watcher
+# down: the rules and the lease were not refreshed while it was gone, and the manifest may have changed. The rule script has its own lock, so it
+# is safe next to a watcher that is already back. Bounded (timeout, where the image has it) so that a stuck run cannot stop the supervisor.
+supervisor_acl_sync() {
+  local out rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    out="$(timeout 30 "${ACL_TOOL}" sync)" || rc=$?
+  else
+    out="$("${ACL_TOOL}" sync)" || rc=$?
+  fi
+  case "${rc}" in
+    0) echo "access list: the supervisor ran ovpn-acl.sh sync after the watcher was down: ${out}" ;;
+    1) echo "access list: the supervisor ran ovpn-acl.sh sync after the watcher was down, rules ok but an access list is broken (see the lines above): ${out}" >&2 ;;
+    3) echo "WARNING: the supervisor ran ovpn-acl.sh sync after the watcher was down: exit 3, policy unknown (no valid manifest): the connect hook admits nobody who has an access list until one is published" >&2 ;;
+    124) echo "ERROR: the supervisor's ovpn-acl.sh sync did not finish in 30 s and was stopped" >&2 ;;
+    *) echo "ERROR: the supervisor's ovpn-acl.sh sync failed (exit ${rc}, 2 = rules not confirmed): see the lines above: ${out}" >&2 ;;
+  esac
+  return "${rc}"
+}
+
 # supervise_ban_control: background loop for the life of the container. When the watcher is not running it says so (an error line each
-# time), runs the expiry of the temporary bans itself (ovpn-ban.sh expire: lifts what ran out, reconciles rules and ban list) and starts
-# the watcher again. Runs without a trace (a line per check would drown the log).
+# time), runs the expiry of the temporary bans itself (ovpn-ban.sh expire: lifts what ran out, reconciles rules and ban list), starts
+# the watcher again and then runs one access list sync (the watcher's own periodic sync is what keeps the rules and the lease fresh, and it
+# is not running). Runs without a trace (a line per check would drown the log).
 supervise_ban_control() {
   set +ex
   while :; do
@@ -552,6 +583,9 @@ supervise_ban_control() {
       echo "ERROR: the ban control watcher is not running: starting it again (access list only, the ban engine is not running)" >&2
     fi
     start_ban_control >/dev/null || echo "ERROR: the ban control watcher could not be started again" >&2
+    { set +x; } 2>/dev/null
+    # the access list is the supervisor's job too, with or without the ban engine; the outcome is a line in the log, never a stop of the loop
+    supervisor_acl_sync || true
     { set +x; } 2>/dev/null
   done
 }
