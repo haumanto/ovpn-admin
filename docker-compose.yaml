@@ -10,6 +10,10 @@ services:
       OVPN_SERVER_MASK: "255.255.255.0"
       # IPv6 pool for VPN clients (OpenVPN server-ipv6), remove to disable IPv6 inside the tunnel
       OVPN_SERVER_NET6: "fd00:192:168:100::/64"
+      # Automatic address range of the IPv4 pool, FIRST-LAST inside OVPN_SERVER_NET/OVPN_SERVER_MASK, e.g. 192.168.100.65-192.168.100.190. Empty = the
+      # default split (the first three quarters automatic, the last quarter fixed). One setting for both services: the ovpn-admin service below
+      # gets the same value (the panel reads OVPN_POOL_RANGE as --ovpn.pool-range), so the panel computes the split the VPN server runs.
+      OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
       # tcp6 = dual-stack listener: accepts clients over IPv4 and IPv6
       OVPN_PROTO: "tcp6"
       OVPN_PASSWD_AUTH: "true"
@@ -126,6 +130,8 @@ services:
       OVPN_NETWORK: "192.168.100.0/24"
       # must match OVPN_SERVER_NET6 of the openvpn service
       OVPN_NETWORK_IPV6: "fd00:192:168:100::/64"
+      # must match OVPN_POOL_RANGE of the openvpn service: the same shell variable feeds both (empty = the default split)
+      OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
       OVPN_CCD: "true"
       OVPN_CCD_PATH: "/mnt/ccd"
       EASYRSA_PATH: "/mnt/easyrsa"

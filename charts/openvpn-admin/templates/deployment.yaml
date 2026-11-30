@@ -72,6 +72,10 @@ spec:
             secretKeyRef:
               name: basic-auth
               key: password
+        # automatic address range of the VPN network (the flag --ovpn.pool-range of the panel reads this variable): the same rendered string as
+        # the OVPN_POOL_RANGE of the openvpn container's entrypoint (openvpn.poolRange), so the panel computes the split the VPN server runs
+        - name: OVPN_POOL_RANGE
+          value: {{ include "openvpn-admin.poolRange" . | quote }}
         # connection audit log written by the OpenVPN hooks, shared through the "audit" volume
         - name: OVPN_AUDIT_PATH
           value: /mnt/audit/audit.tsv

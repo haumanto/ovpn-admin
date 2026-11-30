@@ -2,7 +2,8 @@
 # Upgrade a docker compose deployment of ovpn-admin (upstream ./start.sh, v0.1.0 or registry images)
 # to a release of this fork (default: v0.1.3). One script for every version, see UPGRADING.md.
 #
-# What it does: preflight, backup of the bind-mounted data (easyrsa_master, ccd_master and, when the
+# What it does: preflight, a read-only check that names every user whose fixed address lies inside the automatic address range (D4: named,
+# never rewritten, never a reason to stop), backup of the bind-mounted data (easyrsa_master, ccd_master and, when the
 # compose file mounts it, audit_master), build --pull or pull, then an ordered start: openvpn first,
 # wait until its management interface answers, only then ovpn-admin, then wait for /ping. It never
 # runs "down", never touches volumes, never deletes anything and never rolls back by itself: on a
@@ -10,6 +11,7 @@
 set -euo pipefail
 
 PROG=$(basename "$0")
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # only used in messages, the backup file name and the rollback text; it does not select any code
 TARGET_VERSION="v0.1.3"
 
@@ -27,6 +29,11 @@ BACKUP_ONLY=0
 
 # bind-mount sources (relative to the project dir) that are backed up; detected from the compose file
 SOURCES=()
+# the ccd mount (the fixed addresses of the users live there): CCD_RAW as written in the compose file, CCD_DIR absolute; read by the D4 check only
+CCD_RAW=""
+CCD_DIR=""
+# result of the D4 check (check_address_conflicts): the number of users with a fixed address inside the automatic range, -1 = not checked
+ADDR_CONFLICTS=-1
 # audit mount: AUDIT_SRC is the (relative) source of the shared audit directory, created 0755 when missing
 AUDIT_SRC=""
 AUDIT_MISSING_DIR=0
@@ -257,7 +264,7 @@ detect_sources() {
     [[ "$src" == .* || "$src" == /* ]] || continue # named volume
     case "$tgt" in
       /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1 ;;
-      /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1 ;;
+      /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1; CCD_RAW=$src ;;
       /etc/openvpn/audit|/mnt/audit)     audit_raw=$src ;;
       *) continue ;;
     esac
@@ -268,7 +275,7 @@ detect_sources() {
     [[ $seen -eq 1 ]] || SOURCES+=("$src")
   done < "$COMPOSE_FILE"
   [[ $have_easyrsa -eq 1 ]] || { warn "no easyrsa bind mount found in $COMPOSE_FILE, assuming ./easyrsa_master"; SOURCES+=("./easyrsa_master"); }
-  [[ $have_ccd -eq 1 ]] || { warn "no ccd bind mount found in $COMPOSE_FILE, assuming ./ccd_master"; SOURCES+=("./ccd_master"); }
+  [[ $have_ccd -eq 1 ]] || { warn "no ccd bind mount found in $COMPOSE_FILE, assuming ./ccd_master"; SOURCES+=("./ccd_master"); CCD_RAW="./ccd_master"; }
 
   # the audit directory (v0.1.1+) is optional: a v0.1.0 or upstream compose file has no such mount
   if [[ -n "$audit_raw" ]]; then
@@ -304,6 +311,7 @@ detect_sources() {
     normalised+=("$rel")
   done
   SOURCES=("${normalised[@]}")
+  CCD_DIR=$(realpath -m "$PROJECT_DIR/$CCD_RAW")
   log "data directories to back up: ${SOURCES[*]}"
 }
 
@@ -321,6 +329,80 @@ check_required_variables() {
   fi
 }
 
+# ---------------------------------------------------------------- D4 address check
+# D4: a user who already has a fixed address (ifconfig-push in the ccd directory) inside the AUTOMATIC range of the new address plan is NAMED
+# before anything starts. The upgrade never refuses for it and never rewrites the address: the ccd files stay as they are. The check is
+# setup/ovpn-pool.sh check, which only READS the ccd directory (it writes no file and opens no socket); the plan inputs (network, mask, IPv6
+# network, pool range) are the values the compose file renders for the openvpn service, which is what the container will run with.
+
+# value of one environment variable of the openvpn service in the rendered compose file; empty when it is not set there. RENDERED holds the
+# whole rendered file (secrets included), so it is never printed: only the four plan variables are read from it.
+RENDERED=""
+rendered_env() {
+  awk -v key="$1" '
+    /^services:/ { ins = 1; next }
+    /^[^[:space:]]/ { ins = 0 }
+    ins && /^  [A-Za-z0-9_.-]+:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); next }
+    ins && svc == "openvpn" && $1 == key ":" {
+      v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v; exit
+    }
+  ' <<<"$RENDERED"
+}
+
+check_address_conflicts() {
+  STAGE="address check"
+  log ""
+  log "== Address check (D4: fixed addresses inside the automatic range)"
+  local tool="" cand out="" rc=0 net mask net6 range range_from
+  for cand in "$SCRIPT_DIR/../setup/ovpn-pool.sh" "$PROJECT_DIR/setup/ovpn-pool.sh"; do
+    if [[ -f "$cand" ]]; then tool=$cand; break; fi
+  done
+  if [[ -z "$tool" ]]; then
+    warn "address check NOT run: setup/ovpn-pool.sh was not found next to this script or in $PROJECT_DIR. Fixed addresses were NOT checked against the automatic range. The upgrade continues and changes no address."
+    return 0
+  fi
+  if [[ ! -d "$CCD_DIR" ]]; then
+    warn "address check NOT run: the ccd directory $CCD_DIR does not exist yet, so there are no fixed addresses to check. The upgrade continues."
+    return 0
+  fi
+  RENDERED=$(compose config 2>/dev/null) || RENDERED=""
+  net=$(rendered_env OVPN_SERVER_NET)
+  mask=$(rendered_env OVPN_SERVER_MASK)
+  net6=$(rendered_env OVPN_SERVER_NET6)
+  range=$(rendered_env OVPN_POOL_RANGE)
+  range_from="compose file"
+  if [[ -z "$range" && -n "${OVPN_POOL_RANGE:-}" ]]; then
+    # a compose file of an older release has no OVPN_POOL_RANGE line; the compose file of this release reads it from the environment
+    range=$OVPN_POOL_RANGE
+    range_from="the environment (OVPN_POOL_RANGE)"
+  fi
+  RENDERED=""
+  log "ccd directory:  $CCD_DIR (read only)"
+  log "network:        ${net:-default 172.16.100.0}/${mask:-default 255.255.255.0}${net6:+, IPv6 $net6}"
+  log "pool range:     ${range:-not set, the default split: the first three quarters automatic} (${range_from})"
+  log "tool:           $tool check"
+  out=$(OVPN_SERVER_NET="$net" OVPN_SERVER_MASK="$mask" OVPN_SERVER_NET6="$net6" OVPN_POOL_RANGE="$range" sh "$tool" check "$CCD_DIR" 2>&1) || rc=$?
+  [[ -z "$out" ]] || printf '%s\n' "$out"
+  if [[ "$out" =~ ovpn-pool-result\ check\ users=([0-9]+)\ conflicts=([0-9]+)\ unchecked=([0-9]+) ]]; then
+    ADDR_CONFLICTS=${BASH_REMATCH[2]}
+    case "$rc" in
+      0) log "address check: ${BASH_REMATCH[1]} user(s) checked, no fixed address inside the automatic range." ;;
+      1)
+        log "address check: ${ADDR_CONFLICTS} fixed address(es) inside the automatic range, named above."
+        log "What the upgrade does about it: nothing. It does not stop, and it does not rewrite any ccd file or address (D4): each named user keeps the address."
+        log "To fix it, choose one of the two ways printed above; either can be done after the upgrade, and OVPN_POOL_RANGE has to be the same for the openvpn and the ovpn-admin service."
+        ;;
+      *) log "address check: NOT every entry could be checked (status $rc, see above): the users listed there are not known to be clean. The upgrade continues and changes no address." ;;
+    esac
+  else
+    ADDR_CONFLICTS=-1
+    warn "address check NOT completed (status $rc, no result line): fixed addresses were NOT checked against the automatic range. If the ccd files are owned by root, re-run with sudo. The upgrade continues and changes no address."
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    log "Dry run: this check only READ $CCD_DIR. Nothing was changed: no file written, no address rewritten, nothing built, pulled or started."
+  fi
+}
+
 # ---------------------------------------------------------------- plan
 print_plan() {
   log ""
@@ -334,6 +416,7 @@ print_plan() {
     log "audit dir:     $AUDIT_SRC does not exist and will be created with mode 0755 before the backup"
   fi
   log "backup:        $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
+  log "address check: done above, read only (setup/ovpn-pool.sh check); it never stops the upgrade and never rewrites an address"
   if [[ $BACKUP_ONLY -eq 1 ]]; then
     log "stop after the backup (--backup-only)"
   else
@@ -501,6 +584,7 @@ health() {
 
 main() {
   preflight
+  check_address_conflicts
   print_plan
   STAGE="confirm"
   confirm
@@ -518,6 +602,11 @@ main() {
     log "Dry run finished: nothing was changed or started."
   else
     log "Upgrade to ${TARGET_VERSION} finished. Backup kept at: $BACKUP_FILE"
+  fi
+  if [[ $ADDR_CONFLICTS -gt 0 ]]; then
+    log "Reminder (D4): ${ADDR_CONFLICTS} fixed address(es) inside the automatic range were named above. No address was changed; each user keeps it."
+  elif [[ $ADDR_CONFLICTS -lt 0 ]]; then
+    log "Reminder (D4): fixed addresses were NOT fully checked against the automatic range, see the address check above."
   fi
 }
 
