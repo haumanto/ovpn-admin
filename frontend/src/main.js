@@ -171,7 +171,8 @@ var emptyCcd = function() {
     User: '',
     ClientAddress: '',
     ClientAddressIPv6: '',
-    CustomRoutes: []
+    CustomRoutes: [],
+    AccessList: []
   };
 };
 
@@ -181,6 +182,37 @@ var emptyRoute = function() {
     Mask: '',
     Description: ''
   };
+};
+
+var emptyAclEntry = function() {
+  return {
+    Network: '',
+    Description: ''
+  };
+};
+
+// One entry of the access list as the API takes it: only Network and Description.
+var aclPayload = function(list) {
+  return list.map(function(entry) {
+    return { Network: String(entry.Network || '').trim(), Description: entry.Description || '' };
+  });
+};
+
+// GET api/address-plan: "first to last", several ranges joined by " and " (RANGE-SPLIT 4.3).
+// Anything that is not a clean range gives '' so that no hint is shown rather than a guessed one.
+var rangesText = function(ranges) {
+  if (!Array.isArray(ranges) || ranges.length == 0) {
+    return '';
+  }
+  var parts = [];
+  for (var i = 0; i < ranges.length; i++) {
+    var r = ranges[i];
+    if (!r || typeof r.first != 'string' || typeof r.last != 'string' || r.first == '' || r.last == '') {
+      return '';
+    }
+    parts.push(r.first + ' to ' + r.last);
+  }
+  return parts.join(' and ');
 };
 
 // number of events the login history dialog asks for
@@ -193,7 +225,9 @@ var normalizeCcd = function(ccd, username) {
     User: ccd.User || username,
     ClientAddress: ccd.ClientAddress || 'dynamic',
     ClientAddressIPv6: ccd.ClientAddressIPv6 || 'dynamic',
-    CustomRoutes: Array.isArray(ccd.CustomRoutes) ? ccd.CustomRoutes : []
+    CustomRoutes: Array.isArray(ccd.CustomRoutes) ? ccd.CustomRoutes : [],
+    // null: the server did not send the field (a v0.1.x server); it is then left out of the save
+    AccessList: Array.isArray(ccd.AccessList) ? aclPayload(ccd.AccessList) : null
   };
 };
 
@@ -1062,6 +1096,8 @@ const app = createApp({
       noticeNow: Date.now(),
       // the one open dialog: {kind: 'add'|'password'|'revoke'|'delete'|'rotate'|'renew'|'server-renew'|'config'|'routes'|'history', ...}
       dialog: null,
+      // GET api/address-plan, or null when it did not load (then no fixed-range hint is shown)
+      addressPlan: null,
       notificationSpeed: (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) ? 0 : 900,
       // layout: cards up to 768 px, tables from 769 px
       isNarrow: window.matchMedia('(max-width: 768px)').matches,
@@ -1098,6 +1134,7 @@ const app = createApp({
     this.loadUsers();
     this.loadExpiry();
     this.getServerSetting();
+    this.loadAddressPlan();
     new MutationObserver(function() { _this.syncAriaSort(); })
       .observe(document.getElementById('app'), { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'aria-sort'] });
 
@@ -1227,6 +1264,67 @@ const app = createApp({
         return false;
       }
       return this.ipv6Enabled || (ccd.ClientAddressIPv6 != "" && ccd.ClientAddressIPv6 != "dynamic")
+    },
+    // access list of the Routes dialog: entries in the form, counting a typed entry that was not added yet
+    aclCount: function() {
+      var d = this.dialog;
+      if (!d || d.kind != 'routes' || !d.ccd) {
+        return 0;
+      }
+      var n = Array.isArray(d.ccd.AccessList) ? d.ccd.AccessList.length : 0;
+      return n + ((d.newAcl && d.newAcl.Network.trim() != '') ? 1 : 0);
+    },
+    // a required static address that is still dynamic while the list has an entry
+    aclNeedsV4: function() {
+      var d = this.dialog;
+      if (this.aclCount == 0 || !d || !d.ccd) {
+        return false;
+      }
+      var a = d.ccd.ClientAddress.trim();
+      return a == '' || a == 'dynamic';
+    },
+    aclNeedsV6: function() {
+      var d = this.dialog;
+      if (this.aclCount == 0 || !d || !d.ccd || !this.showIPv6Address) {
+        return false;
+      }
+      var a = d.ccd.ClientAddressIPv6.trim();
+      return a == '' || a == 'dynamic';
+    },
+    // SPEC.md section 2: fixed text, Save is disabled while it shows
+    aclAddressWarning: function() {
+      var v4 = this.aclNeedsV4;
+      var v6 = this.aclNeedsV6;
+      if (!v4 && !v6) {
+        return '';
+      }
+      return 'An access list needs a fixed address.' + (v4 ? ' Set a static IPv4 address above.' : '') + (v6 ? ' Set a static IPv6 address too.' : '');
+    },
+    // the hint that follows the warning (RANGE-SPLIT.md 4.3), from GET api/address-plan only
+    aclAddressHints: function() {
+      var plan = this.addressPlan;
+      var hints = [];
+      if (!plan || typeof plan != 'object') {
+        return hints;
+      }
+      if (this.aclNeedsV4 && plan.ipv4) {
+        var fixed = rangesText(plan.ipv4.fixed);
+        if (fixed != '') {
+          hints.push('Pick an address in the fixed range: ' + fixed + '.');
+        }
+      }
+      var p6 = plan.ipv6;
+      if (this.aclNeedsV6 && p6 && p6.fixedAvailable === true && typeof p6.network == 'string' && p6.network != '' &&
+          p6.automatic && typeof p6.automatic.first == 'string' && typeof p6.automatic.last == 'string' &&
+          p6.automatic.first != '' && p6.automatic.last != '') {
+        hints.push('Fixed IPv6 addresses: any address in ' + p6.network + ' except ' + p6.automatic.first + ' to ' + p6.automatic.last + '.');
+      }
+      return hints;
+    },
+    // the saved list had entries and the form now has none
+    aclRemoving: function() {
+      var d = this.dialog;
+      return !!(d && d.kind == 'routes' && d.loaded && d.savedAclCount > 0 && this.aclCount == 0);
     },
     updatedTime: function() {
       return this.updatedAt ? formatClock(this.updatedAt) : '';
@@ -1720,6 +1818,10 @@ const app = createApp({
       return validatePassword(d.password);
     },
     actionError: function(verb, message) {
+      // a multi-line message ends with the two facts of SPEC.md 3.7: keep it as the server wrote it
+      if (String(message).indexOf('\n') >= 0) {
+        return 'Could not ' + verb + ' ' + this.dialog.username + ': ' + String(message).trim();
+      }
       return 'Could not ' + verb + ' ' + this.dialog.username + ': ' + trimPeriod(message) + '.';
     },
 
@@ -2092,12 +2194,14 @@ const app = createApp({
     editCcdAction: function() {
       var _this = this;
       var username = _this.username;
-      var d = { kind: 'routes', username: username, ccd: emptyCcd(), loaded: false, newRoute: emptyRoute(), busy: false, error: '' };
+      var d = { kind: 'routes', username: username, ccd: emptyCcd(), loaded: false, newRoute: emptyRoute(), newAcl: emptyAclEntry(), aclOriginal: '', savedAclCount: 0, busy: false, error: '' };
       _this.dialog = d;
       axios.request(axios_cfg('api/user/ccd', _this.userForm(username), 'form'))
       .then(function(response) {
         if (_this.dialog && _this.dialog.kind == 'routes' && _this.dialog.username == username) {
           _this.dialog.ccd = normalizeCcd(response.data, username);
+          _this.dialog.aclOriginal = JSON.stringify(_this.dialog.ccd.AccessList);
+          _this.dialog.savedAclCount = _this.dialog.ccd.AccessList ? _this.dialog.ccd.AccessList.length : 0;
           _this.dialog.loaded = true;
         }
       })
@@ -2165,24 +2269,58 @@ const app = createApp({
       this.dialog.newRoute = emptyRoute();
     },
 
+    addAclEntry: function() {
+      var entry = this.dialog.newAcl;
+      if (entry.Network.trim() == '' || !Array.isArray(this.dialog.ccd.AccessList)) {
+        return;
+      }
+      this.dialog.ccd.AccessList.push({
+        Network: entry.Network.trim(),
+        Description: entry.Description
+      });
+      this.dialog.newAcl = emptyAclEntry();
+    },
+
+    // GET api/address-plan: any failure or an empty answer leaves it null, and then no hint is shown
+    loadAddressPlan: function() {
+      var _this = this;
+      axios.request(axios_cfg('api/address-plan'))
+      .then(function(response) {
+        var plan = response.data;
+        _this.addressPlan = (plan && typeof plan == 'object' && !Array.isArray(plan)) ? plan : null;
+      })
+      .catch(function() {
+        _this.addressPlan = null;
+      });
+    },
+
     ccdApply: function() {
       var _this = this;
       var d = _this.dialog;
-      if (!d.loaded || d.busy) {
+      if (!d.loaded || d.busy || _this.aclAddressWarning != '') {
         return;
       }
-      // a route typed in the "new route" row but not added is still saved
+      // a route or an access list entry typed in the "new" row but not added is still saved
       _this.addRoute();
+      _this.addAclEntry();
       var ccd = {
         User: d.ccd.User,
         ClientAddress: d.ccd.ClientAddress.trim() || 'dynamic',
         ClientAddressIPv6: d.ccd.ClientAddressIPv6.trim() || 'dynamic',
         CustomRoutes: d.ccd.CustomRoutes
       };
+      // AccessList: the current array on every save ([] removes the list); absent only when the server never sent one
+      var touchedList = false;
+      if (Array.isArray(d.ccd.AccessList)) {
+        ccd.AccessList = aclPayload(d.ccd.AccessList);
+        touchedList = JSON.stringify(ccd.AccessList) != d.aclOriginal;
+      }
       _this.submitDialog('save routes for', function() {
         return axios.request(axios_cfg('api/user/ccd/apply', JSON.stringify(ccd), 'json'));
       }, function() {
-        _this.toast('success', 'Routes saved for ' + d.username);
+        // a 200 answer means saved and enforcement confirmed (SPEC.md 3.7); the facts are shown only when the list was touched
+        _this.toast('success', 'Routes and access list saved for ' + d.username, touchedList ? 'Saved: yes\nEnforced: confirmed' : '');
+        _this.loadAddressPlan();
       });
     },
 

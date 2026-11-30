@@ -509,7 +509,7 @@
   </app-dialog>
 
   <!-- Routes -->
-  <app-dialog v-if="dialog && dialog.kind == 'routes'" :title="'Routes table for: ' + dialog.username" size="md" :busy="dialog.busy" @close="closeDialog()">
+  <app-dialog v-if="dialog && dialog.kind == 'routes'" :title="'Routes and access list for: ' + dialog.username" size="md" :busy="dialog.busy" @close="closeDialog()">
     <form id="dialog-form" novalidate @submit.prevent="ccdApply()">
       <div class="ov-field">
         <label class="ov-label" for="static-address">Static IPv4 address</label>
@@ -598,11 +598,80 @@
           </tbody>
         </table>
       </div>
+
+      <!-- access list (SPEC.md section 2): mirrors the routes table; the server judges every entry -->
+      <section class="ov-acl" aria-labelledby="acl-heading" v-if="dialog.ccd.AccessList !== null">
+        <h3 id="acl-heading" class="ov-acl-h">Access list</h3>
+        <p class="ov-help">Empty: no restriction. With at least one network, the server forwards this user's traffic only to and from the networks listed here, and to the DNS server the VPN hands out. Hosts on a listed network can also connect to this user. Services on the VPN server itself are not covered by the list.</p>
+        <p class="ov-help">The access list does not add routes. Add a route above for every network the user's device should send through the VPN.</p>
+
+        <!-- phones: one card per entry -->
+        <template v-if="isNarrow">
+          <ul class="ov-routes-cards" aria-label="Access list">
+            <li class="ov-route" v-for="(entry, index) in dialog.ccd.AccessList" :key="index">
+              <template v-if="serverRole == 'slave'">
+                <dl class="ov-route-ro">
+                  <dt>Network</dt><dd class="ov-num">{{ entry.Network }}</dd>
+                  <dt>Description</dt><dd>{{ entry.Description }}</dd>
+                </dl>
+              </template>
+              <template v-else>
+                <div><label class="ov-label" :for="'acl-net-' + index">Network</label><input :id="'acl-net-' + index" class="ov-input" v-model="entry.Network"></div>
+                <div><label class="ov-label" :for="'acl-desc-' + index">Description</label><input :id="'acl-desc-' + index" class="ov-input" v-model="entry.Description"></div>
+                <button type="button" class="ov-btn ov-btn-danger-outline" :aria-label="'Delete access list entry ' + entry.Network" @click="dialog.ccd.AccessList.splice(index, 1)">Delete</button>
+              </template>
+            </li>
+            <li class="ov-route ov-route-new" v-if="serverRole == 'master'">
+              <span class="ov-small ov-muted">New entry</span>
+              <div><label class="ov-label" for="acl-new-net">Network</label><input id="acl-new-net" type="text" class="ov-input" placeholder="10.1.0.0/16 or fd00:1::/64" v-model="dialog.newAcl.Network"></div>
+              <div><label class="ov-label" for="acl-new-desc">Description</label><input id="acl-new-desc" type="text" class="ov-input" v-model="dialog.newAcl.Description"></div>
+              <button type="button" class="ov-btn" aria-label="Add access list entry" :disabled="dialog.newAcl.Network.trim() == ''" @click="addAclEntry()">Add</button>
+            </li>
+          </ul>
+        </template>
+
+        <!-- tablet and desktop: the access list table -->
+        <div class="ov-routes-wrap" v-else>
+          <table class="ov-routes">
+            <thead>
+              <tr>
+                <th scope="col">Network</th>
+                <th scope="col">Description</th>
+                <th scope="col" v-if="serverRole == 'master'"><span class="visually-hidden">Action</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(entry, index) in dialog.ccd.AccessList" :key="index">
+                <template v-if="serverRole == 'slave'">
+                  <td>{{ entry.Network }}</td>
+                  <td>{{ entry.Description }}</td>
+                </template>
+                <template v-else>
+                  <td><input class="ov-input" aria-label="Access list network" v-model="entry.Network"></td>
+                  <td><input class="ov-input" aria-label="Access list description" v-model="entry.Description"></td>
+                  <td class="ov-routes-act"><button type="button" class="ov-btn ov-btn-danger-outline" :aria-label="'Delete access list entry ' + entry.Network" @click="dialog.ccd.AccessList.splice(index, 1)">Delete</button></td>
+                </template>
+              </tr>
+            </tbody>
+            <tbody v-if="serverRole == 'master'">
+              <tr class="ov-newroute-cap"><td colspan="3">New entry</td></tr>
+              <tr>
+                <td><input type="text" class="ov-input" aria-label="Access list network" placeholder="10.1.0.0/16 or fd00:1::/64" v-model="dialog.newAcl.Network"></td>
+                <td><input type="text" class="ov-input" aria-label="Access list description" v-model="dialog.newAcl.Description"></td>
+                <td class="ov-routes-act"><button type="button" class="ov-btn" aria-label="Add access list entry" :disabled="dialog.newAcl.Network.trim() == ''" @click="addAclEntry()">Add</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="ov-alert ov-alert-lines" role="alert" v-if="serverRole == 'master' && aclAddressWarning != ''">{{ aclAddressWarning }}<template v-for="hint in aclAddressHints" :key="hint"><br>{{ hint }}</template></div>
+        <div class="ov-alert ov-alert-lines" role="alert" v-if="serverRole == 'master' && aclRemoving">No networks listed. Saving removes the restriction: {{ dialog.username }} will reach everything the server routes.</div>
+      </section>
     </form>
-    <div class="ov-alert" role="alert" v-if="dialog.error">{{ dialog.error }}</div>
+    <div class="ov-alert ov-alert-lines" role="alert" v-if="dialog.error">{{ dialog.error }}</div>
     <template #footer>
       <button type="button" class="ov-btn" data-dialog-cancel data-dialog-close :disabled="dialog.busy" @click="closeDialog()">{{ serverRole == 'master' ? 'Cancel' : 'Close' }}</button>
-      <button type="submit" form="dialog-form" class="ov-btn ov-btn-primary" v-if="serverRole == 'master'" :disabled="!dialog.loaded || dialog.busy || offline">{{ dialog.busy ? 'Saving…' : 'Save' }}</button>
+      <button type="submit" form="dialog-form" class="ov-btn ov-btn-primary" v-if="serverRole == 'master'" :disabled="!dialog.loaded || dialog.busy || offline || aclAddressWarning != ''">{{ dialog.busy ? 'Saving…' : (aclRemoving ? 'Save and remove restriction' : 'Save') }}</button>
     </template>
   </app-dialog>
 
