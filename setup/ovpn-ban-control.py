@@ -15,6 +15,24 @@ only; an unban may name the network a ban list row shows, "2001:db8:1:2::/64", a
 
     <id>.result  {"ok":true|false,"message":"..."}
 
+The access list protocol of the panel (SPEC.md 3.7) uses three more actions, each with its own closed key set (any other key, a missing
+required key, a null or a wrong type is a bad request, answered like a bad ban request; the tool is not run):
+
+    {"id":"<id>","action":"acl-hold","user":"<name>","change":"<change id>"[,"addrs":["<address>",...1 to 4]][,"serial":<n>]}
+    {"id":"<id>","action":"acl-sync"[,"user":"<name>"][,"serial":<n>]}
+    {"id":"<id>","action":"acl-release","user":"<name>","change":"<change id>"[,"serial":<n>]}
+
+<name> is a user name of the legacy name rule [A-Za-z0-9_.@-]{1,255}, not "." or ".."; <change id> is 1 to 64 characters of [A-Za-z0-9_-];
+an address matches the pattern of a ban address; <n> is a whole number from 0 to 2^64-1. Only "acl-hold" may carry addresses: it is the one
+step that reserves (quarantines) addresses. They run ovpn-acl.sh (OVPN_ACL_TOOL, default /usr/local/sbin/ovpn-acl.sh) through subprocess
+with a fixed argument vector, no shell:  hold NAME CHANGE [ADDR ...]   sync [--user NAME]   release NAME CHANGE.
+The answer's "message" is only the fields of the "ovpn-acl-result" line of the tool (never text from the request), led by the name of the
+subcommand:  "sync serial=5 gen=<id> boot=<id> rules=ok users=1 broken=0 holds=0 user=r held=no".  "ok" is true only when the tool exited 0,
+printed its result line, the line says rules=ok and, when the request carried "serial", the line's serial is not lower. Anything else is
+"ok":false with the fields (when there are any), then " | " and a fixed sentence: a missing, lower or unreadable serial is never a confirmation. A run
+that takes longer than ACL_TIMEOUT seconds is killed. When the line says broken is not 0, an ok answer ends with " | <n> user(s) have a broken access list,
+see the server log". The panel reads the message by splitting it at white space, so the fields are always followed by a space, never by a mark.
+
 <id> is 1 to 64 characters of [A-Za-z0-9_-] and equals the "id" of the request. The result name comes from the file name, never
 from the content. The watcher polls every 0.5 s and handles one request per poll:
 
@@ -34,7 +52,8 @@ start (no symlink is followed, only regular files of the owner are read), so rep
 Between requests the watcher runs "ovpn-ban.sh expire" every OVPN_BAN_SWEEP_SECONDS (default 30) seconds: that is what lifts a temporary ban
 whose time has passed (the escalation lengths are longer than the bantime of the fail2ban jail, which only schedules its own unban).
 
-Environment: OVPN_BAN_TOOL (default /usr/local/sbin/ovpn-ban.sh) and everything ovpn-ban.sh reads (OVPN_BAN_STATE, OVPN_BAN_PORT, ...,
+Environment: OVPN_ACL_TOOL (default /usr/local/sbin/ovpn-acl.sh; it reads its own OVPN_ACL_* settings from the same environment),
+OVPN_BAN_TOOL (default /usr/local/sbin/ovpn-ban.sh) and everything ovpn-ban.sh reads (OVPN_BAN_STATE, OVPN_BAN_PORT, ...,
 and the OVPN_TELEGRAM_* settings for the notification of a new ban); OVPN_BAN_CONTROL_POLL (seconds, default 0.5, tests only).
 """
 
@@ -63,6 +82,30 @@ IP_RE = re.compile(r"^[0-9A-Fa-f:.]{2,45}$")
 NET_RE = re.compile(r"^[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?$")  # an unban may name the network of a ban list row
 REASON_RE = re.compile(r"^[A-Za-z0-9 ._:-]{0,120}$")
 KEYS = {"id", "action", "ip", "reason", "force", "minutes"}
+
+# the access list actions (SPEC.md 3.7): closed key sets, each action its own
+DEFAULT_ACL_TOOL = "/usr/local/sbin/ovpn-acl.sh"
+ACL_TIMEOUT = 20  # SPEC.md section 10, M2: a run that takes longer is killed and counts as a failed run
+ACL_ACTIONS = ("acl-hold", "acl-sync", "acl-release")  # a tuple, never a set: a request may carry an unhashable "action"
+ACL_REQUIRED = {"acl-hold": {"user", "change"}, "acl-sync": set(), "acl-release": {"user", "change"}}
+ACL_OPTIONAL = {"acl-hold": {"addrs", "serial"}, "acl-sync": {"user", "serial"}, "acl-release": {"serial"}}
+ACL_SUBCOMMAND = {"acl-hold": "hold", "acl-sync": "sync", "acl-release": "release"}
+ACL_NAME_RE = re.compile(r"[A-Za-z0-9_.@-]{1,255}")  # the legacy user name rule, which contains the current one
+ACL_CHANGE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+ACL_MAX_ADDRS = 4
+ACL_MAX_SERIAL = 2**64 - 1
+# the fields of the "ovpn-acl-result" line that are passed on, in this order, each with the only form of value that is passed on
+ACL_FIELDS = (("serial", re.compile(r"[0-9]{1,20}")), ("gen", re.compile(r"[A-Za-z0-9_.-]{1,64}")), ("boot", re.compile(r"[A-Za-z0-9_.-]{1,40}")),
+              ("rules", re.compile(r"ok|failed")), ("users", re.compile(r"[0-9]{1,9}")), ("broken", re.compile(r"[0-9]{1,9}")),
+              ("holds", re.compile(r"[0-9]{1,9}")), ("user", re.compile(r"[A-Za-z-]")), ("held", re.compile(r"yes|no")))
+# what an exit status of the tool means (SPEC.md 3.5), in words that contain nothing of the request and no key=value pair
+ACL_EXIT_TEXT = {
+    1: "the rules are in place but an access list is broken",
+    2: "the rules are not in place",
+    3: "the policy is unknown on the VPN server",
+    4: "the run did not start, nothing was changed",
+    64: "the tool refused the request",
+}
 
 running = True
 
@@ -126,6 +169,8 @@ def parse_request(data, stem):
         raise BadRequest("request is not valid JSON") from None
     if not isinstance(req, dict):
         raise BadRequest("request must be a JSON object")
+    if req.get("action") in ACL_ACTIONS:
+        return parse_acl_request(req, stem)
     if not set(req) <= KEYS or not {"id", "action", "ip"} <= set(req):
         raise BadRequest("request needs id, action and ip (reason, force and minutes are optional); no other keys")
     rid, action, ip, reason = req["id"], req["action"], req["ip"], req.get("reason", "")
@@ -147,6 +192,36 @@ def parse_request(data, stem):
     if action == "unban" and (force or minutes is not None):
         raise BadRequest("force and minutes apply to ban only")
     return action, ip, reason, force, minutes
+
+
+def acl_whole_number(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= ACL_MAX_SERIAL
+
+
+def parse_acl_request(req, stem):
+    """An acl-hold, acl-sync or acl-release request (the key sets of SPEC.md 3.7). Returns (action, user, change, addrs, serial); what the
+    request does not carry is None (addrs: an empty tuple). Strict like the ban path: no other key, nothing null, nothing of the wrong type."""
+    action = req["action"]
+    keys = set(req)
+    if "id" not in keys or not keys <= {"id", "action"} | ACL_REQUIRED[action] | ACL_OPTIONAL[action] or not ACL_REQUIRED[action] <= keys:
+        need = ", ".join(sorted(ACL_REQUIRED[action])) or "nothing else"
+        may = ", ".join(sorted(ACL_OPTIONAL[action]))
+        raise BadRequest(f"{action} needs id, action and {need} ({may} optional); no other keys")
+    rid = req["id"]
+    if not isinstance(rid, str) or not ID_RE.match(rid) or rid != stem:
+        raise BadRequest("id must be [A-Za-z0-9_-]{1,64} and equal the request file name")
+    user, change, addrs, serial = req.get("user"), req.get("change"), req.get("addrs", ()), req.get("serial")
+    if "user" in req and (not isinstance(user, str) or not ACL_NAME_RE.fullmatch(user) or user in (".", "..")):
+        raise BadRequest("user must be a user name of [A-Za-z0-9_.@-]{1,255}, not . or ..")
+    if "change" in req and (not isinstance(change, str) or not ACL_CHANGE_RE.fullmatch(change)):
+        raise BadRequest("change must be [A-Za-z0-9_-]{1,64}")
+    if "addrs" in req:
+        if not isinstance(addrs, list) or not 1 <= len(addrs) <= ACL_MAX_ADDRS or not all(isinstance(a, str) and IP_RE.fullmatch(a) for a in addrs):
+            raise BadRequest(f"addrs must list 1 to {ACL_MAX_ADDRS} addresses")
+        addrs = tuple(addrs)
+    if "serial" in req and not acl_whole_number(serial):
+        raise BadRequest("serial must be a whole number from 0 to 18446744073709551615")
+    return action, user, change, addrs, serial
 
 
 def duration_text(seconds):
@@ -228,6 +303,80 @@ def run_tool(tool, action, ip, reason, force=False, minutes=None):
     return False, (line[len("ovpn-ban: "):][:200] if line else f"ban tool failed (exit {proc.returncode})")
 
 
+def acl_answer(sub, stdout):
+    """What the tool's result line says, reduced to the fields in ACL_FIELDS, each in its one accepted form. Returns (text, fields); both are
+    None when there is no usable line: none at all, or one that names a field twice (which of the two is true is not for the watcher to guess).
+    hold and release end in a sync run, so the tool prints one kind of line."""
+    names = {k for k, _ in ACL_FIELDS}
+    for ln in stdout.splitlines():
+        parts = ln.split()
+        if len(parts) < 2 or parts[0] != "ovpn-acl-result" or parts[1] != "sync":
+            continue
+        seen = {}
+        for p in parts[2:]:
+            k, sep, v = p.partition("=")
+            if not sep:
+                continue
+            if k in names and k in seen:
+                return None, None
+            seen.setdefault(k, v)
+        kept = {k: seen[k] for k, rx in ACL_FIELDS if k in seen and rx.fullmatch(seen[k])}
+        return sub + " " + " ".join(f"{k}={kept[k]}" for k, _ in ACL_FIELDS if k in kept), kept
+    return None, None
+
+
+def run_acl(tool, action, user, change, addrs, serial):
+    """Fixed argument vectors, no shell, a process group that is killed after ACL_TIMEOUT. Returns (ok, message). ok means: exit status 0,
+    a result line, rules=ok and, when the request carried a serial, a serial in the line that is not lower. Nothing else is a confirmation."""
+    sub = ACL_SUBCOMMAND[action]
+    if action == "acl-hold":
+        argv = [tool, "hold", user, change, *addrs]
+    elif action == "acl-release":
+        argv = [tool, "release", user, change]
+    else:
+        argv = [tool, "sync"] + (["--user", user] if user is not None else [])
+    try:
+        proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+    except OSError as exc:
+        return False, f"cannot run the acl tool ({type(exc).__name__})"
+    try:
+        out, err = proc.communicate(timeout=ACL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return False, f"{sub} timed out after {ACL_TIMEOUT} s and was stopped"
+    stdout = out.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        # the first diagnostic of the tool goes to the log only, as printable ASCII: it may name files of the ccd directory
+        first = next(iter(err.decode("utf-8", "replace").strip().splitlines()), "")
+        log(f"acl {sub} failed (exit {proc.returncode}): {re.sub(r'[^ -~]', '?', first)[:200]}")
+    head, fields = acl_answer(sub, stdout)
+    why = ACL_EXIT_TEXT.get(proc.returncode, f"the acl tool failed (exit {proc.returncode})")
+    if proc.returncode != 0:
+        return False, f"{head} | {why}" if head else why
+    if fields is None:
+        return False, "the acl tool printed no result line"
+    head = head or sub
+    if fields.get("rules") != "ok":
+        return False, f"{head} | the rules are not confirmed"
+    if serial is not None:
+        got = int(fields["serial"]) if "serial" in fields else None
+        if got is None:
+            return False, f"{head} | the result line carries no serial"
+        if got < serial:
+            return False, f"{head} | the answer is for serial {got}, older than the {serial} asked for"
+    if fields.get("broken", "0") not in ("0", ""):
+        head += f" | {fields['broken']} user(s) have a broken access list, see the server log"
+    return True, head
+
+
 def sweep(tool):
     """Lift the temporary bans that ran out and reconcile the rules with the ban list (ovpn-ban.sh expire). A failure is a log line with the
     first diagnostic of the tool, never an error of the watcher."""
@@ -259,7 +408,7 @@ def remove_entry(dfd, name):
         pass
 
 
-def handle(dfd, name, stem, tool):
+def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL):
     claimed = f"{stem}.proc"
     try:
         os.stat(f"{stem}.result", dir_fd=dfd, follow_symlinks=False)
@@ -271,8 +420,12 @@ def handle(dfd, name, stem, tool):
     os.rename(name, claimed, src_dir_fd=dfd, dst_dir_fd=dfd)  # claimed: it can never be picked up again
     try:
         try:
-            action, ip, reason, force, minutes = parse_request(read_request(dfd, claimed), stem)
-            ok, message = run_tool(tool, action, ip, reason, force, minutes)
+            parsed = parse_request(read_request(dfd, claimed), stem)
+            action = parsed[0]
+            if action in ACL_ACTIONS:
+                ok, message = run_acl(acl_tool, *parsed)
+            else:
+                ok, message = run_tool(tool, *parsed)
             log(f"request {stem}: {action} -> {'ok' if ok else 'failed'}")
         except BadRequest as exc:
             ok, message = False, str(exc)
@@ -339,6 +492,7 @@ def main(argv):
         print(f"usage: {PROG} [CONTROL_DIR]  (default $OVPN_BAN_CONTROL_DIR)", file=sys.stderr)
         return 2
     tool = os.environ.get("OVPN_BAN_TOOL", DEFAULT_TOOL)
+    acl_tool = os.environ.get("OVPN_ACL_TOOL", DEFAULT_ACL_TOOL)
     try:
         poll = float(os.environ.get("OVPN_BAN_CONTROL_POLL", POLL_SECONDS))
     except ValueError:
@@ -364,7 +518,7 @@ def main(argv):
             for name in sorted(n for n in os.listdir(dfd) if n.endswith(".req")):
                 m = REQ_RE.match(name)
                 if m:
-                    handle(dfd, name, m.group(1), tool)
+                    handle(dfd, name, m.group(1), tool, acl_tool)
                     break  # one request per poll
                 drop_unnamed(dfd, name)
             expire_results(dfd, time.time())
