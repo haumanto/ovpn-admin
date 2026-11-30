@@ -484,6 +484,10 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		appliedDetail += fmt.Sprintf(" (access list: %d entries)", len(*ccd.AccessList)) // never the networks
 	}
 	failDetail := applyStatus
+	if out.AuditNote != "" {
+		// the case B gate: no policy was sent. The trail says why, so that nobody reads it later as an enforced change.
+		appliedDetail += "; " + out.AuditNote
+	}
 	if out.AuditDetail != "" {
 		// C8 of the change protocol: the two facts, the number of entries and the manifest serial; no network
 		appliedDetail, failDetail = out.AuditDetail, out.AuditDetail

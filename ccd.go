@@ -258,8 +258,17 @@ type ccdOutcome struct {
 	Saved       bool
 	Enforcement string // "confirmed" | "unknown"
 	AuditDetail string // set when the change protocol ran
+	AuditNote   string // set when a case B save took the gate: the trail says the VPN server has no access list support
 	Finish      func(recorded bool)
 }
+
+// The case B gate (see modifyCcdOutcome). aclNoSupportMessage is the 422 for a save that adds or keeps an access list while the
+// VPN server has published no acl-capability; aclGatedAuditDetail is what the trail says about a gated case B save.
+const (
+	aclNoSupportMessage = "Access lists cannot be enforced: the VPN server has not published acl-capability, so it has no access list support (its image is older than this panel). Remove the access list, or upgrade the VPN image to the same version as the panel, then save again. Nothing was changed."
+
+	aclGatedAuditDetail = "the VPN server has no access list support (acl-capability is absent): no policy was sent, no enforcement is claimed"
+)
 
 // ccdFailureBody is the body of a 503 (SHARED INTERFACE CONTRACT with the frontend, SPEC.md 3.7 "Answer"): the two facts
 // as separate fields next to the sentence, so that the page never parses English.
@@ -319,7 +328,11 @@ func (oAdmin *OvpnAdmin) modifyCcdOutcome(ccd Ccd) (res ccdOutcome) {
 		}
 	}()
 
-	normalized, old, err := validateCcdFull(ccd)
+	// the capability of the VPN server is read at most once in this call, by whoever asks first (the validation V12, the
+	// early refusal, the gate below); every question of this save gets that one answer
+	capab := sync.OnceValue(readAclCapability)
+
+	normalized, old, err := validateCcdFullCap(ccd, capab)
 	if err != nil {
 		var stateErr ccdStateError
 		if errors.As(err, &stateErr) {
@@ -362,7 +375,27 @@ func (oAdmin *OvpnAdmin) modifyCcdOutcome(ccd Ccd) (res ccdOutcome) {
 
 	note := unconfirmedAddressNote(normalized, old, len(list) > 0)
 
+	// The case B gate (PROTOCOL-NOTES.md, "The case B gate"). A VPN image that never published acl-capability is an
+	// older image: it has no hook, no rules and no rule script, so a save without a list has no policy for the protocol to
+	// confirm and is the v0.1.x save. The capability is read ONCE, here, and this one read decides everything below. Only
+	// the exact state "absent" counts (not "unreadable", not "unsupported", not "ok"), and only case B takes the gate: no
+	// list before AND no list after. A list after (C, D, E) is refused with a sentence before C1; a list that is removed
+	// (F) stays in the protocol and stays 503, because removing a restriction must never succeed silently.
+	gatedCaseB := false
 	if aclChangeProtocol && blockChanged {
+		kase, _ := aclChangeCase(old, text, list)
+		if capab().State == "absent" {
+			if len(list) > 0 {
+				return fail(http.StatusUnprocessableEntity, aclNoSupportMessage, false)
+			}
+			gatedCaseB = kase == "B" && len(old.List) == 0 && old.ListErr == nil
+		}
+	}
+	if gatedCaseB {
+		res.AuditNote = aclGatedAuditDetail
+	}
+
+	if aclChangeProtocol && blockChanged && !gatedCaseB {
 		// cases B to F of SPEC.md 3.7: the change protocol. C1: the journal.
 		e, err := aclNewChangeEntry(old, normalized.User, text, list)
 		if err != nil {
@@ -438,6 +471,24 @@ func (oAdmin *OvpnAdmin) modifyCcdOutcome(ccd Ccd) (res ccdOutcome) {
 	}
 	res.Status, res.Message, res.Saved = http.StatusOK, msg, true
 	return res
+}
+
+// aclListSaveMovesBlock: a save with a list after it (len(listAfter) > 0) that changes what the policy block holds, as far as
+// the request and the stored state can tell before the file is rendered: another list, or other fixed addresses. It is the
+// early form of blockChanged for the list cases C, D and E (never B or F, which have no list after).
+func aclListSaveMovesBlock(old ccdOldState, listAfter []ccdAccessEntry, addrs []netip.Addr) bool {
+	if len(listAfter) == 0 {
+		return false
+	}
+	if len(old.List) != len(listAfter) {
+		return true
+	}
+	for i := range listAfter {
+		if old.List[i] != listAfter[i] {
+			return true
+		}
+	}
+	return strings.Join(aclAddrStrings(storedFixedAddrs(old)), ",") != strings.Join(aclAddrStrings(addrs), ",")
 }
 
 // unconfirmedAddressNote: a new fixed address for a user without a list is accepted against the panel's own plan when the
@@ -566,6 +617,13 @@ func validateCcd(ccd Ccd) (Ccd, error) {
 // state is read once the user name is known to be safe, and an error of that read ends the call before any other check
 // (ccdStateError, HTTP 503).
 func validateCcdFull(ccd Ccd) (Ccd, ccdOldState, error) {
+	return validateCcdFullCap(ccd, readAclCapability)
+}
+
+// validateCcdFullCap is validateCcdFull with the reader of the capability file given by the caller. A caller that decides
+// on the capability itself (modifyCcdOutcome, the case B gate) passes one memoized reader, so that the validation and the
+// decision use the same single read.
+func validateCcdFullCap(ccd Ccd, capab func() aclCapability) (Ccd, ccdOldState, error) {
 	if err := validateUsername(ccd.User); err != nil {
 		return Ccd{}, ccdOldState{}, err
 	}
@@ -576,7 +634,7 @@ func validateCcdFull(ccd Ccd) (Ccd, ccdOldState, error) {
 	if err != nil {
 		return Ccd{}, ccdOldState{}, err
 	}
-	out, err := validateCcdAgainst(ccd, old)
+	out, err := validateCcdAgainstCap(ccd, old, capab)
 	if err != nil {
 		return Ccd{}, ccdOldState{}, err
 	}
@@ -584,6 +642,10 @@ func validateCcdFull(ccd Ccd) (Ccd, ccdOldState, error) {
 }
 
 func validateCcdAgainst(ccd Ccd, old ccdOldState) (Ccd, error) {
+	return validateCcdAgainstCap(ccd, old, readAclCapability)
+}
+
+func validateCcdAgainstCap(ccd Ccd, old ccdOldState, capabilityOf func() aclCapability) (Ccd, error) {
 	out := Ccd{User: ccd.User, CustomRoutes: []ccdRoute{}}
 
 	var staticAddrs []netip.Addr
@@ -640,8 +702,15 @@ func validateCcdAgainst(ccd Ccd, old ccdOldState) (Ccd, error) {
 		if ovpnNetworkV6.IsValid() && !v6.IsValid() { // V9
 			return Ccd{}, aclValidationError("An access list needs a static IPv6 address on this server. Set ClientAddressIPv6 or remove the access list")
 		}
-		if capab := readAclCapability(); capab.State == "unsupported" || capab.State == "unreadable" { // V12
+		capab := capabilityOf()
+		if capab.State == "unsupported" || capab.State == "unreadable" { // V12
 			return Ccd{}, aclValidationError("Access lists cannot be enforced on this server: %s. Nothing was changed", capab.Reason)
+		}
+		// the case B gate, the refusal half: a list that is added or kept in a save that changes the policy block cannot be
+		// enforced by a VPN server that never published acl-capability. This comes before V10, whose sentence names the
+		// address plan and not the missing support. The authoritative check is in modifyCcdOutcome, on the same read.
+		if capab.State == "absent" && aclChangeProtocol && aclListSaveMovesBlock(old, listAfter, staticAddrs) {
+			return Ccd{}, inputError{aclNoSupportMessage}
 		}
 	}
 	// V10: the rules FA1 to FA4 of the address plan
