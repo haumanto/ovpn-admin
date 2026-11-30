@@ -7,6 +7,8 @@
 {{- $openvpnNetworkAddress := index $openvpnNetworkParts 0 }}
 {{- $openvpnNetworkNetmask := index $openvpnNetworkParts 1 }}
 {{- $openvpnNetworkIPv6 := .Values.openvpn.subnetIPv6 | default "" }}
+{{- /* Automatic address range FIRST-LAST (RANGE-SPLIT.md 2.2). Not judged here: ovpn-pool.sh judges it when the pod starts. */}}
+{{- $openvpnPoolRange := .Values.openvpn.poolRange | default "" | toString }}
 {{- if and $openvpnNetworkIPv6 (not (contains "/" $openvpnNetworkIPv6)) }}
 {{- fail "openvpn.subnetIPv6 must be in the CIDR format, e.g. fd00:16:200::/64" }}
 {{- end }}
@@ -42,10 +44,7 @@ data:
     cipher AES-256-GCM
     duplicate-cn
 
-    server {{ $openvpnNetworkAddress }} {{ $openvpnNetworkNetmask }}
-    {{- with $openvpnNetworkIPv6 }}
-    server-ipv6 {{ . }}
-    {{- end }}
+    server {{ $openvpnNetworkAddress }} {{ $openvpnNetworkNetmask }} nopool
 
     topology subnet
     push "topology subnet"
@@ -95,6 +94,88 @@ data:
         mknod /dev/net/tun c 10 200
     fi
 
+    # Address plan, access list rules, start order (RANGE-SPLIT.md section 5, SPEC.md 3.7). Order: (1) export the plan inputs, (2) compute
+    # the plan, (3) print the plan line, (4) read the pool options into the argument list, then write "launch", run
+    # "ovpn-acl.sh sync --boot", and last start openvpn with the same arguments. ovpn-acl.sh writes acl-capability and address-plan
+    # itself (into its queue directory when that exists); this entrypoint writes no plan file.
+    # NOT here yet, added with the chart card for the panel volume: the wait for +ovpn-acl-manifest, "ovpn-acl.sh sync" after it, and
+    # "ovpn-pool.sh check" after that. On a new pod the ccd directory is empty before the wait, so a check now would say "no conflict"
+    # about nothing (RANGE-SPLIT.md 3.2 (b)).
+    export OVPN_SERVER_NET={{ $openvpnNetworkAddress | replace "'" "'\"'\"'" | squote }}
+    export OVPN_SERVER_MASK={{ $openvpnNetworkNetmask | replace "'" "'\"'\"'" | squote }}
+    export OVPN_SERVER_NET6={{ $openvpnNetworkIPv6 | replace "'" "'\"'\"'" | squote }}
+    export OVPN_POOL_RANGE={{ $openvpnPoolRange | replace "'" "'\"'\"'" | squote }}
+
+    if ! ovpn_pool_plan="$(sh /etc/openvpn/setup/ovpn-pool.sh plan)"; then
+      echo "ERROR: the address plan cannot be computed (message above); check openvpn.subnet, openvpn.subnetIPv6 and openvpn.poolRange" >&2
+      exit 1
+    fi
+    if ! ovpn_pool_args="$(sh /etc/openvpn/setup/ovpn-pool.sh openvpn-args)"; then
+      echo "ERROR: the pool options of OpenVPN cannot be computed (message above)" >&2
+      exit 1
+    fi
+
+    # plan_get KEY: the value of a "key=value" line of the plan (empty when the key is absent, as the IPv6 keys are without IPv6)
+    plan_get() {
+      printf '%s\n' "$ovpn_pool_plan" | sed -n "s/^$1=//p"
+    }
+    # plan_ranges "A-B C-D": "A to B and C to D", "none" for an empty list
+    plan_ranges() {
+      ap_out=""
+      for ap_r in $1; do
+        ap_out="${ap_out:+$ap_out and }${ap_r%%-*} to ${ap_r#*-}"
+      done
+      printf '%s' "${ap_out:-none}"
+    }
+    address_plan_line() {
+      ap_auto="$(plan_get auto4)"
+      ap_count="$(plan_get auto4_count)"
+      ap_cap="$(plan_get auto_capacity)"
+      ap_line="address plan: automatic ${ap_auto%%-*} to ${ap_auto#*-} ($ap_count), fixed $(plan_ranges "$(plan_get fixed4)") ($(plan_get fixed4_count))"
+      ap_auto6="$(plan_get auto6)"
+      if [ -n "$ap_auto6" ]; then
+        ap_line="$ap_line; IPv6 automatic ${ap_auto6%%-*} to ${ap_auto6#*-}"
+      fi
+      if [ -n "$ap_cap" ] && [ "$ap_cap" -lt "$ap_count" ]; then
+        ap_line="$ap_line; at most $ap_cap automatic clients at once"
+      fi
+      printf '%s (source: %s)\n' "$ap_line" "$(plan_get source)"
+    }
+    address_plan_line
+
+    # the options after "nopool" (that word is on the server line of openvpn.conf), one line per argument
+    set --
+    while IFS= read -r pool_arg; do
+      set -- "$@" "$pool_arg"
+    done <<EOF
+    ${ovpn_pool_args}
+    EOF
+
+    # launch: the exact arguments openvpn is started with, one per line. A failure is loud and does not stop the pod: the rule script then
+    # reports the server as unsupported, so users without a list connect and restricted users are refused.
+    acl_state_dir="${OVPN_ACL_DIR:-/run/ovpn-acl}"
+    if mkdir -p "$acl_state_dir" && chmod 0755 "$acl_state_dir" \
+      && printf '%s\n' --config /etc/openvpn/openvpn.conf "$@" >"$acl_state_dir/launch.new" && chmod 0644 "$acl_state_dir/launch.new" \
+      && mv -f "$acl_state_dir/launch.new" "$acl_state_dir/launch"; then
+      echo "access list: launch written to $acl_state_dir/launch"
+    else
+      echo "ERROR: cannot write $acl_state_dir/launch: the rule script cannot confirm the server configuration, access lists are refused" >&2
+    fi
+
+    # sync --boot, before openvpn. Exit 4 is the only status that stops the pod (old state cannot be removed, or the lock is not free).
+    # 3 is normal on a new pod (no manifest yet); 1 and 2 are results the connect hook enforces; anything else is loud and the pod starts.
+    sh /etc/openvpn/setup/ovpn-acl.sh sync --boot
+    acl_rc=$?
+    case "$acl_rc" in
+      0) echo "access list: ovpn-acl.sh sync --boot finished, rules ok" ;;
+      3) echo "WARNING: ovpn-acl.sh sync --boot exited 3: policy unknown (no valid manifest yet). Normal on a new pod: the connect hook admits nobody until the manifest is published and a sync has read it." >&2 ;;
+      4)
+        echo "ERROR: ovpn-acl.sh sync --boot exited 4: the old access list state could not be removed or the lock was not free; stopping the pod" >&2
+        exit 1
+        ;;
+      *) echo "ERROR: ovpn-acl.sh sync --boot exited $acl_rc (1 broken user, 2 rules not confirmed, other: the script failed): see the lines above. The pod starts; the connect hook refuses the users the rules do not cover." >&2 ;;
+    esac
+
     wait_file() {
       file_path="$1"
       while true; do
@@ -115,4 +196,4 @@ data:
     wait_file "$easyrsa_path/pki/dh.pem"
     wait_file "$easyrsa_path/pki/crl.pem"
 
-    openvpn --config /etc/openvpn/openvpn.conf
+    openvpn --config /etc/openvpn/openvpn.conf "$@"

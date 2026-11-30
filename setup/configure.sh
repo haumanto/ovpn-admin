@@ -7,13 +7,19 @@ SERVER_CERT="${EASY_RSA_LOC}/pki/issued/server.crt"
 # IPv4 pool for VPN clients (OpenVPN --server)
 OVPN_SRV_NET="${OVPN_SERVER_NET:-172.16.100.0}"
 OVPN_SRV_MASK="${OVPN_SERVER_MASK:-255.255.255.0}"
-# IPv6 pool for VPN clients in CIDR format (OpenVPN --server-ipv6), e.g. fd00:16:100::/64; empty = IPv6 disabled
+# IPv6 network for VPN clients in CIDR format, e.g. fd00:16:100::/64; empty = IPv6 disabled. OpenVPN gets it as the
+# options printed by "ovpn-pool.sh openvpn-args" (see the address plan block below), not as the one option that expands to them
 OVPN_SRV_NET6="${OVPN_SERVER_NET6:-}"
 # Listener transport (OpenVPN --proto): tcp = IPv4 only, tcp6 = dual-stack (IPv4 and IPv6 clients)
 OVPN_SRV_PROTO="${OVPN_PROTO:-tcp}"
 # OpenVPN listener port inside the container (--port at the end of this script). One value feeds the openvpn command line
 # and the ban jumps; the published host port (right side of the compose "ports" mapping) must point at it
 OVPN_SRV_PORT="${OVPN_SERVER_PORT:-1194}"
+# Optional automatic address range FIRST-LAST inside the VPN network (RANGE-SPLIT.md 2.2); empty = the default split (the first
+# three quarters automatic, the rest fixed). Exported, together with the resolved network settings, so that ovpn-pool.sh (here),
+# ovpn-acl.sh, the watcher and the supervisor all compute the plan from the same values.
+export OVPN_POOL_RANGE="${OVPN_POOL_RANGE:-}"
+export OVPN_SERVER_NET="${OVPN_SRV_NET}" OVPN_SERVER_MASK="${OVPN_SRV_MASK}" OVPN_SERVER_NET6="${OVPN_SRV_NET6}"
 
 # Ban engine (fail2ban, see start_fail2ban below). Every value is validated here, before anything is changed:
 # a bad value stops the container at startup instead of producing a broken fail2ban config.
@@ -106,6 +112,53 @@ if ! [[ "${BAN_IGNOREIP}" =~ ^[0-9A-Fa-f:./]+( [0-9A-Fa-f:./]+)*$ ]]; then
   echo "ERROR: OVPN_BAN_IGNOREIP must be IP addresses or CIDR networks separated by single spaces" >&2
   exit 1
 fi
+
+# --- Address plan (RANGE-SPLIT.md 2.5), still the validation block: nothing has been changed yet ----------------------------------
+# ovpn-pool.sh owns all address arithmetic. "plan" and "openvpn-args" fail on the same bad settings (OVPN_POOL_RANGE, the network,
+# the mask, the IPv6 network) and say why on stderr; a failure stops the container here, with that message, before the first change
+# and before any plan line is printed. The helper is read from the setup directory because /usr/local/sbin is installed later.
+POOL_SOURCE="/etc/openvpn/setup/ovpn-pool.sh"
+if ! OVPN_POOL_PLAN="$(sh "${POOL_SOURCE}" plan)"; then
+  echo "ERROR: the address plan cannot be computed (message above); check OVPN_POOL_RANGE, OVPN_SERVER_NET, OVPN_SERVER_MASK and OVPN_SERVER_NET6. Stopping before anything is changed." >&2
+  exit 1
+fi
+if ! OVPN_POOL_ARGS_TEXT="$(sh "${POOL_SOURCE}" openvpn-args)"; then
+  echo "ERROR: the pool options of OpenVPN cannot be computed (message above). Stopping before anything is changed." >&2
+  exit 1
+fi
+# the options after "nopool", one line per element: an element is never split or joined again
+OVPN_POOL_ARGS=()
+while IFS= read -r pool_arg; do
+  OVPN_POOL_ARGS+=("${pool_arg}")
+done <<<"${OVPN_POOL_ARGS_TEXT}"
+
+# plan_get KEY: the value of a "key=value" line of the plan (empty when the key is absent, as the IPv6 keys are without IPv6)
+plan_get() {
+  printf '%s\n' "${OVPN_POOL_PLAN}" | sed -n "s/^$1=//p"
+}
+# plan_ranges "A-B C-D": "A to B and C to D", "none" for an empty list
+plan_ranges() {
+  ap_out=""
+  for ap_r in $1; do
+    ap_out="${ap_out:+${ap_out} and }${ap_r%%-*} to ${ap_r#*-}"
+  done
+  printf '%s' "${ap_out:-none}"
+}
+# the one line printed at every start (RANGE-SPLIT.md 2.5, change 5)
+address_plan_line() {
+  ap_auto="$(plan_get auto4)"
+  ap_count="$(plan_get auto4_count)"
+  ap_cap="$(plan_get auto_capacity)"
+  ap_line="address plan: automatic ${ap_auto%%-*} to ${ap_auto#*-} (${ap_count}), fixed $(plan_ranges "$(plan_get fixed4)") ($(plan_get fixed4_count))"
+  ap_auto6="$(plan_get auto6)"
+  if [ -n "${ap_auto6}" ]; then
+    ap_line="${ap_line}; IPv6 automatic ${ap_auto6%%-*} to ${ap_auto6#*-}"
+  fi
+  if [ -n "${ap_cap}" ] && [ "${ap_cap}" -lt "${ap_count}" ]; then
+    ap_line="${ap_line}; at most ${ap_cap} automatic clients at once"
+  fi
+  printf '%s (source: %s)\n' "${ap_line}" "$(plan_get source)"
+}
 
 
 # --- Telegram ban notifications ---------------------------------------------------------------------------------
@@ -279,7 +332,6 @@ admin_fence_add "$IPTABLES_BIN"
 # IPv6 counterpart of the selector above (default ip6tables; ip6tables-legacy together with iptables-legacy)
 IP6TABLES_BIN="${OVPN_IP6TABLES_BIN:-ip6tables}"
 
-OVPN_IPV6_ARGS=()
 # IPv6 capable listener (tcp6/udp6) without an IPv6 pool: the panel also listens on IPv6, so the rule is required there too
 if [ -z "${OVPN_SRV_NET6}" ] && [[ "${OVPN_SRV_PROTO}" == *6* ]]; then
   command -v "$IP6TABLES_BIN" >/dev/null 2>&1 || {
@@ -303,8 +355,6 @@ if [ -n "${OVPN_SRV_NET6}" ]; then
         "Set net.ipv6.conf.all.forwarding=1 for this container (e.g. docker compose 'sysctls'), otherwise IPv6 traffic of VPN clients is not routed." >&2
     fi
   fi
-
-  OVPN_IPV6_ARGS=(--server-ipv6 "${OVPN_SRV_NET6}")
 fi
 
 mkdir -p /dev/net
@@ -395,6 +445,14 @@ export OVPN_BAN_NOTIFY_LOG="${FAIL2BAN_LOG}"
 export OVPN_BAN_PORT="${BAN_PORT}" OVPN_BAN_PROTOS="${BAN_PROTOS}" OVPN_BAN_IPV6="${BAN_IPV6}" OVPN_BAN_IPV6_REQUIRED="${BAN_IPV6_REQUIRED}" OVPN_LISTEN_PORT="${ADMIN_PORT}"
 BAN_TOOL="/usr/local/sbin/ovpn-ban.sh"
 install -D -m 0755 /etc/openvpn/setup/ovpn-ban.sh "${BAN_TOOL}"
+# the address plan helper and the access list rule script, installed the same way (fresh at every start). ovpn-acl.sh finds
+# ovpn-pool.sh next to itself. The queue directory is the one layout.sh created above: ovpn-acl.sh publishes acl-capability and
+# address-plan there (it is the only writer of address-plan; this script writes no plan file).
+POOL_TOOL="/usr/local/sbin/ovpn-pool.sh"
+ACL_TOOL="/usr/local/sbin/ovpn-acl.sh"
+install -D -m 0755 /etc/openvpn/setup/ovpn-pool.sh "${POOL_TOOL}"
+install -D -m 0755 /etc/openvpn/setup/ovpn-acl.sh "${ACL_TOOL}"
+export OVPN_ACL_QUEUE_DIR="${STATE_CONTROL_DIR}"
 # manual ban/unban queue shared with the ovpn-admin container: a directory next to bans.tsv, owned by root, mode 0700 (the admin
 # container runs as root too); the watcher (started below, only with the ban engine) executes the requests through ovpn-ban.sh
 BAN_CONTROL_TOOL="/usr/local/sbin/ovpn-ban-control"
@@ -662,6 +720,60 @@ fi
   done
 ) &
 
+# --- Address plan, access list rules, start order (RANGE-SPLIT.md 2.5 and 5, SPEC.md 3.7) --------------------------------------
+# Steps before this point: the plan was computed in the validation block, nothing else was changed before it. From here: print the
+# plan line, write "launch" (the exact arguments OpenVPN is started with, one per line), run "ovpn-acl.sh sync --boot" before
+# OpenVPN starts, then run "ovpn-pool.sh check" once so that it can use the inventory the boot run has read. ovpn-acl.sh writes the
+# files acl-capability and address-plan itself; nothing here writes them.
+address_plan_line
+
+# one array for both uses, so that "launch" and the exec line below can never differ
+OPENVPN_ARGS=(--config /etc/openvpn/openvpn.conf --client-config-dir /etc/openvpn/ccd --port "${OVPN_SRV_PORT}" --proto "${OVPN_SRV_PROTO}" --management 127.0.0.1 8989 --dev tun0 --server "${OVPN_SRV_NET}" "${OVPN_SRV_MASK}" nopool "${OVPN_POOL_ARGS[@]}" --log-append "${OPENVPN_LOG}")
+ACL_STATE_DIR="${OVPN_ACL_DIR:-/run/ovpn-acl}"
+# a failure here is loud but does not stop the container (SPEC.md 3.7): without "launch" the rule script reports the server as
+# unsupported, so users without a list connect and restricted users are refused
+if mkdir -p "${ACL_STATE_DIR}" && chmod 0755 "${ACL_STATE_DIR}" \
+  && printf '%s\n' "${OPENVPN_ARGS[@]}" >"${ACL_STATE_DIR}/launch.new" && chmod 0644 "${ACL_STATE_DIR}/launch.new" \
+  && mv -f "${ACL_STATE_DIR}/launch.new" "${ACL_STATE_DIR}/launch"; then
+  echo "access list: launch written to ${ACL_STATE_DIR}/launch"
+else
+  echo "################################################################################" >&2
+  echo "ERROR: cannot write ${ACL_STATE_DIR}/launch: the rule script cannot confirm the server configuration, access lists are refused" >&2
+  echo "################################################################################" >&2
+fi
+
+# sync --boot: exit 4 is the only status that stops the container (the old state cannot be removed or the lock is not free). 3 on a
+# fresh start (no manifest yet) is normal; 1 (a broken user) and 2 (rules not confirmed) are results that the hook enforces.
+# Any other status is a loud error and the container still starts.
+if "${ACL_TOOL}" sync --boot; then
+  acl_rc=0
+else
+  acl_rc=$?
+fi
+case "${acl_rc}" in
+  0) echo "access list: ovpn-acl.sh sync --boot finished, rules ok" ;;
+  3)
+    echo "WARNING: ovpn-acl.sh sync --boot exited 3: policy unknown (no valid manifest yet). Normal on a first start: the connect hook admits nobody until the manifest is published and a sync has read it." >&2
+    ;;
+  4)
+    echo "ERROR: ovpn-acl.sh sync --boot exited 4: the old access list state could not be removed or the lock was not free; stopping the container" >&2
+    exit 1
+    ;;
+  *)
+    echo "################################################################################" >&2
+    echo "ERROR: ovpn-acl.sh sync --boot exited ${acl_rc} (1 broken user, 2 rules not confirmed, other: the script failed): see the lines above. The container starts; the connect hook refuses the users the rules do not cover." >&2
+    echo "################################################################################" >&2
+    ;;
+esac
+
+# the address check: lists fixed addresses that lie inside the automatic range. Its result never stops the container.
+if "${POOL_TOOL}" check; then
+  :
+else
+  pool_check_rc=$?
+  echo "WARNING: ovpn-pool.sh check exited ${pool_check_rc}: fixed addresses inside the automatic range, or entries that could not be checked (named above). Nothing was changed; the container starts." >&2
+fi
+
 # Startup check (audit H1): the admin panel fence must be in place right before OpenVPN starts, after everything above (the ban
 # engine included) has run. A missing rule stops the container: a future edit cannot silently reopen the panel to the tunnel.
 admin_fence_fail() {
@@ -677,4 +789,4 @@ else
 fi
 echo "admin panel fence: verified, tcp/${ADMIN_PORT} from tun+ is dropped"
 
-exec openvpn --config /etc/openvpn/openvpn.conf --client-config-dir /etc/openvpn/ccd --port "${OVPN_SRV_PORT}" --proto "${OVPN_SRV_PROTO}" --management 127.0.0.1 8989 --dev tun0 --server "${OVPN_SRV_NET}" "${OVPN_SRV_MASK}" "${OVPN_IPV6_ARGS[@]}" --log-append "${OPENVPN_LOG}"
+exec openvpn "${OPENVPN_ARGS[@]}"
