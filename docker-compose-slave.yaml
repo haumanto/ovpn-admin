@@ -11,6 +11,9 @@ services:
       OVPN_SERVER_NET: "192.168.100.0"
       OVPN_SERVER_MASK: "255.255.255.0"
       OVPN_SERVER_NET6: "fd00:192:168:100::/64"
+      # Automatic address range of the IPv4 pool, FIRST-LAST: the same variable and value as docker-compose.yaml (the master), because the
+      # slave receives the master's CCD files. Empty = the default split. The ovpn-admin service below gets the same value.
+      OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
       OVPN_PROTO: "tcp6"
       # IPv4 firewall backend; older Docker hosts set iptables-legacy
       OVPN_IPTABLES_BIN: "${OVPN_IPTABLES_BIN:-iptables}"
@@ -109,6 +112,8 @@ services:
       # Generate the sync token with: openssl rand -hex 32 (same value as OVPN_MASTER_TOKEN of docker-compose.yaml).
       # The slave panel serves every user's private key and the tls-auth key: keep it behind a TLS reverse proxy.
       OVPN_SLAVE: "1"
+      # automatic address range, must match OVPN_POOL_RANGE of the openvpn service above: the same shell variable feeds both (empty = the default split)
+      OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
       # HTTP Basic Auth of this slave's web UI and API (/ping stays open), compose refuses to start if they are unset
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"

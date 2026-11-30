@@ -68,6 +68,15 @@ Image tag: the explicit tag value, else the chart appVersion. Never master.
 {{- end }}
 
 {{/*
+The automatic address range, openvpn.poolRange (FIRST-LAST, empty = the default split). ONE helper, two users: the OVPN_POOL_RANGE of the VPN
+entrypoint (configmap.yaml) and the OVPN_POOL_RANGE of the panel container (deployment.yaml; the panel reads it as --ovpn.pool-range, main.go). The
+value is trimmed here, because the panel trims it before it parses it and the rule script does not.
+*/}}
+{{- define "openvpn-admin.poolRange" -}}
+{{- .Values.openvpn.poolRange | default "" | toString | trim -}}
+{{- end }}
+
+{{/*
 State directory of the panel (--state.dir). The panel's queue to the VPN server is <state dir>/control (banControlDir() in the panel).
 */}}
 {{- define "openvpn-admin.stateDir" -}}
