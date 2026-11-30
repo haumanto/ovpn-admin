@@ -84,6 +84,19 @@
     <!-- USERS -->
     <section v-show="view == 'users'" aria-labelledby="users-h">
       <h1 id="users-h" class="visually-hidden">Users</h1>
+      <!-- D4 (RANGE-SPLIT.md 4.3): a fixed address inside the automatic range, named from GET api/address-plan `conflicts`.
+           No dismiss button and nothing stored: it is there on every page load for as long as the plan reports a conflict, and absent (v-if) otherwise. -->
+      <div class="ov-banner ov-banner-warn ov-conflict" id="pool-conflict-bar" role="status" v-if="planConflicts.length > 0">
+        <svg class="ov-icon" aria-hidden="true"><use href="#i-info"/></svg>
+        <div class="ov-banner-body">
+          <p class="ov-conflict-text"><strong>{{ planConflicts.length }} {{ planConflicts.length == 1 ? 'user has' : 'users have' }} a fixed address inside the automatic range.</strong> No address was changed: the panel keeps each one as it is. The server can give such an address to someone else while its owner is offline.
+            <template v-if="serverRole == 'slave'">Fix it on the master.</template>
+            <template v-else>Open "Routes" for each user and pick an address in the fixed range<template v-if="planConflictFixedText != ''"> ({{ planConflictFixedText }})</template>.</template></p>
+          <ul class="ov-conflict-list" tabindex="0" aria-label="Users with a fixed address inside the automatic range">
+            <li class="ov-num" v-for="c in planConflicts" :key="c.user"><strong>{{ c.user }}</strong> ({{ c.addresses.join(', ') }})</li>
+          </ul>
+        </div>
+      </div>
       <!-- server certificate: days left from GET api/certs/expiry -->
       <section class="ov-cert-card" id="server-cert-card" aria-labelledby="server-cert-h" v-if="showServerCard">
         <div class="ov-cert-main">
@@ -604,6 +617,7 @@
         <h3 id="acl-heading" class="ov-acl-h">Access list</h3>
         <p class="ov-help">Empty: no restriction. With at least one network, the server forwards this user's traffic only to and from the networks listed here, and to the DNS server the VPN hands out. Hosts on a listed network can also connect to this user. Services on the VPN server itself are not covered by the list.</p>
         <p class="ov-help">The access list does not add routes. Add a route above for every network the user's device should send through the VPN.</p>
+        <p class="ov-help">A saved and confirmed list is a statement about the rules for this user's addresses. It says nothing about a session that is already connected.</p>
 
         <!-- phones: one card per entry -->
         <template v-if="isNarrow">
@@ -665,7 +679,7 @@
         </div>
 
         <div class="ov-alert ov-alert-lines" role="alert" v-if="serverRole == 'master' && aclAddressWarning != ''">{{ aclAddressWarning }}<template v-for="hint in aclAddressHints" :key="hint"><br>{{ hint }}</template></div>
-        <div class="ov-alert ov-alert-lines" role="alert" v-if="serverRole == 'master' && aclRemoving">No networks listed. Saving removes the restriction: {{ dialog.username }} will reach everything the server routes.</div>
+        <div class="ov-alert ov-alert-lines" role="alert" v-if="serverRole == 'master' && aclRemoving">No networks listed. Saving removes the restriction: the rules for {{ dialog.username }}'s addresses will allow everything the server routes. That is about the address rules, not about a session that is already connected.</div>
       </section>
     </form>
     <div class="ov-alert ov-alert-lines" role="alert" v-if="dialog.error">{{ dialog.error }}</div>
