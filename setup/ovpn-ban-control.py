@@ -52,9 +52,30 @@ start (no symlink is followed, only regular files of the owner are read), so rep
 Between requests the watcher runs "ovpn-ban.sh expire" every OVPN_BAN_SWEEP_SECONDS (default 30) seconds: that is what lifts a temporary ban
 whose time has passed (the escalation lengths are longer than the bantime of the fail2ban jail, which only schedules its own unban).
 
+Two threads (F6): this one does the ban, unban and the expiry sweep exactly as before and never waits for the rule script. The three access
+list actions are claimed and validated here, then handed to a second thread (AclWorker) that runs the rule script one run at a time. So a
+ban is never queued behind a policy sync, and the two kinds of work never share a tool run. The worker also
+
+  * coalesces: acl-sync requests that sit next to each other in its queue and name the same user (or none) are ONE tool run. Each of them is
+    answered with its own result file, built from that one run: the message shows the serial the run reported, and a request that carried
+    a "serial" is ok only when the run's serial is not lower (so a coalesced request is never confirmed by a run older than it asked for;
+    only requests queued BEFORE the run started join it). A hold or release is never merged and ends a coalescing block, so the order of a
+    user's hold, sync and release is kept;
+  * refreshes the rules by itself (F1): every OVPN_ACL_SYNC_SECONDS (default 30, 0 = off) when no request is waiting it runs
+    "ovpn-acl.sh sync", the same call the panel makes without a user. That is what reads a manifest the panel published without a request
+    and what renews the lease (OVPN_ACL_LEASE, default 120 s, in client-connect.sh): without it a restricted user is refused as soon as
+    the last run is older than the lease. It answers nothing: no result file, no queue entry. The watcher writes nothing for it; the rule
+    script's own idle run only renews the lease and republishes its two files (it is idempotent, see ovpn-acl.sh). It logs a line only
+    when its outcome differs from the one before (and every 10 minutes while that outcome is a failure), never one line per run. It does
+    not start while a request is queued or waiting in the directory (the next poll looks again; one that is more than a whole interval
+    late runs anyway), and it never runs next to another run of this watcher: the worker is one thread. It cannot see the panel's own
+    per-user lock (aclproto.go): it is the same unnamed sync that the panel and its recovery send at any time, and the rule script's lock
+    serialises every run.
+
 Environment: OVPN_BAN_CONTROL_BANS (default true; "false" = no ban engine behind this watcher: it serves the three access list actions only,
-answers a valid ban or unban with {"ok":false,"message":"the ban engine is not running"} without running the ban tool, and runs no expiry sweep),
-OVPN_ACL_TOOL (default /usr/local/sbin/ovpn-acl.sh; it reads its own OVPN_ACL_* settings from the same environment),
+answers a valid ban or unban with {"ok":false,"message":"the ban engine is not running"} without running the ban tool, and runs no expiry sweep;
+the periodic access list sync runs either way),
+OVPN_ACL_TOOL (default /usr/local/sbin/ovpn-acl.sh; it reads its own OVPN_ACL_* settings from the same environment), OVPN_ACL_SYNC_SECONDS,
 OVPN_BAN_TOOL (default /usr/local/sbin/ovpn-ban.sh) and everything ovpn-ban.sh reads (OVPN_BAN_STATE, OVPN_BAN_PORT, ...,
 and the OVPN_TELEGRAM_* settings for the notification of a new ban); OVPN_BAN_CONTROL_POLL (seconds, default 0.5, tests only).
 """
@@ -66,6 +87,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 PROG = "ovpn-ban-control"
@@ -88,6 +110,8 @@ KEYS = {"id", "action", "ip", "reason", "force", "minutes"}
 # the access list actions (SPEC.md 3.7): closed key sets, each action its own
 DEFAULT_ACL_TOOL = "/usr/local/sbin/ovpn-acl.sh"
 ACL_TIMEOUT = 20  # SPEC.md section 10, M2: a run that takes longer is killed and counts as a failed run
+ACL_SYNC_SECONDS = 30  # the periodic sync of the rules; a quarter of the lease of client-connect.sh (120 s), so a missed run is not yet an expiry
+ACL_FAILURE_REPEAT = 600  # a periodic sync that keeps failing says so again after this many seconds
 ACL_ACTIONS = ("acl-hold", "acl-sync", "acl-release")  # a tuple, never a set: a request may carry an unhashable "action"
 ACL_REQUIRED = {"acl-hold": {"user", "change"}, "acl-sync": set(), "acl-release": {"user", "change"}}
 ACL_OPTIONAL = {"acl-hold": {"addrs", "serial"}, "acl-sync": {"user", "serial"}, "acl-release": {"serial"}}
@@ -329,9 +353,11 @@ def acl_answer(sub, stdout):
     return None, None
 
 
-def run_acl(tool, action, user, change, addrs, serial):
-    """Fixed argument vectors, no shell, a process group that is killed after ACL_TIMEOUT. Returns (ok, message). ok means: exit status 0,
-    a result line, rules=ok and, when the request carried a serial, a serial in the line that is not lower. Nothing else is a confirmation."""
+def acl_execute(tool, action, user, change, addrs, quiet=False):
+    """One run of the rule script: fixed argument vectors, no shell, a process group that is killed after ACL_TIMEOUT. Returns
+    (failure, returncode, stdout, first): failure is the finished answer text when the run could not be made or was stopped (the other
+    three are then empty), else None; first is the first diagnostic line of the tool as printable ASCII. A failed run is a log line, unless
+    quiet (the periodic sync reports for itself)."""
     sub = ACL_SUBCOMMAND[action]
     if action == "acl-hold":
         argv = [tool, "hold", user, change, *addrs]
@@ -343,7 +369,7 @@ def run_acl(tool, action, user, change, addrs, serial):
         proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
     except OSError as exc:
-        return False, f"cannot run the acl tool ({type(exc).__name__})"
+        return f"cannot run the acl tool ({type(exc).__name__})", None, "", ""
     try:
         out, err = proc.communicate(timeout=ACL_TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -355,15 +381,26 @@ def run_acl(tool, action, user, change, addrs, serial):
             proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        return False, f"{sub} timed out after {ACL_TIMEOUT} s and was stopped"
+        return f"{sub} timed out after {ACL_TIMEOUT} s and was stopped", None, "", ""
     stdout = out.decode("utf-8", "replace")
-    if proc.returncode != 0:
-        # the first diagnostic of the tool goes to the log only, as printable ASCII: it may name files of the ccd directory
-        first = next(iter(err.decode("utf-8", "replace").strip().splitlines()), "")
-        log(f"acl {sub} failed (exit {proc.returncode}): {re.sub(r'[^ -~]', '?', first)[:200]}")
+    # the first diagnostic of the tool goes to the log only, as printable ASCII: it may name files of the ccd directory
+    first = re.sub(r"[^ -~]", "?", next(iter(err.decode("utf-8", "replace").strip().splitlines()), ""))[:200]
+    if proc.returncode != 0 and not quiet:
+        log(f"acl {sub} failed (exit {proc.returncode}): {first}")
+    return None, proc.returncode, stdout, first
+
+
+def acl_judge(action, run, serial):
+    """The answer (ok, message) for ONE request from a run of the tool (acl_execute). ok means: exit status 0, a result line, rules=ok and,
+    when the request carried a serial, a serial in the line that is not lower. Nothing else is a confirmation. Requests that share a run
+    are each judged against their own serial."""
+    failure, returncode, stdout, _first = run
+    if failure is not None:
+        return False, failure
+    sub = ACL_SUBCOMMAND[action]
     head, fields = acl_answer(sub, stdout)
-    why = ACL_EXIT_TEXT.get(proc.returncode, f"the acl tool failed (exit {proc.returncode})")
-    if proc.returncode != 0:
+    why = ACL_EXIT_TEXT.get(returncode, f"the acl tool failed (exit {returncode})")
+    if returncode != 0:
         return False, f"{head} | {why}" if head else why
     if fields is None:
         return False, "the acl tool printed no result line"
@@ -379,6 +416,150 @@ def run_acl(tool, action, user, change, addrs, serial):
     if fields.get("broken", "0") not in ("0", ""):
         head += f" | {fields['broken']} user(s) have a broken access list, see the server log"
     return True, head
+
+
+def run_acl(tool, action, user, change, addrs, serial):
+    """One request, one run: acl_execute and acl_judge. Returns (ok, message)."""
+    return acl_judge(action, acl_execute(tool, action, user, change, addrs), serial)
+
+
+def periodic_summary(run):
+    """What the periodic sync reports about its run: the fields of the result line, and for a status other than 0 the words of the exit
+    status and the first diagnostic of the tool (printable ASCII, at most 200 characters)."""
+    failure, returncode, stdout, first = run
+    if failure is not None:
+        return failure
+    head, _ = acl_answer("sync", stdout)
+    if returncode == 0:
+        return head or "sync, no result line"
+    text = f"exit {returncode}: " + (f"{head} | " if head else "") + ACL_EXIT_TEXT.get(returncode, "the acl tool failed")
+    return text + (f": {first}" if first else "")
+
+
+class AclWorker:
+    """The second thread (F6): every access list request after it was claimed and validated by the main thread, and the periodic sync (F1).
+
+    One tool run at a time, so two runs for the same user never overlap, and nothing here ever holds up a ban. Jobs are (stem, parsed)
+    with parsed from parse_acl_request. It has a descriptor of its own for the control directory (a second open of the same directory,
+    so that its listings do not move the directory offset of the main thread)."""
+
+    def __init__(self, dfd, tool, sync_every, poll):
+        self.dfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dfd)
+        self.tool, self.sync_every, self.poll = tool, sync_every, max(poll, 0.01)
+        self.cv = threading.Condition()
+        self.jobs = []
+        self.stopping = False
+        self.due = time.monotonic() + sync_every if sync_every > 0 else None
+        self.sync_runs = 0  # its own counter
+        self.last_text, self.last_logged = None, 0.0
+        self.thread = threading.Thread(target=self.loop, name="acl-worker", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def submit(self, jobs):
+        with self.cv:
+            self.jobs.extend(jobs)
+            self.cv.notify_all()
+
+    def stop(self, wait):
+        with self.cv:
+            self.stopping = True
+            self.cv.notify_all()
+        self.thread.join(wait)
+
+    def request_waiting(self):
+        try:
+            return any(n.endswith(".req") for n in os.listdir(self.dfd))
+        except OSError:
+            return False
+
+    def take_batch(self):
+        """The next job; and when it is an acl-sync, every acl-sync that follows it directly (never past a hold or a release)."""
+        batch = [self.jobs.pop(0)]
+        if batch[0][1][0] == "acl-sync":
+            while self.jobs and self.jobs[0][1][0] == "acl-sync":
+                batch.append(self.jobs.pop(0))
+        return batch
+
+    def next_work(self):
+        """Blocks. ("jobs", batch), ("periodic", None) or ("stop", the jobs that were not started)."""
+        with self.cv:
+            while True:
+                if self.stopping:
+                    left, self.jobs = self.jobs, []
+                    return "stop", left
+                if self.jobs:
+                    return "jobs", self.take_batch()
+                if self.due is None:
+                    self.cv.wait()
+                    continue
+                now = time.monotonic()
+                if now >= self.due:
+                    # a request is about to be claimed (or queued): it goes first. Late by a whole interval: it runs anyway
+                    if not self.request_waiting() or now - self.due >= self.sync_every:
+                        return "periodic", None
+                    self.cv.wait(self.poll)
+                    continue
+                self.cv.wait(self.due - now)
+
+    def finish(self, stem, action, ok, message, shared=1):
+        try:
+            log(f"request {stem}: {action} -> {'ok' if ok else 'failed'}" + (f" (one tool run for {shared} requests)" if shared > 1 else ""))
+            write_result(self.dfd, stem, ok, message)
+        except OSError as exc:
+            log(f"cannot write the result of request {stem} ({type(exc).__name__})")
+        finally:
+            remove_entry(self.dfd, f"{stem}.proc")
+
+    def process(self, batch, answered):
+        action = batch[0][1][0]
+        if action != "acl-sync":
+            stem, parsed = batch[0]
+            ok, message = run_acl(self.tool, *parsed)
+            answered.add(stem)
+            self.finish(stem, action, ok, message)
+            return
+        groups = {}  # one tool run per user (None = no user), in the order the requests came
+        for stem, parsed in batch:
+            groups.setdefault(parsed[1], []).append((stem, parsed))
+        for user, jobs in groups.items():
+            run = acl_execute(self.tool, "acl-sync", user, None, ())
+            for stem, parsed in jobs:
+                ok, message = acl_judge("acl-sync", run, parsed[4])
+                answered.add(stem)
+                self.finish(stem, "acl-sync", ok, message, len(jobs))
+
+    def periodic(self):
+        self.sync_runs += 1
+        run = acl_execute(self.tool, "acl-sync", None, None, (), quiet=True)
+        text = periodic_summary(run)
+        failing = run[0] is not None or run[1] != 0
+        now = time.monotonic()
+        if text != self.last_text or (failing and now - self.last_logged >= ACL_FAILURE_REPEAT):
+            log(f"periodic acl sync (run {self.sync_runs}): {text}")
+            self.last_text, self.last_logged = text, now
+
+    def loop(self):
+        while True:
+            kind, work = self.next_work()
+            if kind == "stop":
+                for stem, parsed in work:
+                    self.finish(stem, parsed[0], False, "the watcher was stopped before this request ran, it was not run")
+                return
+            answered = set()
+            try:
+                if kind == "jobs":
+                    self.process(work, answered)
+                else:
+                    self.periodic()
+            except Exception as exc:  # nothing a request contains, no failure of the tool, stops this thread
+                log(f"acl worker error ({type(exc).__name__}), continuing")
+                for stem, parsed in (work if kind == "jobs" else ()):
+                    if stem not in answered:
+                        self.finish(stem, parsed[0], False, "the acl run failed inside the watcher")
+            if self.sync_every > 0:
+                self.due = time.monotonic() + self.sync_every
 
 
 def sweep(tool):
@@ -412,7 +593,9 @@ def remove_entry(dfd, name):
         pass
 
 
-def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL, bans=True):
+def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL, bans=True, acl_jobs=None):
+    """One request. With acl_jobs (a list) an access list request that is valid is not run here: it is appended to the list as (stem, parsed)
+    and True is returned; its .proc stays until the AclWorker has written the result. Without it the request is run here, as before."""
     claimed = f"{stem}.proc"
     try:
         os.stat(f"{stem}.result", dir_fd=dfd, follow_symlinks=False)
@@ -422,11 +605,16 @@ def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL, bans=True):
     except FileNotFoundError:
         pass
     os.rename(name, claimed, src_dir_fd=dfd, dst_dir_fd=dfd)  # claimed: it can never be picked up again
+    handed_off = False
     try:
         try:
             parsed = parse_request(read_request(dfd, claimed), stem)
             action = parsed[0]
             if action in ACL_ACTIONS:
+                if acl_jobs is not None:
+                    acl_jobs.append((stem, parsed))
+                    handed_off = True
+                    return True
                 ok, message = run_acl(acl_tool, *parsed)
             elif not bans:
                 # OVPN_BAN_CONTROL_BANS=false: the ban engine is not running, so a (valid) ban or unban is refused and the ban tool is never run
@@ -439,7 +627,8 @@ def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL, bans=True):
             log(f"request {stem}: rejected: {exc}")
         write_result(dfd, stem, ok, message)
     finally:
-        remove_entry(dfd, claimed)
+        if not handed_off:
+            remove_entry(dfd, claimed)
 
 
 def drop_unnamed(dfd, name):
@@ -508,8 +697,13 @@ def main(argv):
         sweep_every = float(os.environ.get("OVPN_BAN_SWEEP_SECONDS", SWEEP_SECONDS))
     except ValueError:
         sweep_every = SWEEP_SECONDS
+    try:
+        acl_sync_every = float(os.environ.get("OVPN_ACL_SYNC_SECONDS", ACL_SYNC_SECONDS))
+    except ValueError:
+        acl_sync_every = ACL_SYNC_SECONDS
     # OVPN_BAN_CONTROL_BANS=false (any case): no ban engine behind this watcher. It then serves the access list actions only: ban and unban are
-    # refused and the expiry sweep never runs. Unset or anything else = bans served, exactly as before this switch existed.
+    # refused and the expiry sweep never runs. Unset or anything else = bans served, exactly as before this switch existed. The periodic
+    # sync of the access list does not depend on it.
     bans = os.environ.get("OVPN_BAN_CONTROL_BANS", "true").strip().lower() != "false"
     if not bans:
         sweep_every = 0
@@ -520,20 +714,31 @@ def main(argv):
         recover_interrupted(dfd)
     except OSError as exc:
         log(f"startup recovery failed ({type(exc).__name__})")
-    log(f"watching {path} every {poll} s" + ("" if bans else " (access list only: OVPN_BAN_CONTROL_BANS=false, bans refused, no expiry sweep)"))
+    log(f"watching {path} every {poll} s" + (f", access list sync every {acl_sync_every:g} s" if acl_sync_every > 0 else ", no periodic access list sync")
+        + ("" if bans else " (access list only: OVPN_BAN_CONTROL_BANS=false, bans refused, no expiry sweep)"))
     # one sweep right at the start: what ran out while no watcher was running is lifted at once, and a rule left by an interrupted ban is
     # adopted or removed
     if bans:
         sweep(tool)
     last_sweep = time.monotonic()
+    # the first periodic sync of the access list is one interval after the start, not at the start: configure.sh starts this watcher
+    # before "ovpn-acl.sh sync --boot", which clears and rebuilds that state
+    acl_worker = AclWorker(dfd, acl_tool, acl_sync_every, poll)
+    acl_worker.start()
     while running:
         try:
-            for name in sorted(n for n in os.listdir(dfd) if n.endswith(".req")):
-                m = REQ_RE.match(name)
-                if m:
-                    handle(dfd, name, m.group(1), tool, acl_tool, bans)
-                    break  # one request per poll
-                drop_unnamed(dfd, name)
+            acl_jobs = []
+            try:
+                for name in sorted(n for n in os.listdir(dfd) if n.endswith(".req")):
+                    m = REQ_RE.match(name)
+                    if m:
+                        if handle(dfd, name, m.group(1), tool, acl_tool, bans, acl_jobs):
+                            continue  # an access list request: queued for the worker, the next one is looked at in this same poll
+                        break  # one ban request per poll
+                    drop_unnamed(dfd, name)
+            finally:
+                if acl_jobs:
+                    acl_worker.submit(acl_jobs)  # all of this poll at once, so that they can be coalesced
             expire_results(dfd, time.time())
             if sweep_every > 0 and time.monotonic() - last_sweep >= sweep_every:
                 last_sweep = time.monotonic()
@@ -541,6 +746,7 @@ def main(argv):
         except Exception as exc:  # a bad request or a full disk never stops the watcher
             log(f"error ({type(exc).__name__}), continuing")
         time.sleep(poll)
+    acl_worker.stop(ACL_TIMEOUT + 10)  # a run in progress is finished (it is killed after ACL_TIMEOUT), requests not started are answered
     log("stopped")
     return 0
 
