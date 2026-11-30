@@ -105,6 +105,31 @@ var errorMessage = function(error) {
   return error.response.statusText || ('HTTP ' + error.response.status);
 };
 
+// The two facts of SPEC.md 3.7 on a non-200 answer, read from their own JSON fields:
+// {"Saved": "yes"|"no", "Enforcement": "confirmed"|"unknown", "Message": "<reason sentence>"}.
+// Returns null when neither field is there (older server, plain text, non-JSON body): the caller then
+// shows the message alone, as before. The words "Saved:" and "Enforced:" are never looked for in the text.
+var errorFacts = function(error) {
+  var r = error && error.response;
+  if (!r || r.status === 429 || isPanelForbidden(r)) {
+    return null;
+  }
+  var data = r.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return null;
+  }
+  var saved = typeof data.Saved === 'string' ? data.Saved.trim() : '';
+  var enforcement = typeof data.Enforcement === 'string' ? data.Enforcement.trim() : '';
+  if (saved === '' && enforcement === '') {
+    return null;
+  }
+  return {
+    saved: saved,
+    enforcement: enforcement,
+    message: typeof data.Message === 'string' ? data.Message.trim() : (typeof data.message === 'string' ? data.message.trim() : '')
+  };
+};
+
 // Minimal document.cookie helper (replaces vue-cookies, same cookie format:
 // URI-encoded value, path=/, never expires).
 var cookies = {
@@ -1817,8 +1842,20 @@ const app = createApp({
       }
       return validatePassword(d.password);
     },
-    actionError: function(verb, message) {
-      // a multi-line message ends with the two facts of SPEC.md 3.7: keep it as the server wrote it
+    actionError: function(verb, message, facts) {
+      // the two facts come from their own fields: two lines after the reason sentence, which stays as the server wrote it
+      if (facts) {
+        var lines = [];
+        if (facts.saved !== '') {
+          lines.push('Saved: ' + facts.saved);
+        }
+        if (facts.enforcement !== '') {
+          lines.push('Enforced: ' + facts.enforcement);
+        }
+        var head = 'Could not ' + verb + ' ' + this.dialog.username + (facts.message !== '' ? ': ' + facts.message : '.');
+        return head + '\n' + lines.join('\n');
+      }
+      // without the fields: a multi-line message is kept as the server wrote it
       if (String(message).indexOf('\n') >= 0) {
         return 'Could not ' + verb + ' ' + this.dialog.username + ': ' + String(message).trim();
       }
@@ -2060,7 +2097,7 @@ const app = createApp({
       })
       .catch(function(error) {
         d.busy = false;
-        d.error = _this.actionError(verb, errorMessage(error));
+        d.error = _this.actionError(verb, errorMessage(error), errorFacts(error));
       });
     },
     userForm: function(username, password) {
