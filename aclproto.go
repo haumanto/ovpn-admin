@@ -51,6 +51,10 @@ const (
 	aclStepRecord  = "record"  // C8: everything is confirmed, only the trail entry and the removal of the journal are left
 )
 
+// aclClassNoRecord is the class a rebuild reports for a name that has no record on the VPN server (SPEC.md 3.5 step 10,
+// `user=<class or ->`). It is the only answer that confirms a retirement.
+const aclClassNoRecord = "-"
+
 // aclRecoveryInterval is the sweep of the recovery (SPEC.md 3.7, "Recovery"); a variable so that tests can shorten it.
 var aclRecoveryInterval = 30 * time.Second
 
@@ -315,7 +319,12 @@ func aclReasonText(s string) string {
 	}, s)
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > 160 {
-		s = string(r[:160])
+		// cut between words, never in the middle of one
+		cut := string(r[:160])
+		if i := strings.LastIndex(cut, " "); i > 80 {
+			cut = cut[:i]
+		}
+		s = cut
 	}
 	return strings.TrimRight(s, ". ")
 }
@@ -349,8 +358,45 @@ func aclSend(action, user, change string, addrs []string, serial uint64, withSer
 	return aclAnswer{OK: res.OK, Message: res.Message, Facts: parseAclFacts(res.Message)}, ""
 }
 
+// aclWatcherCause picks, out of the text of a watcher answer, the part a person can act on (F10, QA-GATE-V020-R2).
+// The watcher builds a failed answer as `<head> | <cause>` (setup/ovpn-ban-control.py, run_acl): the head is the
+// protocol line `acl-sync serial=3 gen=.. boot=.. rules=failed users=.. broken=.. holds=1 user=u`, the cause is its own
+// words ("the rules are not confirmed", "the answer is for serial 3, older than the 4 asked for", "2 user(s) have a
+// broken access list, see the server log"). The cause is what is kept; the head is dropped, whole. A message that has no
+// cause at all (only the head, or free text) is returned as it is, so that nothing the watcher said is lost.
+func aclWatcherCause(msg string) string {
+	parts := strings.Split(msg, " | ")
+	if len(parts) < 2 {
+		return msg
+	}
+	var causes []string
+	for i, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || (i == 0 && aclTokenSoup(p)) {
+			continue
+		}
+		causes = append(causes, p)
+	}
+	if len(causes) == 0 {
+		return msg
+	}
+	return strings.Join(causes, "; ")
+}
+
+// aclTokenSoup: a segment whose words are key=value protocol fields (the head of a watcher answer).
+func aclTokenSoup(s string) bool {
+	fields := strings.Fields(s)
+	pairs := 0
+	for _, f := range fields {
+		if strings.Contains(f, "=") {
+			pairs++
+		}
+	}
+	return pairs > 0 && pairs*2 >= len(fields)-1
+}
+
 func aclNotOKReason(a aclAnswer) string {
-	if m := aclReasonText(a.Message); m != "" {
+	if m := aclReasonText(aclWatcherCause(a.Message)); m != "" {
 		return "the VPN server answered: " + m
 	}
 	return "the VPN server refused the request"
@@ -393,14 +439,29 @@ func aclConfirmSync(a aclAnswer, e *aclJournalEntry) (reason string, rehold bool
 		}
 		return fmt.Sprintf("the rules are not confirmed (rules=%s)", got), false
 	}
-	classOK := f.Class == e.Expect || (e.Kind == aclKindRetire && f.Class == "-")
-	if !classOK {
+	// F9 (QA-GATE-V020-R2): a retirement (SPEC.md 5, T5) is confirmed only when the answer shows NO RECORD for the name,
+	// which is the class "-". A class u is a record (a legacy address-only user has one); it is not a completed
+	// retirement, and the address and the name stay reserved until the answer shows the record is gone.
+	want := e.Expect
+	if e.Kind == aclKindRetire {
+		want = aclClassNoRecord
+	}
+	// A save that leaves a user unrestricted (the panel expects u) is confirmed by u and equally by "no record": the rule script
+	// prints "u" today for a named user it has no record of, and the fix of F9 in the script (a named user with no record is
+	// "-") must not turn every such save into an unconfirmed one. Retirements are not touched by this: they accept "-" only.
+	if e.Kind != aclKindRetire && e.Expect == "u" && f.Class == aclClassNoRecord {
+		want = aclClassNoRecord
+	}
+	if f.Class != want {
 		if f.Class == "x" {
 			return fmt.Sprintf("the VPN server calls the access list of %s broken", e.User), false
 		}
 		got := f.Class
 		if got == "" {
 			got = "none"
+		}
+		if e.Kind == aclKindRetire {
+			return fmt.Sprintf("the answer says class %s for %s: the VPN server still has a record of the deleted user, no record is expected", got, e.User), false
 		}
 		return fmt.Sprintf("the answer says class %s for %s, the panel expects %s", got, e.User, e.Expect), false
 	}
@@ -707,7 +768,16 @@ func aclAdvance(e *aclJournalEntry, ccdHeld bool) (out aclOutcome) {
 		case aclStepRemove:
 			// T4: publish the manifest without the name (the name is not a current user any more, or its policy is gone)
 			lock()
-			if *storageBackend != "kubernetes.secrets" && usernameIsPathSafe(e.User) {
+			if *storageBackend == "kubernetes.secrets" {
+				// T3 again: the Secret is retired (the delete call did it), and the file of the retired user is gone, which is
+				// what the reconciliation of the directory with the Secrets does (K1); a pass that is not complete removes nothing
+				if app.KubeClient == nil {
+					return finish("the Kubernetes client is not initialised, the ccd directory cannot be reconciled")
+				}
+				if rerr := app.updateCcdOnDisk(); rerr != nil {
+					return finish(fmt.Sprintf("the ccd directory of %s cannot be reconciled with the secrets: %s", e.User, aclReasonText(rerr.Error())))
+				}
+			} else if usernameIsPathSafe(e.User) {
 				// T3 again: the file of a retired user is gone (a missing file is fine)
 				if rerr := os.Remove(filepath.Join(*ccdDir, e.User)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 					return finish(fmt.Sprintf("the ccd file of %s cannot be removed: %s", e.User, aclReasonText(rerr.Error())))
@@ -854,6 +924,12 @@ func aclRecoverOnce() (finished int) {
 	if !aclChangeProtocol {
 		return 0
 	}
+	if *storageBackend == "kubernetes.secrets" && app.KubeClient != nil {
+		// a rotation that stopped (F4) is settled by the sweep, like an open journal entry
+		if err := app.kubeRotationRecover(); err != nil {
+			log.Errorf("acl recovery: an open rotation could not be settled: %v", err)
+		}
+	}
 	entries, bad, err := aclJournalList()
 	if err != nil {
 		log.Errorf("acl recovery: the journal cannot be read: %v", err)
@@ -942,11 +1018,12 @@ type aclRetirePendingError struct{ msg string }
 
 func (e aclRetirePendingError) Error() string { return e.msg }
 
-// aclRetireNeeded: a delete runs T1 to T6 when the change protocol is on, ccd is on (the manifest is published), the
-// backend is the file backend (Kubernetes waits for K1, see BUILD notes) and the user has a policy block, that is an entry in
-// the manifest and so possibly a record, a hold or a rule on the VPN server. A user without one has nothing to retire there.
+// aclRetireNeeded: a delete runs T1 to T6 when the change protocol is on, ccd is on (the manifest is published) and the user
+// has a policy block, that is an entry in the manifest and so possibly a record, a hold or a rule on the VPN server. A user
+// without one has nothing to retire there. F9: the Kubernetes backend runs the same steps; its T3 is the retirement of the
+// Secret and the reconciliation of the ccd directory (K1), see userDelete and aclStepRemove.
 func aclRetireNeeded(user string) (old ccdOldState, need bool, err error) {
-	if !aclChangeProtocol || !*ccdEnabled || *storageBackend == "kubernetes.secrets" || aclJournalDir() == "" {
+	if !aclChangeProtocol || !*ccdEnabled || aclJournalDir() == "" {
 		return ccdOldState{}, false, nil
 	}
 	old, err = readCcdOldState(user)

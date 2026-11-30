@@ -2317,6 +2317,17 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 		if *storageBackend == "kubernetes.secrets" {
 			if err := app.easyrsaDelete(username); err != nil {
 				problem("the certificate could not be retired in kubernetes", err)
+			} else if *ccdEnabled {
+				// T3 and T4 on this backend (SPEC.md section 5, K1): the file of the retired Secret goes in a complete pass of the
+				// directory against the Secrets, then the manifest drops the name. The name is not a current user any more, so the
+				// policy-drop guard does not apply to it.
+				if err := app.updateCcdOnDisk(); err != nil {
+					problem("the ccd files could not be reconciled with the secrets", err)
+				} else if n, err := publishPolicyManifest(nil); err != nil {
+					problem("the policy manifest could not be published", err)
+				} else {
+					retireSerial = n
+				}
 			}
 		} else {
 			uniqHash := strings.Replace(uuid.New().String(), "-", "", -1)
