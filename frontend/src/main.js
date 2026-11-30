@@ -130,6 +130,20 @@ var errorFacts = function(error) {
   };
 };
 
+// The two facts on a 200 answer, same fields as errorFacts. A 200 means saved; "in force" is only what the
+// server says in Enforcement. No Enforcement field (plain text body, older server, protocol of SPEC.md 3.7 not
+// built yet) gives 'unknown': the page never invents 'confirmed'.
+var successFacts = function(response) {
+  var data = response && response.data;
+  var hasBody = data && typeof data === 'object' && !Array.isArray(data);
+  var saved = hasBody && typeof data.Saved === 'string' ? data.Saved.trim() : '';
+  var enforcement = hasBody && typeof data.Enforcement === 'string' ? data.Enforcement.trim() : '';
+  return {
+    saved: saved !== '' ? saved : 'yes',
+    enforcement: enforcement !== '' ? enforcement : 'unknown'
+  };
+};
+
 // Minimal document.cookie helper (replaces vue-cookies, same cookie format:
 // URI-encoded value, path=/, never expires).
 var cookies = {
@@ -2354,9 +2368,17 @@ const app = createApp({
       }
       _this.submitDialog('save routes for', function() {
         return axios.request(axios_cfg('api/user/ccd/apply', JSON.stringify(ccd), 'json'));
-      }, function() {
-        // a 200 answer means saved and enforcement confirmed (SPEC.md 3.7); the facts are shown only when the list was touched
-        _this.toast('success', 'Routes and access list saved for ' + d.username, touchedList ? 'Saved: yes\nEnforced: confirmed' : '');
+      }, function(dlg, response) {
+        // the facts are shown only when the list was touched; Enforced is what the server sent, else 'unknown' (never assumed)
+        var text = '';
+        if (touchedList) {
+          var facts = successFacts(response);
+          text = 'Saved: ' + facts.saved + '\nEnforced: ' + facts.enforcement;
+          if (facts.enforcement.toLowerCase() !== 'confirmed') {
+            text += '\nThe server has not confirmed enforcement yet.';
+          }
+        }
+        _this.toast('success', 'Routes and access list saved for ' + d.username, text);
         _this.loadAddressPlan();
       });
     },
