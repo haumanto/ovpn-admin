@@ -239,4 +239,5 @@ Not edited: `RELEASE-v0.1.11.md:105`, a record of that release that was true the
 ### Probes and commit
 
 New: `probes/c2c-render.sh`, `probes/c2c-dco-run.sh` (+ `c2c-dco-inner.sh`), `probes/c2c-fence.sh`, `probes/c2c-dco-measure.sh`, `probes/c2c-clean.sh`. All
-containers and volumes of this card were removed (`probes/c2c-clean.sh`: no leftovers). Commit: see the line below.
+containers and volumes of this card were removed (`probes/c2c-clean.sh`: no leftovers). Commit: `355d5ea` on `master` (11 files, +229/-4; the chart change itself is one
+deletion in `configmap.yaml`), on top of `466af5c`. This line was added by a second commit that touches only this file.
