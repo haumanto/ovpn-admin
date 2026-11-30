@@ -248,6 +248,19 @@ func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 	return status, msg
 }
 
+// ccdOutcome is everything a save has to say: the HTTP status, the sentence, the two facts, the text of the trail entry
+// (C8) and Finish, which the caller must call exactly once: with recorded=true when the trail entry was written (or none
+// is wanted), so that the journal entry goes; with false when it could not be written, so that the entry stays (SPEC.md
+// 3.7 C8). Finish also releases the per-user lock.
+type ccdOutcome struct {
+	Status      int
+	Message     string
+	Saved       bool
+	Enforcement string // "confirmed" | "unknown"
+	AuditDetail string // set when the change protocol ran
+	Finish      func(recorded bool)
+}
+
 // ccdFailureBody is the body of a 503 (SHARED INTERFACE CONTRACT with the frontend, SPEC.md 3.7 "Answer"): the two facts
 // as separate fields next to the sentence, so that the page never parses English.
 type ccdFailureBody struct {
@@ -258,21 +271,63 @@ type ccdFailureBody struct {
 
 // modifyCcdResult is modifyCcdStatus that also says whether the file was written (the first of the two facts).
 //
-// The second fact, enforcement, is never "confirmed" by this code: confirming means a read-back of the kernel rules
-// through the change protocol of SPEC.md 3.7 (acl-sync), which is not built here. On a 503 it is therefore "unknown".
+// It is for callers that have no trail entry to write (the tests): the journal entry goes as soon as the change is done.
 func (oAdmin *OvpnAdmin) modifyCcdResult(ccd Ccd) (status int, msg string, saved bool) {
+	out := oAdmin.modifyCcdOutcome(ccd)
+	out.Finish(true)
+	return out.Status, out.Message, out.Saved
+}
+
+// modifyCcdOutcome applies a ccd. A save that changes the policy block runs the change protocol of SPEC.md 3.7 (aclproto.go):
+// journal, hold, write, rebuild with read-back, release. It answers 200 only when the file is saved AND the VPN server
+// confirmed the rules AND the hold is released. Otherwise 503, with the two facts. A save that leaves the block as it was
+// (case A, a route-only save) sends nothing and depends on nothing, as before. A second change for a user with an open
+// journal entry gets 409.
+func (oAdmin *OvpnAdmin) modifyCcdOutcome(ccd Ccd) (res ccdOutcome) {
+	res = ccdOutcome{Enforcement: "unknown", Finish: func(bool) {}}
+	fail := func(status int, msg string, saved bool) ccdOutcome {
+		res.Status, res.Message, res.Saved = status, msg, saved
+		return res
+	}
+
+	// one change per user at a time: the per-user lock, then ccdMutex (the same order everywhere)
+	userLocked := false
+	if aclChangeProtocol && usernameIsPathSafe(ccd.User) {
+		if !aclTryLockUser(ccd.User) {
+			return fail(http.StatusConflict, aclChangeInProgressMessage(ccd.User), false)
+		}
+		userLocked = true
+		defer func() {
+			if userLocked {
+				aclUnlockUser(ccd.User)
+			}
+		}()
+		if _, found, err := aclJournalRead(ccd.User); found || (err != nil && !errors.Is(err, errAclNoStateDir)) {
+			if err != nil {
+				log.Errorf("modify ccd for user %q: journal: %v", ccd.User, err)
+				return fail(http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the journal of %s. Nothing was changed.", ccd.User), false)
+			}
+			return fail(http.StatusConflict, aclChangeInProgressMessage(ccd.User), false)
+		}
+	}
+
 	ccdMutex.Lock()
-	defer ccdMutex.Unlock()
+	ccdHeld := true
+	defer func() {
+		if ccdHeld {
+			ccdMutex.Unlock()
+		}
+	}()
 
 	normalized, old, err := validateCcdFull(ccd)
 	if err != nil {
 		var stateErr ccdStateError
 		if errors.As(err, &stateErr) {
 			log.Errorf("modify ccd for user %q: %v: %v", ccd.User, err, stateErr.cause)
-			return http.StatusServiceUnavailable, err.Error(), false
+			return fail(http.StatusServiceUnavailable, err.Error(), false)
 		}
 		log.Debugf("modify ccd for user %q: %s", ccd.User, err)
-		return http.StatusUnprocessableEntity, err.Error(), false
+		return fail(http.StatusUnprocessableEntity, err.Error(), false)
 	}
 
 	// the list after this save: the one in the request, or, when the request leaves it out, the stored one
@@ -288,40 +343,84 @@ func (oAdmin *OvpnAdmin) modifyCcdResult(ccd Ccd) (status int, msg string, saved
 	text, err := renderCcd(normalized)
 	if err != nil {
 		log.Errorf("modifyCcd: render ccd for user %s: %v", normalized.User, err)
-		return http.StatusUnprocessableEntity, "failed to render ccd", false
+		return fail(http.StatusUnprocessableEntity, "failed to render ccd", false)
 	}
 	text = appendAccessList(text, list) // by code, after the template, never by the template
 
 	// a policy manifest is published when the policy block changed or the set of files did; a route-only save
 	// changes neither, sends nothing and does not depend on anything else
 	oldBlock, newBlock := policyBlockLines(old.Text), policyBlockLines(text)
-	publish := !old.Present || policyBlockHash(oldBlock) != policyBlockHash(newBlock)
+	blockChanged := policyBlockHash(oldBlock) != policyBlockHash(newBlock)
+	publish := !old.Present || blockChanged
 	if publish {
 		// the manifest is only ever written after a complete pass: look before the file is changed
 		if _, err := readPolicyPass(); err != nil {
 			log.Errorf("modifyCcd: policy pass for %s: %v", normalized.User, err)
-			return http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the ccd files of all users (%v). Nothing was changed.", err), false
+			return fail(http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the ccd files of all users (%v). Nothing was changed.", err), false)
 		}
+	}
+
+	note := unconfirmedAddressNote(normalized, old, len(list) > 0)
+
+	if aclChangeProtocol && blockChanged {
+		// cases B to F of SPEC.md 3.7: the change protocol. C1: the journal.
+		e, err := aclNewChangeEntry(old, normalized.User, text, list)
+		if err != nil {
+			return fail(http.StatusServiceUnavailable, "Not saved: no change id could be made. Nothing was changed.", false)
+		}
+		if err := aclJournalSave(e); err != nil {
+			log.Errorf("modifyCcd: journal of %s: %v", normalized.User, err)
+			return fail(http.StatusServiceUnavailable, "Not saved: the journal of the change could not be written. Nothing was changed.", false)
+		}
+		// C2 to C7. aclAdvance owns ccdMutex from here and gives it back before the rebuild is asked for.
+		ccdHeld = false
+		o := aclAdvance(e, true)
+		res.Saved = o.Saved
+		res.AuditDetail = aclAuditDetail(e, o)
+		if o.Enforced {
+			res.Enforcement = "confirmed"
+		}
+		user := normalized.User
+		userLocked = false // the lock goes with Finish
+		res.Finish = func(recorded bool) {
+			defer aclUnlockUser(user)
+			if o.Done && recorded {
+				if err := aclJournalRemove(user); err != nil {
+					log.Errorf("modifyCcd: the journal entry of %s cannot be removed: %v", user, err)
+				}
+			}
+		}
+		if o.Saved && o.Enforced && o.Released {
+			res.Status, res.Message = http.StatusOK, "ccd updated successfully"
+			if note != "" {
+				res.Message += "; " + note
+			}
+			return res
+		}
+		log.Warnf("modifyCcd: the change of %s is not finished (saved %v, enforced %v, released %v): %s", user, o.Saved, o.Enforced, o.Released, o.Reason)
+		res.Status, res.Message = http.StatusServiceUnavailable, aclFailureMessage(e, o)
+		aclRecoveryKick()
+		return res
 	}
 
 	if *storageBackend == "kubernetes.secrets" {
 		if err := app.secretUpdateCcd(normalized.User, []byte(text)); err != nil {
 			log.Errorf("modifyCcd: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd", false
+			return fail(http.StatusUnprocessableEntity, "failed to write ccd", false)
 		}
 	} else {
 		if err := os.MkdirAll(*ccdDir, 0755); err != nil {
 			log.Errorf("modifyCcd: create ccd dir: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd", false
+			return fail(http.StatusUnprocessableEntity, "failed to write ccd", false)
 		}
 		// temporary file and rename: a reader (OpenVPN, the hook) never sees a truncated file
 		if err := atomicWriteTemp(filepath.Join(*ccdDir, normalized.User), []byte(text), 0644); err != nil {
 			log.Errorf("modifyCcd: write ccd: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd", false
+			return fail(http.StatusUnprocessableEntity, "failed to write ccd", false)
 		}
 	}
 
-	msg = "ccd updated successfully"
+	msg := "ccd updated successfully"
 	if publish {
 		// a block that went from non-empty to empty is what this very call asked for: it built the new file
 		allowDrop := map[string]bool{}
@@ -331,13 +430,14 @@ func (oAdmin *OvpnAdmin) modifyCcdResult(ccd Ccd) (status int, msg string, saved
 		if _, err := publishPolicyManifest(allowDrop); err != nil {
 			log.Errorf("modifyCcd: publish the policy manifest after the change of %s: %v", normalized.User, err)
 			// the sentence of SPEC.md 3.7 "Answer", character for character; the file is saved, enforcement is not confirmed
-			return http.StatusServiceUnavailable, fmt.Sprintf("Saved, but enforcement is not confirmed: %v. %s cannot connect, and the affected addresses are closed, until the VPN server confirms. The panel keeps trying.", err, normalized.User), true
+			return fail(http.StatusServiceUnavailable, fmt.Sprintf("Saved, but enforcement is not confirmed: %v. %s cannot connect, and the affected addresses are closed, until the VPN server confirms. The panel keeps trying.", err, normalized.User), true)
 		}
 	}
-	if note := unconfirmedAddressNote(normalized, old, len(list) > 0); note != "" {
+	if note != "" {
 		msg += "; " + note
 	}
-	return http.StatusOK, msg, true
+	res.Status, res.Message, res.Saved = http.StatusOK, msg, true
+	return res
 }
 
 // unconfirmedAddressNote: a new fixed address for a user without a list is accepted against the panel's own plan when the
@@ -765,6 +865,16 @@ func checkStaticAddressIsFree(staticAddress string, username string) bool {
 // staticAddressesInUse returns the static client addresses of both families
 // assigned to users other than username, mapped to their owner.
 func staticAddressesInUse(username string) (map[netip.Addr]string, error) {
+	inUse, err := staticAddressesInUseFiles(username)
+	if err != nil {
+		return nil, err
+	}
+	// an address of a user whose retirement is still open is not free (SPEC.md section 5, "The reservation outlives the user until T6")
+	aclRetireAddressesInUse(inUse, username)
+	return inUse, nil
+}
+
+func staticAddressesInUseFiles(username string) (map[netip.Addr]string, error) {
 	inUse := map[netip.Addr]string{}
 
 	add := func(ccd Ccd) {

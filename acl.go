@@ -590,8 +590,15 @@ func readManifestFile() (m policyManifest, present bool, salvaged uint64, err er
 //   - It refuses to publish, leaving the previous manifest as it is, when the pass is incomplete or when a current
 //     user's block went from non-empty to empty without such a request (the policy-drop guard).
 //   - When nothing but the serial would differ, it publishes nothing and returns the serial in force.
-//   - Open `hold` lines of the previous manifest are carried over untouched: this panel opens none (see BUILD-PANEL.md).
+//   - Open `hold` lines of the previous manifest are carried over untouched, unless edit (the change protocol, aclproto.go) changes them.
 func publishPolicyManifest(allowDrop map[string]bool) (uint64, error) {
+	return publishPolicyManifestHolds(allowDrop, nil)
+}
+
+// publishPolicyManifestHolds is publishPolicyManifest with the one thing the change protocol of SPEC.md 3.7 needs: edit
+// receives the hold lines in force (a copy) and returns the hold lines to publish. A hold line enters the manifest in C2
+// and leaves it only in C7 or in an abort. A nil edit carries them over untouched.
+func publishPolicyManifestHolds(allowDrop map[string]bool, edit func([]aclHold) []aclHold) (uint64, error) {
 	manifestMutex.Lock()
 	defer manifestMutex.Unlock()
 
@@ -633,6 +640,9 @@ func publishPolicyManifest(allowDrop map[string]bool) (uint64, error) {
 	}
 	if prevPresent && prevErr != nil {
 		log.Warnf("policy manifest: %v; publishing a new one", prevErr)
+	}
+	if edit != nil {
+		holds = edit(append([]aclHold(nil), holds...))
 	}
 
 	var serial uint64

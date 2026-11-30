@@ -177,14 +177,20 @@ func validateBanReason(reason string) error {
 // writeBanControlRequest writes <dir>/<id>.req through a temporary file and a rename, so that the watcher never
 // reads a half written request. The directory must exist: the watcher owns and creates it.
 func writeBanControlRequest(dir string, req banControlRequest) error {
-	if !validBanControlID(req.ID) {
-		return errors.New("invalid request id")
-	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, ".tmp-"+req.ID)
+	return writeControlRequestBytes(dir, req.ID, body)
+}
+
+// writeControlRequestBytes is writeBanControlRequest for a body that is already JSON: the ACL requests of
+// SPEC.md 3.7 have other keys than a ban, and share the queue, the id rule and the rename.
+func writeControlRequestBytes(dir, id string, body []byte) error {
+	if !validBanControlID(id) {
+		return errors.New("invalid request id")
+	}
+	tmp := filepath.Join(dir, ".tmp-"+id)
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -195,7 +201,7 @@ func writeBanControlRequest(dir string, req banControlRequest) error {
 		werr = cerr
 	}
 	if werr == nil {
-		werr = os.Rename(tmp, filepath.Join(dir, req.ID+".req"))
+		werr = os.Rename(tmp, filepath.Join(dir, id+".req"))
 	}
 	if werr != nil {
 		_ = os.Remove(tmp)
@@ -248,7 +254,16 @@ func submitBanControlRequest(ctx context.Context, dir string, req banControlRequ
 		return banControlResult{}, err
 	}
 	req.ID = id
-	if err := writeBanControlRequest(dir, req); err != nil {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return banControlResult{}, err
+	}
+	return submitControlBytes(ctx, dir, id, body, timeout)
+}
+
+// submitControlBytes queues the request <id>.req with the given JSON body and waits for <id>.result (see submitBanControl).
+func submitControlBytes(ctx context.Context, dir, id string, body []byte, timeout time.Duration) (banControlResult, error) {
+	if err := writeControlRequestBytes(dir, id, body); err != nil {
 		return banControlResult{}, err
 	}
 	deadline := time.NewTimer(timeout)

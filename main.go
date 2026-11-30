@@ -476,14 +476,22 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	status, applyStatus, saved := oAdmin.modifyCcdResult(ccd)
+	out := oAdmin.modifyCcdOutcome(ccd)
+	status, applyStatus := out.Status, out.Message
 	ccdApplied := status == http.StatusOK
 	appliedDetail := "client-config-dir entry written"
 	if ccd.AccessList != nil {
 		appliedDetail += fmt.Sprintf(" (access list: %d entries)", len(*ccd.AccessList)) // never the networks
 	}
-	adminAudit.fromRequest(r, auditActUserCcdApply, ccd.User, ccdApplied,
-		auditDetail(ccdApplied, appliedDetail, applyStatus))
+	failDetail := applyStatus
+	if out.AuditDetail != "" {
+		// C8 of the change protocol: the two facts, the number of entries and the manifest serial; no network
+		appliedDetail, failDetail = out.AuditDetail, out.AuditDetail
+	}
+	auditErr := adminAudit.fromRequest(r, auditActUserCcdApply, ccd.User, ccdApplied,
+		auditDetail(ccdApplied, appliedDetail, failDetail))
+	// the journal entry goes only when the trail entry is written (SPEC.md 3.7 C8); otherwise it stays and recovery records it
+	out.Finish(auditErr == nil)
 
 	if ccdApplied {
 		w.WriteHeader(http.StatusOK)
@@ -493,10 +501,10 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		if status == http.StatusServiceUnavailable {
 			// two facts as fields, next to the sentence (shared interface contract with the frontend)
 			fact := "no"
-			if saved {
+			if out.Saved {
 				fact = "yes"
 			}
-			body, _ := json.Marshal(ccdFailureBody{Saved: fact, Enforcement: "unknown", Message: applyStatus})
+			body, _ := json.Marshal(ccdFailureBody{Saved: fact, Enforcement: out.Enforcement, Message: applyStatus})
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			_, _ = w.Write(body)
@@ -669,6 +677,9 @@ func main() {
 		if err != nil {
 			log.Errorf("policy manifest not published at start: %v", err)
 		}
+		// open journal entries are resumed, at start and every 30 s (SPEC.md 3.7, "Recovery"): a restart of the panel must not
+		// leave a user held for ever
+		startAclRecovery()
 	}
 
 	if *authByPassword || *authDataBaseInit {
@@ -1117,6 +1128,10 @@ func isInputError(err error) bool {
 // request (unknown user, bad password), 500 for a failure on the server side (easyrsa, the CRL, the
 // management interface, the password database). The body stays the plain text of the error.
 func userOpErrorStatus(err error) int {
+	var pending aclRetirePendingError
+	if errors.As(err, &pending) {
+		return http.StatusServiceUnavailable
+	}
 	if isInputError(err) {
 		return http.StatusBadRequest
 	}
@@ -1255,6 +1270,11 @@ func (oAdmin *OvpnAdmin) userCreateStatus(username, password string) (bool, stri
 	if err := validateUsername(username); err != nil {
 		log.Debugf("userCreate: validateUsername(): %s", err.Error())
 		return false, err.Error(), http.StatusBadRequest
+	}
+
+	if e, open := aclRetireEntry(username); open {
+		// SPEC.md section 5: the name is reserved until T6
+		return false, fmt.Sprintf("%s is still being cleaned up after a deletion: %s", username, aclRetireStepWords(e.Step)), http.StatusBadRequest
 	}
 
 	if checkCommonNameExist(username) {
@@ -2236,6 +2256,20 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 	defer oAdmin.createUserMutex.Unlock()
 
 	if usernameIsPathSafe(username) && checkUserExist(username) {
+		// T1 (SPEC.md section 5): a user who has a policy is held, with every fixed address, before anything is revoked or removed
+		var retire *aclJournalEntry
+		if old, need, err := aclRetireNeeded(username); err != nil {
+			return err, err.Error()
+		} else if need {
+			e, why := aclRetireBegin(username, old)
+			if e == nil {
+				msg := fmt.Sprintf("Failed to delete user \"%s\": %s. Nothing was changed", username, why)
+				return inputError{msg}, msg
+			}
+			retire = e
+			defer aclUnlockUser(username)
+		}
+		var retireSerial uint64
 		if *storageBackend != "kubernetes.secrets" {
 			if err := oAdmin.retireSupersededLocked(username); err != nil {
 				msg := fmt.Sprintf("Failed to delete user \"%s\": %v. Nothing else was changed", username, err)
@@ -2243,7 +2277,15 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 			}
 		}
 		if err := oAdmin.revokeBeforeReplace(username); err != nil {
+			if retire != nil {
+				// T2 not confirmed: the delete stops with the revoke's error; the user is held, not deleted, and says so
+				werr := fmt.Errorf("%w. %s is held, not deleted", err, username)
+				return werr, werr.Error()
+			}
 			return err, err.Error()
+		}
+		if retire != nil {
+			aclSetStep(retire, aclStepRemove) // T3 and T4 next; recovery repeats them from here
 		}
 		// the certificate is revoked: drop the ccd so a user created later with the same name
 		// does not inherit the static address and the routes (kubernetes.secrets keeps the ccd in
@@ -2288,8 +2330,10 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 					// the set of names changed: the manifest drops the deleted user (SPEC.md section 1). The name is not a
 					// current user any more, so the policy-drop guard does not apply to it. When this fails, the old entry
 					// stays and the answer says so.
-					if _, err := publishPolicyManifest(nil); err != nil {
+					if n, err := publishPolicyManifest(nil); err != nil {
 						problem("the policy manifest could not be published", err)
+					} else {
+						retireSerial = n
 					}
 				}
 			}
@@ -2305,6 +2349,21 @@ func (oAdmin *OvpnAdmin) userDelete(username string) (error, string) {
 			// the certificate is revoked and its sessions are killed (revokeBeforeReplace): what failed is the clean-up
 			msg := fmt.Sprintf("Delete of user \"%s\" is incomplete: %s. The certificate is revoked. Check the admin log", username, strings.Join(problems, "; "))
 			return errors.New(msg), msg
+		}
+		if retire != nil {
+			// T5 and T6: rebuild and read back (the answer must show the user is not restricted or broken any more), then release
+			retire.Serial = retireSerial
+			aclSetStep(retire, aclStepSync)
+			o := aclAdvance(retire, false)
+			if !o.Done {
+				aclRecoveryKick()
+				msg := fmt.Sprintf("User \"%s\" is deleted, but the VPN server did not confirm that its rules are removed: %s. The user stays held until it does. The panel keeps trying.", username, o.Reason)
+				return aclRetirePendingError{msg}, msg
+			}
+			if err := aclJournalRemove(username); err != nil {
+				log.Errorf("userDelete: the journal entry of %s cannot be removed: %v", username, err)
+			}
+			return nil, fmt.Sprintf("{\"msg\":\"User %s successfully deleted\",\"Deleted\":\"yes\",\"RulesRemoved\":\"confirmed\"}", username)
 		}
 		return nil, fmt.Sprintf("{\"msg\":\"User %s successfully deleted\"}", username)
 	}
