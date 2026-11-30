@@ -109,6 +109,9 @@ services:
       # Generate the sync token with: openssl rand -hex 32 (same value as OVPN_MASTER_TOKEN of docker-compose.yaml).
       # The slave panel serves every user's private key and the tls-auth key: keep it behind a TLS reverse proxy.
       OVPN_SLAVE: "1"
+      # the policy gate of the import (the master's policy manifest) needs client-config-dir enabled; --ccd.path in the command
+      # only names the directory and does not enable it. Without this the slave cannot enforce the policy and refuses the snapshot
+      OVPN_CCD: "true"
       # HTTP Basic Auth of this slave's web UI and API (/ping stays open), compose refuses to start if they are unset
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"
