@@ -52,7 +52,9 @@ start (no symlink is followed, only regular files of the owner are read), so rep
 Between requests the watcher runs "ovpn-ban.sh expire" every OVPN_BAN_SWEEP_SECONDS (default 30) seconds: that is what lifts a temporary ban
 whose time has passed (the escalation lengths are longer than the bantime of the fail2ban jail, which only schedules its own unban).
 
-Environment: OVPN_ACL_TOOL (default /usr/local/sbin/ovpn-acl.sh; it reads its own OVPN_ACL_* settings from the same environment),
+Environment: OVPN_BAN_CONTROL_BANS (default true; "false" = no ban engine behind this watcher: it serves the three access list actions only,
+answers a valid ban or unban with {"ok":false,"message":"the ban engine is not running"} without running the ban tool, and runs no expiry sweep),
+OVPN_ACL_TOOL (default /usr/local/sbin/ovpn-acl.sh; it reads its own OVPN_ACL_* settings from the same environment),
 OVPN_BAN_TOOL (default /usr/local/sbin/ovpn-ban.sh) and everything ovpn-ban.sh reads (OVPN_BAN_STATE, OVPN_BAN_PORT, ...,
 and the OVPN_TELEGRAM_* settings for the notification of a new ban); OVPN_BAN_CONTROL_POLL (seconds, default 0.5, tests only).
 """
@@ -106,6 +108,8 @@ ACL_EXIT_TEXT = {
     4: "the run did not start, nothing was changed",
     64: "the tool refused the request",
 }
+
+NO_BAN_ENGINE = "the ban engine is not running"  # the answer to ban and unban when OVPN_BAN_CONTROL_BANS=false
 
 running = True
 
@@ -408,7 +412,7 @@ def remove_entry(dfd, name):
         pass
 
 
-def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL):
+def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL, bans=True):
     claimed = f"{stem}.proc"
     try:
         os.stat(f"{stem}.result", dir_fd=dfd, follow_symlinks=False)
@@ -424,6 +428,9 @@ def handle(dfd, name, stem, tool, acl_tool=DEFAULT_ACL_TOOL):
             action = parsed[0]
             if action in ACL_ACTIONS:
                 ok, message = run_acl(acl_tool, *parsed)
+            elif not bans:
+                # OVPN_BAN_CONTROL_BANS=false: the ban engine is not running, so a (valid) ban or unban is refused and the ban tool is never run
+                ok, message = False, NO_BAN_ENGINE
             else:
                 ok, message = run_tool(tool, *parsed)
             log(f"request {stem}: {action} -> {'ok' if ok else 'failed'}")
@@ -501,6 +508,11 @@ def main(argv):
         sweep_every = float(os.environ.get("OVPN_BAN_SWEEP_SECONDS", SWEEP_SECONDS))
     except ValueError:
         sweep_every = SWEEP_SECONDS
+    # OVPN_BAN_CONTROL_BANS=false (any case): no ban engine behind this watcher. It then serves the access list actions only: ban and unban are
+    # refused and the expiry sweep never runs. Unset or anything else = bans served, exactly as before this switch existed.
+    bans = os.environ.get("OVPN_BAN_CONTROL_BANS", "true").strip().lower() != "false"
+    if not bans:
+        sweep_every = 0
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     dfd = open_control_dir(path)
@@ -508,17 +520,18 @@ def main(argv):
         recover_interrupted(dfd)
     except OSError as exc:
         log(f"startup recovery failed ({type(exc).__name__})")
-    log(f"watching {path} every {poll} s")
+    log(f"watching {path} every {poll} s" + ("" if bans else " (access list only: OVPN_BAN_CONTROL_BANS=false, bans refused, no expiry sweep)"))
     # one sweep right at the start: what ran out while no watcher was running is lifted at once, and a rule left by an interrupted ban is
     # adopted or removed
-    sweep(tool)
+    if bans:
+        sweep(tool)
     last_sweep = time.monotonic()
     while running:
         try:
             for name in sorted(n for n in os.listdir(dfd) if n.endswith(".req")):
                 m = REQ_RE.match(name)
                 if m:
-                    handle(dfd, name, m.group(1), tool, acl_tool)
+                    handle(dfd, name, m.group(1), tool, acl_tool, bans)
                     break  # one request per poll
                 drop_unnamed(dfd, name)
             expire_results(dfd, time.time())

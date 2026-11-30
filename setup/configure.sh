@@ -487,14 +487,32 @@ fi
 # container. Started with the Telegram settings in its environment (the notification of a manual ban comes from ovpn-ban.sh, like
 # the one of fail2ban), set the same way as for the fail2ban server: one-command environment, no trace while the token is expanded.
 # A watcher that does not come up is an error line, not a reason to stop the VPN.
+#
+# The watcher is the queue of two jobs, the manual bans and the access list (SPEC.md 3.7), so it runs whether or not the ban engine does.
+# BAN_ENGINE_UP says which: it is set to true below, only after the jail started and the readiness check passed. Without the engine the
+# watcher gets OVPN_BAN_CONTROL_BANS=false (ban and unban are refused, no expiry sweep: nothing of the ban engine is touched) and no Telegram
+# settings at all (it can never send a ban message). The access list actions work either way and do not depend on fail2ban.
+BAN_ENGINE_UP="false"
 start_ban_control() {
+  local wtg_on wtg_token wtg_bans
+  # never a second copy: a watcher that is alive is the watcher
+  if ban_control_alive "${BAN_CONTROL_PID:-}"; then
+    echo "ban control: the watcher is already running (pid ${BAN_CONTROL_PID}), not started again" >&2
+    return 0
+  fi
   mkdir -p "${BAN_CONTROL_DIR}" && chown -h root:root "${BAN_CONTROL_DIR}" && chmod 0700 "${BAN_CONTROL_DIR}" || {
     echo "ERROR: cannot create the ban control directory ${BAN_CONTROL_DIR}: manual ban control is NOT available" >&2
     return 1
   }
   { set +x; } 2>/dev/null
-  OVPN_TELEGRAM_ENABLED="${TG_ENABLED}" OVPN_TELEGRAM_BOT_TOKEN="${TG_TOKEN}" OVPN_TELEGRAM_CHAT_ID="${TG_CHAT_ID}" \
+  if [ "${BAN_ENGINE_UP}" = "true" ]; then
+    wtg_bans="true" wtg_on="${TG_ENABLED}" wtg_token="${TG_TOKEN}"
+  else
+    wtg_bans="false" wtg_on="false" wtg_token=""
+  fi
+  OVPN_BAN_CONTROL_BANS="${wtg_bans}" OVPN_TELEGRAM_ENABLED="${wtg_on}" OVPN_TELEGRAM_BOT_TOKEN="${wtg_token}" OVPN_TELEGRAM_CHAT_ID="${TG_CHAT_ID}" \
     OVPN_TELEGRAM_THREAD_ID="${TG_THREAD_ID}" OVPN_TELEGRAM_API_BASE="${TG_API_BASE}" OVPN_TELEGRAM_ALLOW_HTTP="${TG_ALLOW_HTTP}" \
+    OVPN_ACL_TOOL="${ACL_TOOL}" \
     "${BAN_CONTROL_TOOL}" "${BAN_CONTROL_DIR}" &
   BAN_CONTROL_PID=$!
   set -x
@@ -503,7 +521,11 @@ start_ban_control() {
     echo "ERROR: the ban control watcher did not start: manual ban control is NOT available" >&2
     return 1
   fi
-  echo "ban control: watching ${BAN_CONTROL_DIR}"
+  if [ "${BAN_ENGINE_UP}" = "true" ]; then
+    echo "ban control: watching ${BAN_CONTROL_DIR}"
+  else
+    echo "ban control: watching ${BAN_CONTROL_DIR} (access list only: the ban engine is not running)"
+  fi
 }
 
 # ban_control_alive PID: the watcher process exists and is not a zombie (the container's init does not reap a child that died)
@@ -522,8 +544,13 @@ supervise_ban_control() {
   while :; do
     sleep "${BAN_SWEEP_SECONDS}"
     ban_control_alive "${BAN_CONTROL_PID:-}" && continue
-    echo "ERROR: the ban control watcher is not running: running the expiry of temporary bans from the supervisor and starting it again" >&2
-    "${BAN_TOOL}" expire >/dev/null || echo "ERROR: the expiry of temporary bans failed" >&2
+    if [ "${BAN_ENGINE_UP}" = "true" ]; then
+      echo "ERROR: the ban control watcher is not running: running the expiry of temporary bans from the supervisor and starting it again" >&2
+      "${BAN_TOOL}" expire >/dev/null || echo "ERROR: the expiry of temporary bans failed" >&2
+    else
+      # no ban engine: nothing to expire, and nothing of it is touched; the watcher is the queue of the access list
+      echo "ERROR: the ban control watcher is not running: starting it again (access list only, the ban engine is not running)" >&2
+    fi
     start_ban_control >/dev/null || echo "ERROR: the ban control watcher could not be started again" >&2
     { set +x; } 2>/dev/null
   done
@@ -675,15 +702,9 @@ if [ "${BAN_ENABLED}" = "true" ]; then
   if start_fail2ban && ban_check_wait; then
     echo "fail2ban: jail ovpn-admin running (maxretry=${BAN_MAXRETRY} findtime=${BAN_FINDTIME}s jail-bantime=${BAN_JAIL_BANTIME}s escalation=\"${BAN_ESCALATION:-default 10m,1h,24h,0}\" decay-days=${BAN_DECAY_DAYS} ipv6-prefix=/${BAN_IPV6_PREFIX} max-entries=${BAN_MAX_ENTRIES})"
     # after the jail start (its start action rebuilt the chains and restored the permanent bans), before OpenVPN. The watcher is what lifts
-    # a 1 h or 24 h ban when it runs out (nothing in the kernel does): a start that fails is a loud error, a watcher that dies is
-    # restarted, and while it is down the expiry runs from here. Whether the expiry gates readiness is the owner's decision (open): the
-    # container keeps running, as before.
-    if ! start_ban_control; then
-      echo "################################################################################" >&2
-      echo "ERROR: the ban control watcher is not running: temporary bans are lifted by the supervisor every ${BAN_SWEEP_SECONDS}s, manual ban control is NOT available." >&2
-      echo "################################################################################" >&2
-    fi
-    supervise_ban_control &
+    # a 1 h or 24 h ban when it runs out (nothing in the kernel does). It is started below, after this whole block, so that it also runs
+    # when the ban engine does not (see start_ban_control).
+    BAN_ENGINE_UP="true"
   else
     ban_rc=$?
     if [ "${ban_rc}" -eq 3 ]; then
@@ -708,6 +729,23 @@ else
   # a restarted container may still carry the chain of a previous run
   "${BAN_TOOL}" teardown || true
 fi
+
+# The watcher and its supervisor, in every case (the ban engine up, off, or off after a failed jail with OVPN_BAN_REQUIRED=false). Here
+# the ban gates above have all passed: with bans required and a jail or IPv6 failure the container has already stopped. A start that
+# fails is a loud error, a watcher that dies is restarted, and with the ban engine up the expiry runs from the supervisor while it is
+# down. Whether the expiry gates readiness is the owner's decision (open): the container keeps running, as before.
+if ! start_ban_control; then
+  if [ "${BAN_ENGINE_UP}" = "true" ]; then
+    echo "################################################################################" >&2
+    echo "ERROR: the ban control watcher is not running: temporary bans are lifted by the supervisor every ${BAN_SWEEP_SECONDS}s, manual ban control is NOT available." >&2
+    echo "################################################################################" >&2
+  else
+    echo "################################################################################" >&2
+    echo "ERROR: the watcher is not running: every access list save will be refused (503) until the supervisor starts it again (every ${BAN_SWEEP_SECONDS}s)." >&2
+    echo "################################################################################" >&2
+  fi
+fi
+supervise_ban_control &
 
 # ongoing log bound: check the size of both logs every OVPN_LOG_ROTATE_INTERVAL seconds for the life of the container
 # (a background loop like the tail processes above; no cron). Tracing is off in the loop so that it does not write a line per check.

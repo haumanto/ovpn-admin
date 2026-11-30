@@ -176,6 +176,29 @@ data:
       *) echo "ERROR: ovpn-acl.sh sync --boot exited $acl_rc (1 broken user, 2 rules not confirmed, other: the script failed): see the lines above. The pod starts; the connect hook refuses the users the rules do not cover." >&2 ;;
     esac
 
+    # The watcher (SPEC.md 3.7, setup/ovpn-ban-control.py): the queue of the access list actions acl-hold, acl-sync and acl-release. ONE copy,
+    # here in the VPN container, in a restart loop (that loop is its supervision). This chart has no ban engine (no fail2ban, no ovpn-ban.sh), so
+    # it runs with OVPN_BAN_CONTROL_BANS=false: ban and unban are refused and the expiry sweep never runs. The rule script is named by its image
+    # path: the image keeps it at /etc/openvpn/setup/ovpn-acl.sh (executable), unlike compose, which installs a copy at /usr/local/sbin. The
+    # .py file is not executable in the image, so python3 starts it. It starts after "sync --boot" above, so the boot id exists before it answers
+    # a first request. NOT here yet, with the panel volume card: the queue directory is not shared with the panel container, so the panel does
+    # not reach this watcher until that volume exists. Whoever adds the wait for +ovpn-acl-manifest decides whether the watcher should start after it.
+    ovpn_watcher_dir=/var/lib/ovpn-admin/control
+    if mkdir -p "$ovpn_watcher_dir" && chmod 0700 "$ovpn_watcher_dir"; then
+      export OVPN_ACL_QUEUE_DIR="$ovpn_watcher_dir"
+      (
+        set +x
+        while :; do
+          OVPN_BAN_CONTROL_BANS=false OVPN_ACL_TOOL=/etc/openvpn/setup/ovpn-acl.sh python3 /etc/openvpn/setup/ovpn-ban-control.py "$ovpn_watcher_dir"
+          echo "ERROR: the access list watcher exited with status $?, starting it again in 2 s" >&2
+          sleep 2
+        done
+      ) &
+      echo "access list: watcher started for $ovpn_watcher_dir (no ban engine in this chart)"
+    else
+      echo "ERROR: cannot create $ovpn_watcher_dir: the access list watcher is not running, every policy save is refused" >&2
+    fi
+
     wait_file() {
       file_path="$1"
       while true; do
