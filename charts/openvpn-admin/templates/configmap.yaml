@@ -98,7 +98,7 @@ data:
     # the plan, (3) print the plan line, (4) read the pool options into the argument list, then write "launch", run
     # "ovpn-acl.sh sync --boot", and last start openvpn with the same arguments. ovpn-acl.sh writes acl-capability and address-plan
     # itself (into its queue directory when that exists); this entrypoint writes no plan file.
-    # NOT here yet, added with the chart card for the panel volume: the wait for +ovpn-acl-manifest, "ovpn-acl.sh sync" after it, and
+    # NOT here yet (the panel volume exists since the "control" volume card, these steps do not): the wait for +ovpn-acl-manifest, "ovpn-acl.sh sync" after it, and
     # "ovpn-pool.sh check" after that. On a new pod the ccd directory is empty before the wait, so a check now would say "no conflict"
     # about nothing (RANGE-SPLIT.md 3.2 (b)).
     export OVPN_SERVER_NET={{ $openvpnNetworkAddress | replace "'" "'\"'\"'" | squote }}
@@ -151,6 +151,20 @@ data:
     ${ovpn_pool_args}
     EOF
 
+    # The queue directory, the ONE path of this chart: <--state.dir of the panel>/control, the mount point of the "control" volume, which the
+    # ovpn-admin container mounts at the same path (deployment.yaml). It is made and exported BEFORE "sync --boot" because ovpn-acl.sh
+    # publishes acl-capability and address-plan into OVPN_ACL_QUEUE_DIR only when that directory exists, and the panel reads both from there.
+    # Mode 0700 and the user of this entrypoint as owner is what the watcher demands (it refuses to start otherwise); the panel container
+    # runs as the same user (the pod runs one user), so it can write requests there and the watcher accepts them as the requests of its owner.
+    ovpn_watcher_dir={{ include "openvpn-admin.controlDir" . | replace "'" "'\"'\"'" | squote }}
+    ovpn_watcher_ok=false
+    if mkdir -p "$ovpn_watcher_dir" && chmod 0700 "$ovpn_watcher_dir"; then
+      ovpn_watcher_ok=true
+      export OVPN_ACL_QUEUE_DIR="$ovpn_watcher_dir"
+    else
+      echo "ERROR: cannot create $ovpn_watcher_dir: the access list watcher will not run, every policy save is refused" >&2
+    fi
+
     # launch: the exact arguments openvpn is started with, one per line. A failure is loud and does not stop the pod: the rule script then
     # reports the server as unsupported, so users without a list connect and restricted users are refused.
     acl_state_dir="${OVPN_ACL_DIR:-/run/ovpn-acl}"
@@ -181,11 +195,9 @@ data:
     # it runs with OVPN_BAN_CONTROL_BANS=false: ban and unban are refused and the expiry sweep never runs. The rule script is named by its image
     # path: the image keeps it at /etc/openvpn/setup/ovpn-acl.sh (executable), unlike compose, which installs a copy at /usr/local/sbin. The
     # .py file is not executable in the image, so python3 starts it. It starts after "sync --boot" above, so the boot id exists before it answers
-    # a first request. NOT here yet, with the panel volume card: the queue directory is not shared with the panel container, so the panel does
-    # not reach this watcher until that volume exists. Whoever adds the wait for +ovpn-acl-manifest decides whether the watcher should start after it.
-    ovpn_watcher_dir=/var/lib/ovpn-admin/control
-    if mkdir -p "$ovpn_watcher_dir" && chmod 0700 "$ovpn_watcher_dir"; then
-      export OVPN_ACL_QUEUE_DIR="$ovpn_watcher_dir"
+    # a first request. The queue directory is the "control" volume, shared with the panel container at the same path (made above, before the
+    # sync). Whoever adds the wait for +ovpn-acl-manifest decides whether the watcher should start after it.
+    if [ "$ovpn_watcher_ok" = true ]; then
       (
         set +x
         while :; do
@@ -196,7 +208,7 @@ data:
       ) &
       echo "access list: watcher started for $ovpn_watcher_dir (no ban engine in this chart)"
     else
-      echo "ERROR: cannot create $ovpn_watcher_dir: the access list watcher is not running, every policy save is refused" >&2
+      echo "ERROR: the access list watcher is not running ($ovpn_watcher_dir was not made), every policy save is refused" >&2
     fi
 
     wait_file() {

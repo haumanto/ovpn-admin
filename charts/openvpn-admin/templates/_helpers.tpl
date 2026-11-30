@@ -66,3 +66,18 @@ Image tag: the explicit tag value, else the chart appVersion. Never master.
 {{- end }}
 {{- $tag }}
 {{- end }}
+
+{{/*
+State directory of the panel (--state.dir). The panel's queue to the VPN server is <state dir>/control (banControlDir() in the panel).
+*/}}
+{{- define "openvpn-admin.stateDir" -}}
+/var/lib/ovpn-admin
+{{- end }}
+
+{{/*
+The ONE queue directory: <state dir>/control. The "control" volume is mounted here in BOTH containers; the watcher, ovpn-acl.sh
+(OVPN_ACL_QUEUE_DIR) and the panel (--state.dir, then <state dir>/control) all name this path.
+*/}}
+{{- define "openvpn-admin.controlDir" -}}
+{{ include "openvpn-admin.stateDir" . }}/control
+{{- end }}

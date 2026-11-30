@@ -56,6 +56,7 @@ spec:
             --mgmt=main="127.0.0.1:8989"
             --ccd --ccd.path="/mnt/ccd"
             --easyrsa.path="/mnt/certs"
+            --state.dir="{{ include "openvpn-admin.stateDir" . }}"
             {{- range $externalHosts }}
             {{- $host := trimPrefix "[" . | trimSuffix "]" }}
             --ovpn.server="{{ if contains ":" $host }}[{{ $host }}]{{ else }}{{ $host }}{{ end }}:{{ $externalPort }}:tcp"
@@ -110,6 +111,9 @@ spec:
             mountPath: /mnt/ccd
           - name: audit
             mountPath: /mnt/audit
+          # queue to the VPN server (<state.dir>/control), the same volume at the same path as in the openvpn container
+          - name: control
+            mountPath: {{ include "openvpn-admin.controlDir" . }}
       - name: openvpn
         image: {{ .Values.openvpn.repo }}:{{ include "openvpn-admin.imageTag" (dict "tag" .Values.openvpn.tag "appVersion" .Chart.AppVersion) }}
         command: [ '/entrypoint.sh' ]
@@ -147,6 +151,9 @@ spec:
           mountPath: /etc/openvpn/ccd
         - name: audit
           mountPath: /etc/openvpn/audit
+        # queue of the panel (access list actions), watched by the watcher of the entrypoint; the same volume at the same path as in the ovpn-admin container
+        - name: control
+          mountPath: {{ include "openvpn-admin.controlDir" . }}
         - name: config
           mountPath: /etc/openvpn/openvpn.conf
           subPath: openvpn.conf
@@ -165,6 +172,8 @@ spec:
       - name: ccd
         emptyDir: {}
       - name: audit
+        emptyDir: {}
+      - name: control
         emptyDir: {}
       - name: config
         configMap:
