@@ -1154,3 +1154,27 @@ func TestH2_KubernetesBackendRunsTheSameProtocol(t *testing.T) {
 		t.Errorf("list removed, no answer = %d %q, want 503 (case F)", status, msg)
 	}
 }
+
+// The page reads the two facts of a 200 from the fields Saved and Enforcement (frontend successFacts). When the protocol ran
+// and confirmed, the 200 carries them, so the page can say `Enforced: confirmed` from what the server sent and not from the
+// status. A save that needed no protocol keeps its plain text.
+func TestH2_The200CarriesTheTwoFacts(t *testing.T) {
+	_, _ = protoEnv(t)
+	useAdminAudit(t, "")
+	post := func(js string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		(&OvpnAdmin{}).userApplyCcdHandler(rec, httptest.NewRequest(http.MethodPost, "/api/user/ccd/apply", strings.NewReader(js)))
+		return rec
+	}
+	rec := post(aclFirstList)
+	var b ccdFailureBody
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &b) != nil || b != (ccdFailureBody{Saved: "yes", Enforcement: "confirmed", Message: "ccd updated successfully"}) ||
+		rec.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("= %d %q %s", rec.Code, rec.Body.String(), rec.Header().Get("Content-Type"))
+	}
+	// no protocol for a route-only save: plain text, as before
+	rec = post(`{"User":"alice","ClientAddress":"` + aclAddr4 + `","AccessList":[{"Network":"10.0.5.0/24"}],"CustomRoutes":[{"Address":"10.9.0.0","Mask":"255.255.0.0"}]}`)
+	if rec.Code != 200 || rec.Body.String() != "ccd updated successfully" {
+		t.Errorf("route-only = %d %q", rec.Code, rec.Body.String())
+	}
+}

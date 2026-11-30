@@ -494,6 +494,15 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 	out.Finish(auditErr == nil)
 
 	if ccdApplied {
+		if out.AuditDetail != "" {
+			// the change protocol ran and confirmed: the two facts as fields, like a 503 (the page reads them; it never assumes
+			// "confirmed"). A save that needed no protocol (the block did not change) keeps the plain text.
+			body, _ := json.Marshal(ccdFailureBody{Saved: "yes", Enforcement: out.Enforcement, Message: applyStatus})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, applyStatus)
 		return
