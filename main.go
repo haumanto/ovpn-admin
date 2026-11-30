@@ -115,7 +115,7 @@ var (
 	certsArchivePath = "/tmp/" + certsArchiveFileName
 	ccdArchivePath   = "/tmp/" + ccdArchiveFileName
 
-	version = "0.1.13"
+	version = "0.2.0"
 )
 
 var logLevels = map[string]log.Level{

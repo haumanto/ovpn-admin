@@ -1,10 +1,10 @@
 # openvpn-admin
 
-![Version: 0.1.13](https://img.shields.io/badge/Version-0.1.13-informational?style=flat-square) ![AppVersion: v0.1.13](https://img.shields.io/badge/AppVersion-v0.1.13-informational?style=flat-square)
+![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-informational?style=flat-square) ![AppVersion: v0.2.0](https://img.shields.io/badge/AppVersion-v0.2.0-informational?style=flat-square)
 
 Simple web UI to manage OpenVPN users, their certificates & routes in Linux. While backend is written in Go, frontend is based on Vue.js.
 
-> **Not hardened to the Docker Compose level.** Missing: `duplicate-cn` is on (`templates/configmap.yaml`; `client-to-client` is no longer set, so clients cannot reach each other directly and the access list rules can see their traffic), no password authentication, no ban engine (the container runs `/entrypoint.sh`, not `configure.sh`), the Ingress is always created even with `ingress.enabled: false`, the admin password is stored as `{PLAIN}` in the Secret, and the Role can get, list, create and update every Secret in the namespace. Do not use it for an internet-facing VPN until these are fixed. The only template change in this release is the data channel cipher in `templates/configmap.yaml`, now `AES-256-GCM`.
+> **Not hardened to the Docker Compose level.** Missing: `duplicate-cn` is on (`templates/configmap.yaml`; `client-to-client` is no longer set, so clients cannot reach each other directly and the access list rules can see their traffic), no password authentication, no ban engine (the container runs `/entrypoint.sh`, not `configure.sh`), the Ingress is always created even with `ingress.enabled: false`, the admin password is stored as `{PLAIN}` in the Secret, and the Role can get, list, create and update every Secret in the namespace. Do not use it for an internet-facing VPN until these are fixed. The per-user access list is **not usable on this chart without `disable-dco`**: the rendering refuses it (`unsupported: the data path is not shown to be user space: set disable-dco`) because the listed OpenVPN builds run the kernel data path and source binding on that path is unproven. Turning `disable-dco` on is your decision and is not proven to grant chart support. Since v0.2.0 `client-to-client` is no longer set in `templates/configmap.yaml`.
 
 ## Maintainers
 

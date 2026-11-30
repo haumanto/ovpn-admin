@@ -4,7 +4,8 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
-* [v0.1.12 → v0.1.13](#v0112--v0113) (in development, not tagged)
+* [v0.1.13 → v0.2.0](#v0113--v020) (this release)
+* [v0.1.12 → v0.1.13](#v0112--v0113)
 * [v0.1.0 → v0.1.1](#v010--v011)
 * [v0.1.1 → v0.1.2](#v011--v012)
 * [v0.1.2 → v0.1.3](#v012--v013)
@@ -20,6 +21,63 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments: see `charts/openvpn-admin/README.md`. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.1.13 → v0.2.0
+
+Status: ready to publish. This section is the first one in the file on purpose: this release changes the VPN address plan of
+every installation, and step 1 is the question to answer before you upgrade. The per-user allow list travels with it and
+changes nothing for a user who has no list.
+
+1. **Check your address plan before you upgrade, then read the names it prints.** The VPN network is now split into an
+   automatic range (the server hands these out) and a fixed range (the panel may reserve one address). For a `/24` the
+   default is automatic `.2`–`.191` and fixed `.192`–`.254`. A user whose fixed address falls inside the new automatic
+   range keeps that address and is named to you; such a user cannot be given an allow list until the address moves.
+   ```bash
+   scripts/upgrade.sh --project-dir . --dry-run
+   ```
+   The dry run changes nothing and prints the check's findings. The same check runs inside the upgrade, and the VPN log
+   repeats the names at every start. See [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md) and `DECISIONS.md` D4.
+2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
+3. **Update the checkout** once the `v0.2.0` tag exists: `git fetch --tags && git checkout v0.2.0`.
+4. **Back up before you upgrade:**
+   ```bash
+   mkdir -p -m 700 backups
+   tar -czf backups/pre-v0.2.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz easyrsa_master ccd_master audit_master
+   sha256sum backups/pre-v0.2.0-*.tar.gz
+   ```
+5. **Rebuild both images and start them in order.** `openvpn` changes (`setup/ovpn-pool.sh`, `setup/ovpn-acl.sh`, the
+   hooks) and `ovpn-admin` changes (the allow list, the imports, the watcher):
+   ```bash
+   docker compose -p openvpn-master build --pull ovpn-admin openvpn
+   docker compose -p openvpn-master up -d --no-deps openvpn
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   curl -fsS http://127.0.0.1:8080/ping
+   ```
+   Restarting the `openvpn` container drops connected VPN clients. Do this in a quiet window. Nothing rewrites your ccd
+   files: if you move a conflicting address, you do it yourself in the panel.
+6. **Optional: set the automatic range explicitly.** `OVPN_POOL_RANGE=FIRST-LAST` (two client addresses inside the
+   network) must be set **identically** for the `openvpn` and the `ovpn-admin` services; the chart key is
+   `openvpn.poolRange`. A mismatch is detected and shown, and it blocks the affected restricted users. Empty means the
+   default split. Set to cover the whole network there is no fixed range and no allow list, which is allowed.
+7. **Optional: the per-user allow list.** A user with a list may reach only the networks on it; a user with no list is
+   unrestricted, as before. Before you rely on it, check your data path: on a server running OpenVPN's kernel data path
+   the list is **refused** with a message telling you to set `disable-dco`, because source binding on that path was never
+   proven. That refusal is deliberate. Turn `disable-dco` on only if you accept the throughput change; nothing sets it
+   for you.
+8. **Verify the rules are in force.** The watcher syncs them every 30 seconds. In the panel, a restricted user shows an
+   applied change with `(access list: N entries)`. In the VPN container the rule script reports its verdict, and a
+   refusal names its reason.
+9. **Run the self-test after the upgrade:** `docker compose exec ovpn-admin /ovpn-admin --selftest`, then `echo $?`. Exit
+   0 means no check failed, 1 means a check found a defect, 2 means the tool could not run its checks. A new
+   `address_plan` check names any user whose fixed address is inside the automatic range, as a WARN. `[D] D4`
+10. **Helm.** The chart moves to `0.2.0`/`appVersion v0.2.0`, gains `openvpn.poolRange`, and **no longer sets
+    `client-to-client`** so a restricted user cannot reach other clients directly. The chart still refuses to render
+    without Basic Auth credentials. Its other gaps are unchanged, see `charts/openvpn-admin/README.md`.
+11. **Rollback.** Check out your previous tag, rebuild both images with the commands in step 5 and start them again. No
+    data format changes in this release, so your ccd files and PKI stay as they are. Two caveats: a user who received an
+    allow list has that field in their ccd file, and v0.1.13 ignores it, so that user is unrestricted again; and if you
+    moved a fixed address for step 1, the old version hands out the automatic range as one pool again, so the collision
+    that motivated the split can come back. Move the address back only if you need to.
 
 ## v0.1.12 → v0.1.13
 
