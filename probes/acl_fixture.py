@@ -116,6 +116,10 @@ def build(d, scenario):
 def main(argv):
     if argv[0] == "build":
         build(argv[1], argv[2])
+    elif argv[0] == "manyusers":
+        ccd = os.path.join(argv[1], "ccd")
+        for i in range(int(argv[2])):
+            open(os.path.join(ccd, "u%04d" % i), "w").write("ifconfig-push 172.16.%d.%d 255.255.0.0\n" % (101 + i // 250, 1 + i % 250))
     elif argv[0] == "remanifest":
         d = argv[1]
         holds = []
