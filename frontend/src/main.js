@@ -1360,6 +1360,35 @@ const app = createApp({
       }
       return hints;
     },
+    // D4 (RANGE-SPLIT.md 4.3): users whose fixed address sits inside the automatic range. Read only from the `conflicts`
+    // array of GET api/address-plan ({user, family, address}); nothing is worked out here from other data. One entry per
+    // user, in the order the server sent, with all of that user's addresses. An entry without a name or an address is skipped.
+    planConflicts: function() {
+      var plan = this.addressPlan;
+      if (!plan || typeof plan != 'object' || !Array.isArray(plan.conflicts)) {
+        return [];
+      }
+      var byUser = Object.create(null);
+      var out = [];
+      plan.conflicts.forEach(function(c) {
+        if (!c || typeof c.user != 'string' || c.user == '' || typeof c.address != 'string' || c.address == '') {
+          return;
+        }
+        if (!byUser[c.user]) {
+          byUser[c.user] = {user: c.user, addresses: []};
+          out.push(byUser[c.user]);
+        }
+        if (byUser[c.user].addresses.indexOf(c.address) < 0) {
+          byUser[c.user].addresses.push(c.address);
+        }
+      });
+      return out;
+    },
+    // the fixed range to point at, from the same payload; '' when it did not come (then the bar says no range)
+    planConflictFixedText: function() {
+      var plan = this.addressPlan;
+      return plan && typeof plan == 'object' && plan.ipv4 ? rangesText(plan.ipv4.fixed) : '';
+    },
     // the saved list had entries and the form now has none
     aclRemoving: function() {
       var d = this.dialog;

@@ -637,6 +637,10 @@ table.ov-hist { width: 100%; border-collapse: collapse; }
 .ov-banner-warn .ov-icon { margin-top: 1px; }
 .ov-panel-notice { margin-bottom: var(--sp-3); }
 .ov-restart .ov-btn { background: var(--c-surface); }
+/* D4 pool conflict bar: every name is written out, a long list scrolls inside the bar instead of being cut */
+.ov-conflict-text { margin: 0; }
+.ov-conflict-list { margin: var(--sp-2) 0 0; padding-left: var(--sp-4); max-height: 9em; overflow-y: auto; overflow-wrap: anywhere; }
+.ov-conflict-list:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .ov-dialog-body .ov-impact { margin: var(--sp-3) 0 0; }
 .ov-dialog-body .ov-impact + .ov-alert { margin-top: var(--sp-3); }
 
