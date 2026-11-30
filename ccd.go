@@ -244,6 +244,23 @@ func storedFixedAddrs(old ccdOldState) []netip.Addr {
 // modifyCcdStatus applies a ccd and answers with an HTTP status: 200, 422 (the request is refused, nothing changed),
 // or 503 (the old state could not be read, or the policy manifest could not be published).
 func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
+	status, msg, _ := oAdmin.modifyCcdResult(ccd)
+	return status, msg
+}
+
+// ccdFailureBody is the body of a 503 (SHARED INTERFACE CONTRACT with the frontend, SPEC.md 3.7 "Answer"): the two facts
+// as separate fields next to the sentence, so that the page never parses English.
+type ccdFailureBody struct {
+	Saved       string `json:"Saved"`       // "yes" | "no"
+	Enforcement string `json:"Enforcement"` // "confirmed" | "unknown"
+	Message     string `json:"Message"`
+}
+
+// modifyCcdResult is modifyCcdStatus that also says whether the file was written (the first of the two facts).
+//
+// The second fact, enforcement, is never "confirmed" by this code: confirming means a read-back of the kernel rules
+// through the change protocol of SPEC.md 3.7 (acl-sync), which is not built here. On a 503 it is therefore "unknown".
+func (oAdmin *OvpnAdmin) modifyCcdResult(ccd Ccd) (status int, msg string, saved bool) {
 	ccdMutex.Lock()
 	defer ccdMutex.Unlock()
 
@@ -252,10 +269,10 @@ func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 		var stateErr ccdStateError
 		if errors.As(err, &stateErr) {
 			log.Errorf("modify ccd for user %q: %v: %v", ccd.User, err, stateErr.cause)
-			return http.StatusServiceUnavailable, err.Error()
+			return http.StatusServiceUnavailable, err.Error(), false
 		}
 		log.Debugf("modify ccd for user %q: %s", ccd.User, err)
-		return http.StatusUnprocessableEntity, err.Error()
+		return http.StatusUnprocessableEntity, err.Error(), false
 	}
 
 	// the list after this save: the one in the request, or, when the request leaves it out, the stored one
@@ -271,7 +288,7 @@ func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 	text, err := renderCcd(normalized)
 	if err != nil {
 		log.Errorf("modifyCcd: render ccd for user %s: %v", normalized.User, err)
-		return http.StatusUnprocessableEntity, "failed to render ccd"
+		return http.StatusUnprocessableEntity, "failed to render ccd", false
 	}
 	text = appendAccessList(text, list) // by code, after the template, never by the template
 
@@ -283,28 +300,28 @@ func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 		// the manifest is only ever written after a complete pass: look before the file is changed
 		if _, err := readPolicyPass(); err != nil {
 			log.Errorf("modifyCcd: policy pass for %s: %v", normalized.User, err)
-			return http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the ccd files of all users (%v). Nothing was changed.", err)
+			return http.StatusServiceUnavailable, fmt.Sprintf("Cannot read the ccd files of all users (%v). Nothing was changed.", err), false
 		}
 	}
 
 	if *storageBackend == "kubernetes.secrets" {
 		if err := app.secretUpdateCcd(normalized.User, []byte(text)); err != nil {
 			log.Errorf("modifyCcd: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd"
+			return http.StatusUnprocessableEntity, "failed to write ccd", false
 		}
 	} else {
 		if err := os.MkdirAll(*ccdDir, 0755); err != nil {
 			log.Errorf("modifyCcd: create ccd dir: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd"
+			return http.StatusUnprocessableEntity, "failed to write ccd", false
 		}
 		// temporary file and rename: a reader (OpenVPN, the hook) never sees a truncated file
 		if err := atomicWriteTemp(filepath.Join(*ccdDir, normalized.User), []byte(text), 0644); err != nil {
 			log.Errorf("modifyCcd: write ccd: %v", err)
-			return http.StatusUnprocessableEntity, "failed to write ccd"
+			return http.StatusUnprocessableEntity, "failed to write ccd", false
 		}
 	}
 
-	msg := "ccd updated successfully"
+	msg = "ccd updated successfully"
 	if publish {
 		// a block that went from non-empty to empty is what this very call asked for: it built the new file
 		allowDrop := map[string]bool{}
@@ -313,13 +330,14 @@ func (oAdmin *OvpnAdmin) modifyCcdStatus(ccd Ccd) (int, string) {
 		}
 		if _, err := publishPolicyManifest(allowDrop); err != nil {
 			log.Errorf("modifyCcd: publish the policy manifest after the change of %s: %v", normalized.User, err)
-			return http.StatusServiceUnavailable, fmt.Sprintf("Saved, but the policy manifest could not be published: %v. %s will not be admitted by the VPN server until it is.", err, normalized.User)
+			// the sentence of SPEC.md 3.7 "Answer", character for character; the file is saved, enforcement is not confirmed
+			return http.StatusServiceUnavailable, fmt.Sprintf("Saved, but enforcement is not confirmed: %v. %s cannot connect, and the affected addresses are closed, until the VPN server confirms. The panel keeps trying.", err, normalized.User), true
 		}
 	}
 	if note := unconfirmedAddressNote(normalized, old, len(list) > 0); note != "" {
 		msg += "; " + note
 	}
-	return http.StatusOK, msg
+	return http.StatusOK, msg, true
 }
 
 // unconfirmedAddressNote: a new fixed address for a user without a list is accepted against the panel's own plan when the

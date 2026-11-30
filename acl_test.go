@@ -1017,3 +1017,58 @@ func TestDeleteUserDropsTheManifestEntry(t *testing.T) {
 		t.Errorf("getCcd(alice) = %+v %v", got, err)
 	}
 }
+
+// the shared interface contract: a 503 carries the two facts as separate fields next to the spec sentence
+func TestA503BodyCarriesSavedAndEnforcementAsFields(t *testing.T) {
+	post := func(js string) (int, ccdFailureBody, string) {
+		useAdminAudit(t, "")
+		rec := httptest.NewRecorder()
+		(&OvpnAdmin{}).userApplyCcdHandler(rec, httptest.NewRequest(http.MethodPost, "/api/user/ccd/apply", strings.NewReader(js)))
+		var b ccdFailureBody
+		if rec.Code == http.StatusServiceUnavailable {
+			if err := json.Unmarshal(rec.Body.Bytes(), &b); err != nil {
+				t.Fatalf("503 body is not json: %v %q", err, rec.Body.String())
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q", ct)
+			}
+		}
+		return rec.Code, b, rec.Body.String()
+	}
+
+	t.Run("old state unreadable: nothing saved", func(t *testing.T) {
+		dir := setupACLTest(t, false)
+		if err := os.Mkdir(filepath.Join(dir, "alice"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		code, b, raw := post(`{"User":"alice","ClientAddress":"dynamic"}`)
+		want := ccdFailureBody{Saved: "no", Enforcement: "unknown", Message: "Cannot read the current settings of alice. Nothing was changed."}
+		if code != 503 || b != want || !strings.Contains(raw, `"Saved":"no"`) || !strings.Contains(raw, `"Enforcement":"unknown"`) {
+			t.Errorf("= %d %+v %s", code, b, raw)
+		}
+	})
+	t.Run("saved, manifest not published: Saved yes, the sentence of SPEC 3.7", func(t *testing.T) {
+		dir := setupACLTest(t, false)
+		if err := os.Mkdir(filepath.Join(dir, aclManifestName), 0755); err != nil { // the manifest cannot be read
+			t.Fatal(err)
+		}
+		code, b, _ := post(`{"User":"alice","ClientAddress":"` + aclAddr4 + `"}`)
+		if code != 503 || b.Saved != "yes" || b.Enforcement != "unknown" ||
+			!strings.HasPrefix(b.Message, "Saved, but enforcement is not confirmed: ") ||
+			!strings.HasSuffix(b.Message, ". alice cannot connect, and the affected addresses are closed, until the VPN server confirms. The panel keeps trying.") {
+			t.Errorf("= %d %+v", code, b)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "alice")); err != nil {
+			t.Errorf("the file was not saved: %v", err)
+		}
+	})
+	t.Run("a refusal is a 422, not a 503", func(t *testing.T) {
+		setupACLTest(t, false)
+		useAdminAudit(t, "")
+		rec := httptest.NewRecorder()
+		(&OvpnAdmin{}).userApplyCcdHandler(rec, httptest.NewRequest(http.MethodPost, "/api/user/ccd/apply", strings.NewReader(`{"User":"alice","ClientAddress":"dynamic","AccessList":[{"Network":"10.0.0.0/8"}]}`)))
+		if rec.Code != 422 {
+			t.Errorf("= %d %q", rec.Code, rec.Body.String())
+		}
+	})
+}

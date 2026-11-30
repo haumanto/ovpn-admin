@@ -476,7 +476,7 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	status, applyStatus := oAdmin.modifyCcdStatus(ccd)
+	status, applyStatus, saved := oAdmin.modifyCcdResult(ccd)
 	ccdApplied := status == http.StatusOK
 	appliedDetail := "client-config-dir entry written"
 	if ccd.AccessList != nil {
@@ -490,6 +490,18 @@ func (oAdmin *OvpnAdmin) userApplyCcdHandler(w http.ResponseWriter, r *http.Requ
 		fmt.Fprint(w, applyStatus)
 		return
 	} else {
+		if status == http.StatusServiceUnavailable {
+			// two facts as fields, next to the sentence (shared interface contract with the frontend)
+			fact := "no"
+			if saved {
+				fact = "yes"
+			}
+			body, _ := json.Marshal(ccdFailureBody{Saved: fact, Enforcement: "unknown", Message: applyStatus})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(body)
+			return
+		}
 		http.Error(w, applyStatus, status)
 	}
 }
