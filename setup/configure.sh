@@ -707,6 +707,7 @@ ban_check_wait() {
       if [ "${n}" -gt 1 ]; then
         echo "ovpn-ban: readiness passed on attempt ${n} after $((SECONDS - start))s: the jail start action was still running when the chains were first read" >&2
       fi
+      BAN_CHECK_OUT="${out}"
       printf '%s\n' "${out}"
       return 0
     fi
@@ -743,6 +744,14 @@ if [ "${BAN_ENABLED}" = "true" ]; then
     # a 1 h or 24 h ban when it runs out (nothing in the kernel does). It is started below, after this whole block, so that it also runs
     # when the ban engine does not (see start_ban_control).
     BAN_ENGINE_UP="true"
+    # IPv6 is on, no IPv6 ban chain exists, and the container runs anyway: only OVPN_BAN_IPV6_REQUIRED=false allows that (with
+    # the default true ovpn-ban.sh exits 3 above). Say so, as its own line: this is the operator's setting, not a missing ip6tables
+    # on an IPv6-off host (that case is the NOTICE before the admin panel fence line). The text is the "check" answer of ovpn-ban.sh.
+    case "${BAN_CHECK_OUT}" in
+      *"IPv6 is NOT enforced (OVPN_BAN_IPV6_REQUIRED=false)"*)
+        echo "NOTICE: running WITHOUT IPv6 bans by your own setting OVPN_BAN_IPV6_REQUIRED=false: IPv6 is enabled (OVPN_PROTO=${OVPN_SRV_PROTO} OVPN_SERVER_NET6=${OVPN_SRV_NET6:-<empty>}) but no IPv6 ban chain could be created with ${IP6TABLES_BIN}, so IPv6 sources are not banned. IPv4 bans are enforced." >&2
+        ;;
+    esac
   else
     ban_rc=$?
     if [ "${ban_rc}" -eq 3 ]; then
@@ -860,8 +869,16 @@ admin_fence_ok "$IPTABLES_BIN" || admin_fence_fail "$IPTABLES_BIN"
 if [ "${BAN_IPV6}" = "true" ]; then
   admin_fence_ok "$IP6TABLES_BIN" || admin_fence_fail "$IP6TABLES_BIN"
 else
-  # IPv6 off: no IPv6 packet enters the tunnel; still fence it when ip6tables works, never fail on it
-  admin_fence_add "$IP6TABLES_BIN" >/dev/null 2>&1 || true
+  # IPv6 off: no IPv6 packet enters the tunnel; still fence it when ip6tables works, never fail on it. When it does not work
+  # the container still starts (same verdict as before), but the operator is told so: one line, which says why.
+  if ! admin_fence_add "$IP6TABLES_BIN" >/dev/null 2>&1; then
+    if command -v "$IP6TABLES_BIN" >/dev/null 2>&1; then
+      ip6_skip_why="the call failed"
+    else
+      ip6_skip_why="binary not found"
+    fi
+    echo "NOTICE: IPv6 firewall rules are NOT enforced: $IP6TABLES_BIN cannot be used (${ip6_skip_why}), so the IPv6 admin panel fence was skipped. IPv6 is off for this container (OVPN_PROTO=${OVPN_SRV_PROTO}, OVPN_SERVER_NET6=<empty>), so no IPv6 traffic enters the tunnel; the container starts without IPv6 rules." >&2
+  fi
 fi
 echo "admin panel fence: verified, tcp/${ADMIN_PORT} from tun+ is dropped"
 
