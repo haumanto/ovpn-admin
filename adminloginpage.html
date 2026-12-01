@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="same-origin">
+<title>ovpn-admin: log in</title>
+<!-- D14. Served without a session, so it is self-contained: no static asset, no CDN, no library, nothing fetched but
+     the panel's own api/session and api/session/* endpoints. No secret is in this file: the secret of an enrollment
+     arrives in the answer of enroll/begin and is written into the page with textContent and an <img> data: URL only. -->
+<style>
+:root{--bg:#f6f8fa;--card:#fff;--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--accent:#0969da;--accent-fg:#fff;--err:#cf222e;--errbg:#ffebe9;--ok:#1a7f37;--okbg:#dafbe1;--focus:#0969da}
+html[data-theme=dark]{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#9198a1;--line:#3d444d;--accent:#2f81f7;--accent-fg:#fff;--err:#ff7b72;--errbg:#3c1d20;--ok:#3fb950;--okbg:#12261a;--focus:#58a6ff}
+*{box-sizing:border-box}
+html{background:var(--bg);color:var(--fg);color-scheme:light}
+html[data-theme=dark]{color-scheme:dark}
+body{margin:0;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;padding:max(16px,env(safe-area-inset-top)) 16px 32px;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{width:100%;max-width:26rem;margin-top:8vh;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:24px}
+h1{display:flex;align-items:center;gap:10px;margin:0 0 4px;font-size:1.25rem}
+h1 svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+h2{margin:16px 0 4px;font-size:1.05rem}
+p{margin:8px 0}
+.muted{color:var(--muted);font-size:.9rem}
+label{display:block;margin:14px 0 4px;font-weight:600;font-size:.9rem}
+input[type=text],input[type=password]{width:100%;min-height:44px;padding:8px 12px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 16px;font:inherit;font-weight:600;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;cursor:pointer;text-decoration:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
+.btn[disabled]{opacity:.55;cursor:not-allowed}
+form>.btn.primary,.row .btn.primary{margin-top:18px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.row .btn{margin-top:12px}
+#msg{margin:12px 0 0;padding:10px 12px;border-radius:8px;border:1px solid var(--err);background:var(--errbg);color:var(--fg);white-space:pre-wrap}
+#msg.ok{border-color:var(--ok);background:var(--okbg)}
+#qr{display:block;width:18rem;max-width:100%;height:auto;margin:12px auto;background:#fff;border:1px solid var(--line);border-radius:8px;image-rendering:pixelated}
+code.secret{display:block;padding:10px 12px;margin:4px 0;word-break:break-all;font:600 1rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;user-select:all}
+pre#codelist{margin:8px 0;padding:12px;font:600 1rem/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;user-select:all;overflow-x:auto}
+.check{display:flex;gap:10px;align-items:flex-start;margin:14px 0 0;font-weight:400}
+.check input{width:20px;height:20px;margin-top:2px;flex:none}
+[hidden]{display:none!important}
+</style>
+<script>(function(){var d=document.documentElement,p='system',dark=false;try{p=localStorage.getItem('ovpn-theme')||'system'}catch(e){}try{dark=p==='dark'||(p!=='light'&&matchMedia('(prefers-color-scheme: dark)').matches)}catch(e){}d.setAttribute('data-theme',dark?'dark':'light')})();</script>
+</head>
+<body>
+<main>
+<h1><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z"/></svg>ovpn-admin</h1>
+<p id="msg" role="alert" hidden></p>
+<noscript><p id="nojs">This page needs JavaScript to log in.</p></noscript>
+<p id="loading" class="muted" role="status">Checking the panel…</p>
+
+<form id="login" action="#" hidden>
+<h2>Log in</h2>
+<label for="l-user">User name</label>
+<input id="l-user" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+<label for="l-pass">Password</label>
+<input id="l-pass" name="password" type="password" autocomplete="current-password" required>
+<label for="l-code">Code from the app, or a recovery code</label>
+<input id="l-code" name="code" type="text" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required>
+<button class="btn primary" type="submit">Log in</button>
+</form>
+
+<form id="enroll" action="#" hidden>
+<h2>First time: set up the authenticator app</h2>
+<p class="muted">The panel has no second factor yet. The setup code is printed once in the panel's log. It works once and lasts 15 minutes; a restart of the panel makes a new one.</p>
+<label for="e-user">User name</label>
+<input id="e-user" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+<label for="e-pass">Password</label>
+<input id="e-pass" name="password" type="password" autocomplete="current-password" required>
+<label for="e-setup">Setup code</label>
+<input id="e-setup" name="setup_code" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+<button class="btn primary" type="submit">Continue</button>
+</form>
+
+<form id="reenroll" action="#" hidden>
+<h2>Set up a new phone</h2>
+<p class="muted">This replaces the secret and the recovery codes, and ends every other session. Your current session stays.</p>
+<label for="r-pass">Password</label>
+<input id="r-pass" name="password" type="password" autocomplete="current-password" required>
+<label for="r-code">Current code from the app, or a recovery code</label>
+<input id="r-code" name="code" type="text" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required>
+<div class="row"><button class="btn primary" type="submit">Continue</button><a class="btn" href="./">Back to the panel</a></div>
+</form>
+
+<section id="proof" hidden aria-labelledby="proof-h">
+<h2 id="proof-h">Add it to your app, then prove it works</h2>
+<p>Scan this code with your authenticator app.</p>
+<img id="qr" alt="QR code that adds the panel to your authenticator app" width="288" height="288" hidden>
+<p class="muted">Cannot scan? Type this key into the app, or open the link on the phone that has the app.</p>
+<code id="secret" class="secret"></code>
+<p><a id="otpauth" href="#" hidden>Open in the authenticator app</a></p>
+<form id="proofform" action="#">
+<label for="p-code">Six-digit code now showing in the app</label>
+<input id="p-code" name="code" type="text" inputmode="numeric" pattern="[0-9 ]*" autocomplete="one-time-code" spellcheck="false" required>
+<div class="row"><button class="btn primary" type="submit">Confirm</button><button class="btn" type="button" id="again">Start again</button></div>
+</form>
+<p class="muted">Nothing is saved until the code is right.</p>
+</section>
+
+<section id="codes" hidden aria-labelledby="codes-h">
+<h2 id="codes-h">Recovery codes</h2>
+<p>Each works once, in place of the six-digit code, if you lose the phone. <strong>They are shown now and never again.</strong> Keep them somewhere other than the phone.</p>
+<pre id="codelist"></pre>
+<div class="row"><button class="btn" type="button" id="copy">Copy</button><button class="btn" type="button" id="save">Download as a text file</button></div>
+<label class="check"><input type="checkbox" id="saved"> I have saved these codes</label>
+<div class="row"><button class="btn primary" type="button" id="open" disabled>Open the panel</button></div>
+</section>
+</main>
+<script>
+(function(){
+'use strict';
+var $=function(id){return document.getElementById(id)};
+var panes=['login','enroll','reenroll','proof','codes','loading'];
+var ticket='';
+function say(text,ok){var m=$('msg');if(!text){m.hidden=true;m.textContent='';return}m.textContent=text;m.className=ok?'ok':'';m.hidden=false}
+function show(id){panes.forEach(function(p){$(p).hidden=p!==id});var el=$(id).querySelector('input:not([type=checkbox]),button');if(id==='proof')el=$('p-code');if(el&&id!=='loading')el.focus()}
+function busy(form,on){var b=form.querySelectorAll('button[type=submit]');for(var i=0;i<b.length;i++)b[i].disabled=on;form.setAttribute('aria-busy',on?'true':'false')}
+function fields(form){var o={};new FormData(form).forEach(function(v,k){o[k]=String(v)});return o}
+function post(path,f){return fetch(path,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(f)})}
+async function errorText(r){var t='';try{t=(await r.text()).trim()}catch(e){}if(t.charAt(0)==='{'){try{var j=JSON.parse(t);t=j.message||j.status||t}catch(e){}}return t||('The panel answered '+r.status+'.')}
+function netError(e){say('The panel could not be reached. Check the connection and try again.')}
+function go(){location.replace('./')}
+
+async function init(){
+  say('');ticket='';show('loading');
+  var st=null;
+  try{
+    var r=await fetch('api/session',{credentials:'same-origin',cache:'no-store'});
+    if(!r.ok){say(await errorText(r));show('login');return}
+    st=await r.json();
+  }catch(e){netError(e);show('login');return}
+  if(st.authenticated){
+    if(location.hash==='#reenroll'){show('reenroll');return}
+    go();return;
+  }
+  show(st.enrolled?'login':'enroll');
+}
+
+$('login').addEventListener('submit',async function(e){
+  e.preventDefault();var f=e.target;say('');busy(f,true);
+  try{
+    var r=await post('api/session/login',fields(f));
+    if(r.status===204){go();return}
+    say(await errorText(r));$('l-code').value='';$('l-code').focus();
+  }catch(x){netError(x)}finally{busy(f,false)}
+});
+
+async function begin(e){
+  e.preventDefault();var f=e.target;say('');busy(f,true);
+  try{
+    var r=await post('api/session/enroll/begin',fields(f));
+    if(r.status!==200){say(await errorText(r));return}
+    var j=await r.json();
+    ticket=String(j.ticket||'');
+    $('secret').textContent=String(j.secret||'').replace(/(.{4})(?=.)/g,'$1 ');
+    var q=$('qr');
+    if(typeof j.qr==='string'&&j.qr.indexOf('data:image/png;base64,')===0){q.src=j.qr;q.hidden=false}else{q.removeAttribute('src');q.hidden=true}
+    var a=$('otpauth');
+    if(typeof j.otpauth==='string'&&j.otpauth.indexOf('otpauth://')===0){a.href=j.otpauth;a.hidden=false}else{a.removeAttribute('href');a.hidden=true}
+    f.reset();$('p-code').value='';show('proof');
+  }catch(x){netError(x)}finally{busy(f,false)}
+}
+$('enroll').addEventListener('submit',begin);
+$('reenroll').addEventListener('submit',begin);
+
+function wipe(){ticket='';$('secret').textContent='';$('qr').removeAttribute('src');$('otpauth').removeAttribute('href')}
+$('again').addEventListener('click',function(){wipe();init()});
+$('proofform').addEventListener('submit',async function(e){
+  e.preventDefault();var f=e.target;say('');busy(f,true);
+  try{
+    var r=await post('api/session/enroll/confirm',{ticket:ticket,code:fields(f).code});
+    if(r.status!==200){say(await errorText(r));$('p-code').select();return}
+    var j=await r.json();
+    wipe();
+    $('codelist').textContent=(j.recovery_codes||[]).join('\n');
+    $('saved').checked=false;$('open').disabled=true;
+    show('codes');
+    say(j.notice?String(j.notice):'',true);
+  }catch(x){netError(x)}finally{busy(f,false)}
+});
+
+$('saved').addEventListener('change',function(){$('open').disabled=!this.checked});
+$('open').addEventListener('click',go);
+$('copy').addEventListener('click',async function(){
+  var t=$('codelist').textContent,b=this;
+  try{await navigator.clipboard.writeText(t);b.textContent='Copied'}catch(e){var s=getSelection(),g=document.createRange();g.selectNodeContents($('codelist'));s.removeAllRanges();s.addRange(g);b.textContent='Selected: press copy'}
+  setTimeout(function(){b.textContent='Copy'},2500);
+});
+$('save').addEventListener('click',function(){
+  var u=URL.createObjectURL(new Blob(['ovpn-admin recovery codes (each works once)\n\n'+$('codelist').textContent+'\n'],{type:'text/plain'}));
+  var a=document.createElement('a');a.href=u;a.download='ovpn-admin-recovery-codes.txt';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},1000);
+});
+init();
+})();
+</script>
+</body>
+</html>

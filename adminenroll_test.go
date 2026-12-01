@@ -37,9 +37,10 @@ package main
 //
 //	Done in step 8 (D10), adminaudit_test.go, not here: auth.totp.unenrolled, auth.totp.enroll (ok and fail),
 //	auth.session.login.fail for a wrong setup code, auth.recovery.used, auth.session.login.ok with detail recovery.
-//	NOT DONE, step 9 (D14): the login page, and GET api/session (the state of D14). adminLoginPageHTML is a placeholder so
-//	that the endpoints can be used by hand. GET /api/session is refused here as any unknown path, as step 5b's
-//	TestNoSessionReadingPathsWithBasicAreRefusedWithNoKeyInTheBody asserts; step 9 changes that test when it serves it.
+//	DONE, step 9 (D14), adminloginpage_test.go: the login page, GET api/session (state), the QR code decoded back to its
+//	string, the redirect of a page request and the 401 of an API request, Log out, and mode basic unchanged. The tests of
+//	this file that named GET / and GET /api/session as refused were changed there, deliberately: a page request without a
+//	session is now a 302 to the login page, and GET api/session answers.
 
 import (
 	"bytes"
@@ -232,7 +233,7 @@ func (r *enRig) confirm(c *http.Cookie, ticket, code string) *httptest.ResponseR
 	return r.post(adminEnrollConfirmPath, loopback, url.Values{"ticket": {ticket}, "code": {code}}, c)
 }
 
-type beginAnswer struct{ Secret, Otpauth, Ticket string }
+type beginAnswer struct{ Secret, Otpauth, Ticket, QR string }
 
 func parseBegin(t *testing.T, rec *httptest.ResponseRecorder) (beginAnswer, []byte) {
 	t.Helper()
@@ -243,14 +244,16 @@ func parseBegin(t *testing.T, rec *httptest.ResponseRecorder) (beginAnswer, []by
 	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("enroll/begin body: %v", err)
 	}
-	if len(raw) != 3 || raw["secret"] == "" || raw["otpauth"] == "" || raw["ticket"] == "" {
-		t.Fatalf("enroll/begin answers %v, want exactly secret, otpauth and ticket", raw)
+	// step 9 (D14, O7) added the one key "qr": the same otpauth string as a PNG data: URL. The set is exact, so a fifth
+	// key fails here; TestQR* decodes the picture back to the string.
+	if len(raw) != 4 || raw["secret"] == "" || raw["otpauth"] == "" || raw["ticket"] == "" || !strings.HasPrefix(raw["qr"], "data:image/png;base64,") {
+		t.Fatalf("enroll/begin answers %.300v, want exactly secret, otpauth, ticket and qr (a PNG data: URL)", raw)
 	}
 	secret, err := parseTOTPSecret(raw["secret"])
 	if err != nil {
 		t.Fatalf("the secret shown is not a 160-bit base32 secret: %v", err)
 	}
-	return beginAnswer{raw["secret"], raw["otpauth"], raw["ticket"]}, secret
+	return beginAnswer{raw["secret"], raw["otpauth"], raw["ticket"], raw["qr"]}, secret
 }
 
 func parseCodes(t *testing.T, rec *httptest.ResponseRecorder) []string {
@@ -387,6 +390,7 @@ func TestClosedBootstrapServesOnlyTheLoginPageAndTheD4List(t *testing.T) {
 			targets = append(targets, "/index.html", "/dist/main.min.js", "/favicon.ico", "/static/anything")
 		}
 		for _, target := range targets {
+			pageTarget := target == "/" || target == "/index.html"
 			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
 				for _, how := range []string{"basic", "cookie", "none", "basic+cookie"} {
 					var form url.Values
@@ -401,7 +405,14 @@ func TestClosedBootstrapServesOnlyTheLoginPageAndTheD4List(t *testing.T) {
 						req.AddCookie(sess)
 					}
 					rec := r.do(req)
-					if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "" {
+					if pageTarget && (method == http.MethodGet || method == http.MethodHead) {
+						// D14: a browser asking for the panel itself without a session is sent to the login page, whatever it
+						// presents (a Basic header and a session cookie are not read, and a cookie that is not a live session
+						// is no session). Assets and the API stay the JSON 401 below.
+						if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/"+adminLoginPagePath || rec.Header().Get("WWW-Authenticate") != "" || rec.Header().Get("Cache-Control") != "no-store" {
+							t.Errorf("%s %s (%s): %d Location %q, want 302 to /login with no challenge and no-store", method, target, how, rec.Code, rec.Header().Get("Location"))
+						}
+					} else if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "" {
 						t.Errorf("%s %s (%s): %d, want 401 with no challenge", method, target, how, rec.Code)
 					}
 					if !seen[target] {
@@ -464,13 +475,14 @@ func TestClosedBootstrapServesOnlyTheLoginPageAndTheD4List(t *testing.T) {
 	}
 	sort.Strings(served)
 
-	// the login page answers; nothing in it is a secret. GET /api/session (the state of D14) is NOT served in this step.
+	// the login page answers; nothing in it is a secret. GET /api/session (the state of D14, step 9) answers too, with
+	// exactly its three keys (TestSessionStateAnswersExactlyThreeKeys); in bootstrap it says not enrolled, not authenticated.
 	page := r.get("/login", loopback, nil)
 	if page.Code != http.StatusOK || !strings.HasPrefix(page.Header().Get("Content-Type"), "text/html") {
 		t.Fatalf("GET /login: %d %s", page.Code, page.Header().Get("Content-Type"))
 	}
-	if st := r.get("/api/session", loopback, nil); !sessionRequired(st) {
-		t.Errorf("GET /api/session: %d %q, want it refused as any unknown path (the state of D14 is step 9)", st.Code, st.Body.String())
+	if st := r.get("/api/session", loopback, nil); st.Code != http.StatusOK || st.Body.String() != `{"mode":"session-totp","enrolled":false,"authenticated":false}`+"\n" {
+		t.Errorf("GET /api/session in bootstrap: %d %q", st.Code, st.Body.String())
 	}
 	// enrollment answers (it is how bootstrap ends) and refuses what it is not given
 	if rec := r.post(adminEnrollBeginPath, loopback, url.Values{"username": {honestAdminUser}, "password": {honestAdminPass}}, nil); rec.Code != http.StatusUnauthorized || rec.Body.String() != adminEnrollFailedBody {
@@ -630,7 +642,11 @@ func TestNothingIsWrittenUntilAValidCodeIsProven(t *testing.T) {
 		t.Fatal("the state file exists before anything happened")
 	}
 	ans, secret := parseBegin(t, r.begin(loopback, honestAdminUser, honestAdminPass, r.setupCode))
-	// the secret as text and as an otpauth link, and no QR code (O7)
+	// the secret as text, as an otpauth link and (O7, reversed by the owner on 2026-12-01) as a QR code of the same string,
+	// which TestQRDecodesBackToTheExactOtpauthStringOfTheAnswer reads back; here: the answer has it, the PAGE does not
+	if !strings.HasPrefix(ans.QR, "data:image/png;base64,") {
+		t.Errorf("the answer has no QR code: %.40q", ans.QR)
+	}
 	u, err := url.Parse(ans.Otpauth)
 	if err != nil || u.Scheme != "otpauth" || u.Host != "totp" {
 		t.Fatalf("otpauth link %q: %v", ans.Otpauth, err)
@@ -642,10 +658,11 @@ func TestNothingIsWrittenUntilAValidCodeIsProven(t *testing.T) {
 	if strings.ContainsAny(ans.Secret, "= \n") || len(ans.Secret) != 32 {
 		t.Errorf("secret text %q: want 32 base32 characters", ans.Secret)
 	}
+	// the page has an empty <img> for the picture to arrive in, never a picture, a canvas or a QR library
 	page := strings.ToLower(adminLoginPageHTML)
-	for _, bad := range []string{"<img", "<canvas", "qrcode", "data:image"} {
+	for _, bad := range []string{"<canvas", "qrcode", "qrious", "src=\"data:", "src='data:", ans.QR} {
 		if strings.Contains(page, bad) {
-			t.Errorf("the page has %q: no QR code in v0.3.0 (O7)", bad)
+			t.Errorf("the page has %q: the QR code comes in the answer of enroll/begin, not in the page", bad)
 		}
 	}
 	// begun, not confirmed: nothing on disk, nothing in memory, no cookie, no session
@@ -1199,8 +1216,11 @@ func TestNoRemoteResetExists(t *testing.T) {
 		t.Errorf("the panel's routes are not the reviewed list.\n got: %v\nwant: %v\nA new route must be looked at: it must not reset, clear, disable or replace the second factor.", panel, wantPanel)
 	}
 	chain := r.sa.Routes()
+	// step 9 (D14) added "GET /api/session" deliberately: the state the login page asks before a session exists. It
+	// answers mode, enrolled and authenticated and nothing else (TestSessionStateAnswersExactlyThreeKeys); it resets,
+	// clears, disables and replaces nothing, and it is GET only (TestSessionStateIsGetOnlyAndNeedsNoSession).
 	wantChain := []string{
-		"GET /login", "POST /api/session/enroll/begin", "POST /api/session/enroll/confirm",
+		"GET /api/session", "GET /login", "POST /api/session/enroll/begin", "POST /api/session/enroll/confirm",
 		"POST /api/session/login", "POST /api/session/logout",
 	}
 	if strings.Join(chain, "\n") != strings.Join(wantChain, "\n") {

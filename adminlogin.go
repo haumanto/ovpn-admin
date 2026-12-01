@@ -24,6 +24,11 @@ package main
 // password without a code. They feed the same lock counter, so they give no extra guesses, but a correct
 // password there is confirmed to the caller.
 //
+// Step 9 (D14), adminloginpage.go: the login page and GET api/session are answered by the chain itself (ownRoutes,
+// adminenroll.go), before this gate, so they need no session and are NOT on the list above. A request for the panel's own
+// page (the base URL or its index.html) without a session is a 302 to the login page; every other request without a
+// session is the JSON 401. An answer of the application that this gate lets through carries X-Ovpn-Auth-Mode: session-totp.
+//
 // Audit lines (SPEC D10, the names and the throttles are in adminaudit.go): auth.session.login.ok, auth.session.login.fail,
 // auth.totp.fail, auth.recovery.used, auth.session.logout and the refusal of the transport rule are written from here.
 // The line says which factor failed; the answer never does. With --admin-audit.required a login whose line cannot be
@@ -207,6 +212,7 @@ func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					sa.logout(w, r, c)
 					return
 				}
+				w.Header().Set(adminAuthModeHeader, adminAuthModeSessionTOTP) // the frontend's cue that Log out exists (adminloginpage.go)
 				sa.app.ServeHTTP(w, r)
 				return
 			}
@@ -217,7 +223,12 @@ func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sa.passwordOnly.ServeHTTP(w, r)
 		return
 	}
-	// No session and not on the list. The Authorization header, if any, was not read.
+	// No session and not on the list. The Authorization header, if any, was not read. A browser asking for the panel
+	// itself goes to the login page (D14); every other path, the API above all, is the JSON 401 and never a redirect.
+	if sa.isPanelPage(r) {
+		sa.redirectToLogin(w, r)
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Cache-Control", "no-store")

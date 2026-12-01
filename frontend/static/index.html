@@ -38,6 +38,7 @@
   <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/></symbol>
   <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4M9 15l2 2 4-4"/></symbol>
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H5v16h5M15 8l4 4-4 4M9 12h10"/></symbol>
 </svg>
 <div id="app" v-cloak>
   <a class="ov-skip" href="#main" @click.prevent="focusMain()">Skip to content</a>
@@ -53,6 +54,8 @@
         <button type="button" id="theme-btn" ref="themeBtn" class="ov-btn ov-btn-ghost ov-btn-icon ov-theme-btn" aria-haspopup="menu" :aria-expanded="themeMenuOpen ? 'true' : 'false'" aria-controls="theme-menu" :aria-label="themeLabel" :title="themeLabel" @click="toggleThemeMenu()" @keydown.down.prevent="openThemeMenu()" @keydown.up.prevent="openThemeMenu()"><svg class="ov-icon" aria-hidden="true"><use :href="themeIcon"/></svg></button>
         <button type="button" class="ov-btn ov-btn-ghost ov-btn-icon" aria-label="Refresh" :disabled="view == 'bans' ? bansRefreshing : refreshing" :aria-busy="(view == 'bans' ? bansRefreshing : refreshing) ? 'true' : null" @click="refreshView()"><svg class="ov-icon" :class="{'ov-spin': view == 'bans' ? bansRefreshing : refreshing}" aria-hidden="true"><use href="#i-refresh"/></svg></button>
         <button type="button" id="add-user-btn" class="ov-btn ov-btn-primary" v-if="serverRole == 'master'" :disabled="offline" @click="openAddUser()"><svg class="ov-icon" aria-hidden="true"><use href="#i-plus"/></svg><span class="ov-add-label">Add user</span><span class="visually-hidden ov-add-sr">Add user</span></button>
+        <a class="ov-btn ov-btn-ghost ov-btn-icon" id="new-phone-link" href="login#reenroll" v-if="sessionAuth" aria-label="Set up a new authenticator phone" title="Set up a new authenticator phone"><svg class="ov-icon" aria-hidden="true"><use href="#i-key"/></svg></a>
+        <button type="button" id="logout-btn" class="ov-btn ov-btn-ghost" v-if="sessionAuth" :disabled="loggingOut" :aria-busy="loggingOut ? 'true' : null" aria-label="Log out" title="Log out" @click="logOut()"><svg class="ov-icon" aria-hidden="true"><use href="#i-logout"/></svg><span class="ov-add-label">Log out</span></button>
       </div>
     </div>
     <div class="ov-role" role="note" v-if="serverRole == 'slave'"><svg class="ov-icon" aria-hidden="true"><use href="#i-info"/></svg><span><strong>Read-only replica.</strong> Last sync {{ lastSync }}. Changes are made on the master.</span></div>

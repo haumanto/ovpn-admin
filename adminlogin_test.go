@@ -858,7 +858,7 @@ func TestNoSessionPostWithBasicIsRefusedAndCountsNothing(t *testing.T) {
 func TestNoSessionReadingPathsWithBasicAreRefusedWithNoKeyInTheBody(t *testing.T) {
 	r := newSxRig(t, sxOpts{allowHTTP: true})
 	for _, p := range []string{"/api/users/list", "/api/user/config/show?username=alice", "/api/audit/admin", "/api/audit/verify", "/api/selftest",
-		"/api/certs/expiry", "/api/user/statistic", "/api/server/settings", "/", "/index.html", "/api/session/logout", "/api/session"} {
+		"/api/certs/expiry", "/api/user/statistic", "/api/server/settings", "/api/session/logout"} {
 		rec := r.do(sxBasic(sxReq(http.MethodGet, p, loopback, nil)))
 		if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "" {
 			t.Errorf("GET %s: %d, WWW-Authenticate %q, want 401 and none", p, rec.Code, rec.Header().Get("WWW-Authenticate"))
@@ -866,6 +866,17 @@ func TestNoSessionReadingPathsWithBasicAreRefusedWithNoKeyInTheBody(t *testing.T
 		if strings.Contains(rec.Body.String(), "PRIVATE KEY") || strings.Contains(rec.Body.String(), sxKeyMaterial) {
 			t.Errorf("GET %s: key material in the body", p)
 		}
+	}
+	// step 9 (D14): the panel's own page is no longer the JSON 401 but a 302 to the login page (still with no challenge, no
+	// key in the body, and the application not reached); GET api/session is the state, answered by the gate itself.
+	for _, p := range []string{"/", "/index.html"} {
+		rec := r.do(sxBasic(sxReq(http.MethodGet, p, loopback, nil)))
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" || rec.Header().Get("WWW-Authenticate") != "" || rec.Body.Len() != 0 {
+			t.Errorf("GET %s: %d Location %q WWW-Authenticate %q body %q, want a bare 302 to /login", p, rec.Code, rec.Header().Get("Location"), rec.Header().Get("WWW-Authenticate"), rec.Body.String())
+		}
+	}
+	if rec := r.do(sxBasic(sxReq(http.MethodGet, "/api/session", loopback, nil))); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "PRIVATE KEY") {
+		t.Errorf("GET /api/session with Basic: %d %q", rec.Code, rec.Body.String())
 	}
 	if len(r.reached) != 0 {
 		t.Errorf("the application was reached: %v", r.reached)

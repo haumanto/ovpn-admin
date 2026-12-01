@@ -33,6 +33,43 @@ var axios_cfg = function(url, data='', type='form') {
   }
 };
 
+// ---- session-totp: the login page (F25, D14) ----
+//
+// Mode session-totp answers a request without a session with JSON 401 {"status":"error","message":"a login session is
+// required"} (a page request is redirected by the server). The frontend turns that 401 into a trip to the login page.
+// It matches the message too, so that no other 401 is taken for it. Mode basic never sends that answer, never sets the
+// mode header and is never asked about api/session: nothing here runs for it. Log out is shown only after an answer of
+// the panel carried the header that the session gate sets (X-Ovpn-Auth-Mode: session-totp).
+
+var SESSION_REQUIRED_MESSAGE = 'a login session is required';
+var SESSION_MODE_HEADER = 'x-ovpn-auth-mode';
+var sessionMode = { seen: false, handler: null, leaving: false };
+
+var loginPageURL = function() {
+  return new URL('login', document.baseURI).href;
+};
+
+var goToLoginPage = function() {
+  if (sessionMode.leaving) {
+    return;
+  }
+  sessionMode.leaving = true;
+  window.location.assign(loginPageURL());
+};
+
+var isSessionRequired = function(response) {
+  return !!response && response.status === 401 && !!response.data && typeof response.data === 'object' && response.data.message === SESSION_REQUIRED_MESSAGE;
+};
+
+var noteSessionMode = function(response) {
+  if (response && response.headers && response.headers[SESSION_MODE_HEADER] === 'session-totp') {
+    sessionMode.seen = true;
+    if (sessionMode.handler) {
+      sessionMode.handler();
+    }
+  }
+};
+
 // ---- throttled panel (429) and refused address (403) ----
 
 var PANEL_FORBIDDEN_TEXT = 'This address is not allowed to use the panel.';
@@ -70,9 +107,14 @@ var isPanelForbidden = function(response) {
 var panelNotice = { handler: null };
 
 axios.interceptors.response.use(function(response) {
+  noteSessionMode(response);
   return response;
 }, function(error) {
   var res = error && error.response;
+  noteSessionMode(res);
+  if (isSessionRequired(res)) {
+    goToLoginPage();
+  }
   if (res && panelNotice.handler) {
     if (res.status === 429) {
       panelNotice.handler({ kind: 'throttled', seconds: retryAfterSeconds(error) });
@@ -1130,6 +1172,9 @@ const app = createApp({
       certsLoaded: false,
       serverBusy: false,
       serverError: '',
+      // session-totp: true once an answer of the panel carried the mode header; Log out and the new-phone link show then
+      sessionAuth: false,
+      loggingOut: false,
       // a 429 or 403 answer of any request: {kind: 'throttled'|'forbidden', until, text, announce}
       notice: null,
       noticeNow: Date.now(),
@@ -1170,6 +1215,10 @@ const app = createApp({
   mounted: function () {
     var _this = this;
     panelNotice.handler = function(n) { _this.setNotice(n); };
+    sessionMode.handler = function() { _this.sessionAuth = true; };
+    if (sessionMode.seen) {
+      _this.sessionAuth = true;
+    }
     this.loadUsers();
     this.loadExpiry();
     this.getServerSetting();
@@ -1258,6 +1307,7 @@ const app = createApp({
   },
   unmounted: function () {
     panelNotice.handler = null;
+    sessionMode.handler = null;
     this.stopNoticeTimer();
     this.stopBansTimer();
     clearInterval(this.nowTimer);
@@ -2604,6 +2654,28 @@ const app = createApp({
       })
       .then(function() {
         _this.serverBusy = false;
+      });
+    },
+
+    // ---- session-totp: Log out (D14) ----
+    // POST api/session/logout ends the session on the server and clears the cookie; then the login page. A 401 (the session
+    // was already gone) is taken to the login page by the response handler, so it is not an error here.
+    logOut: function() {
+      var _this = this;
+      if (_this.loggingOut) {
+        return;
+      }
+      _this.loggingOut = true;
+      axios.request({ method: 'post', url: 'api/session/logout', data: new URLSearchParams(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })
+      .then(function() {
+        goToLoginPage();
+      })
+      .catch(function(error) {
+        if (isSessionRequired(error && error.response)) {
+          return;
+        }
+        _this.loggingOut = false;
+        _this.toast('error', 'Could not log out', errorMessage(error));
       });
     },
 

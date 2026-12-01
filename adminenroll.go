@@ -18,7 +18,7 @@ package main
 //
 //	enroll/begin    bootstrap: username, password, setup_code. Re-enrollment (needs a session): password and a
 //	                current code or a recovery code. Answer: the new secret as text and as an otpauth:// link
-//	                (no QR code, O7), and a ticket. NOTHING is written to disk and nothing changes in memory.
+//	                (a QR code of the same string, O7: a data: URL), and a ticket. NOTHING is written to disk and nothing changes in memory.
 //	enroll/confirm  ticket and one valid code of the NEW secret: the proof that the app works. Only then the state
 //	                file is written (totpStore.enroll writes first and changes nothing when it cannot), the ten
 //	                recovery codes are returned once, and only then the session starts (bootstrap) or every other
@@ -45,8 +45,8 @@ package main
 // The audit names of D10 are in adminaudit.go; the lines of this file are marked by what they write. The Telegram lines of
 // this step are the ones D10 lists for enrollment and recovery (and the start-up line of D11).
 //
-// NOT HERE, step 9 (D14): the page proper and GET api/session (the state). adminLoginPageHTML below is a placeholder
-// with all the forms always shown; it is there so that the endpoints can be used by hand.
+// Step 9 (D14), adminloginpage.go: the login page proper and GET api/session (the state: mode, enrolled,
+// authenticated, nothing else). The QR code of the enrollment (adminqr.go) is carried in the answer of enroll/begin.
 
 import (
 	"context"
@@ -77,6 +77,7 @@ const (
 	totpIssuer         = "ovpn-admin"
 
 	adminLoginPagePath     = "login"
+	adminSessionStatePath  = "api/session"
 	adminEnrollBeginPath   = "api/session/enroll/begin"
 	adminEnrollConfirmPath = "api/session/enroll/confirm"
 
@@ -313,6 +314,7 @@ type ownRoute struct {
 func (sa *sessionAuth) ownRoutes() map[string]ownRoute {
 	return map[string]ownRoute{
 		sa.base + adminLoginPagePath:     {http.MethodGet, sa.loginPage},
+		sa.base + adminSessionStatePath:  {http.MethodGet, sa.sessionState},
 		sa.base + adminEnrollBeginPath:   {http.MethodPost, sa.enrollBegin},
 		sa.base + adminEnrollConfirmPath: {http.MethodPost, sa.enrollConfirm},
 	}
@@ -479,7 +481,16 @@ func (sa *sessionAuth) beginAnswer(w http.ResponseWriter, user string, reenroll 
 		return
 	}
 	b32 := totpSecretBase32(secret)
-	writeSessionJSON(w, http.StatusOK, map[string]string{"secret": b32, "otpauth": totpOtpauthURL(b32, user), "ticket": token})
+	otpauth := totpOtpauthURL(b32, user)
+	answer := map[string]string{"secret": b32, "otpauth": otpauth, "ticket": token}
+	// D14, O7: the same string as a picture. When it cannot be drawn the answer has no "qr" key and the page shows the
+	// text and the link, which are the same secret, so the operator can still enroll.
+	if qrURL, err := totpQRDataURL(otpauth); err != nil {
+		log.Errorf("session-totp: the QR code could not be drawn, the answer carries the secret as text and as a link only: %v", err)
+	} else {
+		answer["qr"] = qrURL
+	}
+	writeSessionJSON(w, http.StatusOK, answer)
 }
 
 // bootstrapBegin: user name, password AND the setup code, all compared whatever the first one gave. Any wrong
@@ -688,60 +699,4 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, adminSessionCookie(sa.base, tok, sa.allowInsecureHTTP))
 	}
 	writeSessionJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
-}
-
-// ---- the minimal page ----
-
-// adminLoginPageHTML is a placeholder so that the endpoints can be used by hand: it is not the page of D14, which
-// step 9 builds and replaces. It writes every server text with textContent, never as markup.
-const adminLoginPageHTML = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ovpn-admin login</title></head><body>
-<h1>ovpn-admin</h1>
-<p id="msg" role="status"></p>
-<form id="login"><h2>Log in</h2>
-<label>User name <input name="username" autocomplete="username" required></label><br>
-<label>Password <input name="password" type="password" autocomplete="current-password" required></label><br>
-<label>Code (six digits, or a recovery code) <input name="code" autocomplete="one-time-code" required></label><br>
-<button>Log in</button></form>
-<form id="enroll"><h2>First time: enroll the authenticator app</h2>
-<p>The setup code is in the panel's log. It works once and lasts 15 minutes.</p>
-<label>User name <input name="username" autocomplete="username" required></label><br>
-<label>Password <input name="password" type="password" autocomplete="current-password" required></label><br>
-<label>Setup code <input name="setup_code" autocomplete="off" required></label><br>
-<button>Continue</button></form>
-<form id="reenroll"><h2>Logged in: enroll a new phone</h2>
-<p>This replaces the secret and the recovery codes and ends every other session.</p>
-<label>Password <input name="password" type="password" autocomplete="current-password" required></label><br>
-<label>Current code or recovery code <input name="code" autocomplete="one-time-code" required></label><br>
-<button>Continue</button></form>
-<form id="proof" hidden><h2>Prove the app works</h2>
-<p>Secret: <code id="secret"></code></p><p><a id="otpauth">Open in the authenticator app</a></p>
-<label>Code from the app <input name="code" autocomplete="one-time-code" required></label><br>
-<button>Confirm</button></form>
-<div id="codes" hidden><h2>Recovery codes</h2><p>Shown once. Save them now.</p><pre id="codelist"></pre><p><a href="./">Open the panel</a></p></div>
-<script>
-const $=id=>document.getElementById(id), say=t=>{$('msg').textContent=t};
-const post=(p,f)=>fetch(p,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(f)});
-const data=f=>Object.fromEntries(new FormData(f));
-let ticket='';
-$('login').onsubmit=async e=>{e.preventDefault();const r=await post('api/session/login',data(e.target));
- if(r.status===204){location='./';}else say(await r.text());};
-for(const id of ['enroll','reenroll'])$(id).onsubmit=async e=>{e.preventDefault();const r=await post('api/session/enroll/begin',data(e.target));
- if(r.status!==200){say(await r.text());return;}
- const j=await r.json();ticket=j.ticket;$('secret').textContent=j.secret;$('otpauth').href=j.otpauth;
- for(const x of ['enroll','reenroll','login'])$(x).hidden=true;$('proof').hidden=false;say('');};
-$('proof').onsubmit=async e=>{e.preventDefault();const r=await post('api/session/enroll/confirm',{ticket:ticket,code:data(e.target).code});
- if(r.status!==200){say(await r.text());return;}
- const j=await r.json();$('codelist').textContent=j.recovery_codes.join('\n');$('proof').hidden=true;$('codes').hidden=false;say('');};
-</script></body></html>
-`
-
-// loginPage is GET <base>login: a minimal form. No secret is in it.
-func (sa *sessionAuth) loginPage(w http.ResponseWriter, r *http.Request) {
-	h := w.Header()
-	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(adminLoginPageHTML))
 }
