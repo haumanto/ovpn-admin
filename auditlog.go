@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1548,34 +1547,8 @@ func auditSource(r *http.Request) string {
 // auditAdminConfigured: the panel has Basic credentials, so the middleware authenticates every request.
 func auditAdminConfigured() bool { return *basicUsername != "" && *basicPassword != "" }
 
-// auditAdminProven: the request carries exactly the configured credentials. It is the same comparison as
-// the middleware makes (hashed first, constant time), repeated here so that a handler does not rest on
-// the middleware alone.
-func auditAdminProven(r *http.Request) bool {
-	if !auditAdminConfigured() {
-		return false
-	}
-	user, pass, ok := r.BasicAuth()
-	if !ok {
-		return false
-	}
-	wantUser, wantPass := sha256.Sum256([]byte(*basicUsername)), sha256.Sum256([]byte(*basicPassword))
-	gotUser, gotPass := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(pass))
-	return subtle.ConstantTimeCompare(gotUser[:], wantUser[:])&subtle.ConstantTimeCompare(gotPass[:], wantPass[:]) == 1
-}
-
-// auditActor names the actor of a request. "basic-auth:<user>" only when the request proved the configured
-// credentials; a Basic user name that nothing checked (the panel runs without credentials) is
-// "unverified:<user>", never a claim; no Basic header at all is "system". The source says where it came from.
-func auditActor(r *http.Request) string {
-	if user, _, ok := r.BasicAuth(); ok && user != "" {
-		if auditAdminProven(r) {
-			return "basic-auth:" + user
-		}
-		return adminAuditUnauthActorMark + user
-	}
-	return adminAuditSystemActor
-}
+// auditAdminProven (the gates' test) and auditActor (the actor string) read the request's "who is this"
+// value: see whoami.go.
 
 // auditReqState travels in the context of a request when OVPN_ADMIN_AUDIT_REQUIRED is on: fromRequest
 // flags a record that could not be written, auditRequiredMiddleware turns the answer into a 500.
@@ -1595,16 +1568,7 @@ func (a *adminAuditLog) fromRequest(r *http.Request, action, target string, ok b
 		result = adminAuditResultOK
 	}
 	// whatever the request carried as credentials must not reach the file, whatever the detail says
-	if user, pass, has := r.BasicAuth(); has {
-		secrets = append(secrets, pass)
-		_ = user
-	}
-	if h := r.Header.Get("Authorization"); h != "" {
-		secrets = append(secrets, h)
-		if _, tok, found := strings.Cut(h, " "); found {
-			secrets = append(secrets, tok)
-		}
-	}
+	secrets = append(secrets, requestCredentialSecrets(r)...)
 	_, err := a.Record(auditActor(r), action, target, auditSource(r), result, detail, secrets...)
 	if err != nil {
 		log.Errorf("admin audit: %s %s was NOT recorded: %v", action, result, err)
@@ -1829,7 +1793,7 @@ func (a *adminAuditLog) loginEvent(action, user, src, result, detail string) err
 	// a failed login is the actor's claim, not a proof; a successful one passed the middleware's comparison
 	actor := adminAuditUnauthActorMark + user
 	if result == adminAuditResultOK {
-		actor = "basic-auth:" + user
+		actor = authWho{Kind: authKindBasic, User: user}.actor()
 	}
 	_, err := a.Record(actor, action, user, src, result, detail)
 	if err != nil {

@@ -924,7 +924,8 @@ func basicAuthMiddleware(next http.Handler, username, password string, openPaths
 			http.Error(w, `{"status":"error","message":"the login could not be recorded in the audit trail (OVPN_ADMIN_AUDIT_REQUIRED is on)"}`, http.StatusInternalServerError)
 			return
 		}
-		next.ServeHTTP(w, r)
+		// the "who is this" value: the gates and the audit actor read it (whoami.go)
+		next.ServeHTTP(w, withAuthWho(r, authKindBasic, gotUser))
 	})
 }
 
