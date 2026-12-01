@@ -21,7 +21,7 @@ Pick your section:
 * [v0.1.11 → v0.1.12](#v0111--v0112)
 * [upstream → v0.1.x](#upstream--v01x)
 
-Kubernetes/Helm deployments: see `charts/openvpn-admin/README.md`. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
 
 ## v0.2.0 → v0.2.1
 
@@ -56,14 +56,14 @@ the ccd directory, the pool agreement, `dev tap`) still refuses as before. See [
    process (the kernel path is used where the host supports it); decide that on its own merits. The change takes effect when you restart
    the `openvpn` container.
 7. **What the removal rests on, and what it does not.** The kernel data path was measured binding source to session on **one amd64 host,
-   one image (`openvpn:v0.1.13`), the compose shape, UDP and TCP, IPv4 and IPv6**. It was **not** measured on the Helm chart, and the
-   `duplicate-cn` case (two sessions of one user on one fixed address) could not be run: the kernel refuses the second session with
-   `Address in use`. Do not treat the allow list as proven for every combination.
+   one image (`openvpn:v0.1.13`), the compose shape, UDP and TCP, IPv4 and IPv6**. The Helm chart no longer exists, so chart
+   deployments are out of scope. The `duplicate-cn` case (two sessions of one user on one fixed address) could not be run: the kernel
+   refuses the second session with `Address in use`. Do not treat the allow list as proven for every combination.
 8. **Verify the rules are in force.** The watcher syncs them every 30 seconds. In the VPN container the rule script reports its verdict:
    `acl-capability` is `ok`, or a refusal naming its reason. Run the self-test: `docker compose exec ovpn-admin /ovpn-admin --selftest`, then
    `echo $?` (0 = no check failed).
-9. **Helm.** The chart moves to `0.2.1`/`appVersion v0.2.1`. Its `openvpn.conf` is unchanged. The chart does not need a `disable-dco` line
-   for the allow list any more. It is still not hardened to the compose level, see `charts/openvpn-admin/README.md`.
+9. **Helm chart removed.** The `charts/` directory, its two CI workflows and its Dependabot entry are gone. If you deployed with Helm,
+   migrate to the Docker Compose files in this repository; the chart is not maintained and receives no further releases.
 10. **Rollback.** Check out your previous tag, rebuild both images with the commands in step 5 and start them again. No data format
     changes, so your files stay as they are. On v0.2.0 the allow list is refused again on a server without `disable-dco`; a list already
     saved stays in its ccd file.

@@ -81,16 +81,3 @@ updates:
           - "minor"
           - "patch"
 
-  # Helm chart dependencies declared in charts/openvpn-admin/Chart.yaml (dependencies: block).
-  # The chart has no subchart dependencies today, so this block is idle until one is added; it does NOT
-  # bump image tags in values.yaml (those follow the chart appVersion, set at release time).
-  - package-ecosystem: "helm"
-    directory: "/charts/openvpn-admin"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      helm-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"

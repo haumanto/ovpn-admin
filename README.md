@@ -88,8 +88,8 @@ You can also download and use prebuilt binaries from the [releases](https://gith
 
 Step-by-step guide with a ready nginx config and fail2ban jails: [docs/hardening/README.md](docs/hardening/README.md). fail2ban can watch both the OpenVPN audit log (`audit_master/audit.tsv`) and the reverse proxy's access log.
 
-* **Basic Auth is mandatory.** `docker-compose.yaml` and the Helm chart refuse to start without credentials: compose needs `BASIC_USERNAME` and `BASIC_PASSWORD`, `start.sh` passes your environment through; the chart fails to render until `ingress.basicAuth.user` and `ingress.basicAuth.password` are set (the old `admin`/`changeme` defaults are rejected).
-* **Scope of Basic Auth.** It covers the web UI, the API and `/metrics`. `/ping` stays open without credentials; the Helm chart's readiness and liveness probes use it.
+* **Basic Auth is mandatory.** `docker-compose.yaml` refuses to start without credentials: it needs `BASIC_USERNAME` and `BASIC_PASSWORD`, `start.sh` passes your environment through (the old `admin`/`changeme` defaults are rejected).
+* **Scope of Basic Auth.** It covers the web UI, the API and `/metrics`. `/ping` stays open without credentials, so a health probe can use it.
 * **Failed logins are logged.** A request with wrong credentials writes one warn line, `auth failed remote=<address> path=<path>` (no credentials, no `X-Forwarded-For`); a request without an `Authorization` header writes nothing. Behind a reverse proxy `remote` is the proxy address: use the line for detection, not for banning.
 * **Terminate TLS in a reverse proxy** in front of the admin UI. Basic Auth over plain HTTP exposes the credentials.
 * **Block direct access to the backend** (port 8080 / 8000) with a firewall or NetworkPolicy, only the proxy may reach it.
@@ -98,7 +98,6 @@ Step-by-step guide with a ready nginx config and fail2ban jails: [docs/hardening
 * **Sync is off by default.** `OVPN_MASTER_TOKEN` is optional and enabling: with no token (unset or empty) the master serves no PKI or CCD archive, `/api/data/certs/download` and `/api/data/ccd/download` answer `403` to every request, and no token value is accepted, the empty one included. Set a token only when you run a slave (`docker-compose-slave.yaml` still requires it, with the same value).
 * **Sync token.** Only needed to enable the sync. Generate it with `openssl rand -hex 32`. The example values `TOKEN` and `VerySecureToken` and the former built-in default are refused at startup.
 * **Slave compose file (known issue).** `docker-compose-slave.yaml` refuses to start unless Basic Auth, the sync token and the master credentials are set in the environment, and it publishes its admin port on `127.0.0.1:8081`. It still targets `http://172.20.0.1:8080`, which the loopback binding of the master no longer serves: put a TLS reverse proxy in between. The slave runtime is not verified yet. See `RELEASE-v0.1.2.md` and `RELEASE-v0.1.1.md`.
-* **Chart upgrade notes:** `ovpnAdmin.tag` and `openvpn.tag` are new and default to the chart `appVersion` (the images were `:master`); no value was renamed. The Role is narrowed to `secrets` (get, list, create, update) and `services` (get) in the release namespace.
 
 ### Login lock and source allowlist
 
@@ -107,7 +106,7 @@ Five wrong secrets for one account from one source address within 15 minutes loc
 * **Key.** The lock is per source address *and* user name. Failures against one account never lock another account from the same address. The user name is stored only as a short hash, never as typed.
 * **Behind the reverse proxy set `OVPN_ADMIN_TRUST_PROXY=true`** (the compose files ship it as the default). The panel port is published to `127.0.0.1`, so without it every client reaches the panel as the Docker bridge gateway and the lock becomes one lock for everybody. With it the panel takes the source from the **last** value of `X-Forwarded-For`, so the proxy **must overwrite** that header with the address it saw (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`, not `$proxy_add_x_forwarded_for`). Set it to `false` only when the panel is exposed without a proxy: a client could otherwise name its own address.
 * **`OVPN_ADMIN_ALLOW_CIDR`** (comma separated CIDRs, a single host needs `/32` or `/128`; empty = no restriction). Sources outside the list get `403` before authentication, on every path. A source inside the list is trusted: it is never locked and never counted. With a list set, every source that reaches the login is on it, so the lock does not engage; leave the list empty if you want the lock for everybody.
-* **`OVPN_AUTH_MAX_FAILURES`** (default 5) and **`OVPN_AUTH_FAIL_WINDOW`** (default 15m) tune the count. The compose files and the chart (`ovpnAdmin.trustProxy`, `ovpnAdmin.allowCidr`, `ovpnAdmin.authMaxFailures`, `ovpnAdmin.authFailWindow`; the chart default for `trustProxy` is `false`, set it to `true` when the ingress overwrites `X-Forwarded-For`) pass the four settings through.
+* **`OVPN_AUTH_MAX_FAILURES`** (default 5) and **`OVPN_AUTH_FAIL_WINDOW`** (default 15m) tune the count. The compose files pass the four settings through (`ovpnAdmin.trustProxy`, `ovpnAdmin.allowCidr`, `ovpnAdmin.authMaxFailures`, `ovpnAdmin.authFailWindow`); set `trustProxy` to `true` when a reverse proxy overwrites `X-Forwarded-For`.
 * **Lift a lock by hand.** The lock is held in memory and written to `auth-throttle.json` (compose: `state_master/auth-throttle.json` on the host, `/var/lib/ovpn-admin/auth-throttle.json` in the container; slave: `state_slave/`). Stop the panel first, otherwise it writes its memory back: `docker compose -p openvpn-master stop ovpn-admin`. Then, in the file, delete the entries under `"sources"` whose key starts with the locked address (`"<address>|<hash>"`; one entry per account) or delete the whole file to lift every lock. Start the panel again: `docker compose -p openvpn-master start ovpn-admin`. A panel restart alone does not lift a lock.
 
 ## Keeping dependencies current
@@ -116,7 +115,7 @@ Five wrong secrets for one account from one source address within 15 minutes loc
 
 The `Security scan` workflow (`.github/workflows/security-scan.yaml`) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, on every push to master, on every tag, and on every pull request. A pull request only reports findings. On master, on tags and in the weekly run, a critical or high Trivy finding fails the Trivy jobs.
 
-[Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, npm packages in `frontend/`, Docker base images, GitHub Actions and the Helm chart.
+[Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, npm packages in `frontend/`, Docker base images and GitHub Actions.
 
 `openvpn-user` is built from vendored source ([third_party/openvpn-user](third_party/openvpn-user/README.md)) with a current Go toolchain and current modules. The prebuilt v1.0.9 binary it replaced carried 58 critical and high findings that made the Trivy jobs fail on master, tags and weekly runs in v0.1.8 (see [RELEASE-v0.1.8.md](RELEASE-v0.1.8.md#known-limitations)). On the rebuilt `linux/amd64` images Trivy reports no critical or high finding, see [COMPONENTS.md](COMPONENTS.md#known-findings-at-measurement-time).
 
@@ -200,28 +199,11 @@ IPv6 forwarding (`net.ipv6.conf.all.forwarding=1`) has to be enabled in the netw
 
 To run it without IPv6, remove `enable_ipv6` and the IPv6 subnet of the network, the `sysctls`, `OVPN_SERVER_NET6` and `OVPN_NETWORK_IPV6`, and set `OVPN_PROTO` to `tcp` (or remove it).
 
-### Kubernetes (Helm chart)
-
-The [Helm chart](charts/openvpn-admin) has the following IPv6-related values:
-
-* `openvpn.subnetIPv6` - IPv6 pool for VPN clients (`server-ipv6`), passed to ovpn-admin as `--ovpn.network.ipv6`;
-* `openvpn.dualStack` - `tcp6-server` listener and `ipFamilyPolicy: PreferDualStack` for the Services (`openvpn.ipFamilies` optionally sets `ipFamilies`);
-* `openvpn.externalIPs` - list of IPv4 and/or IPv6 addresses for `inlet: ExternalIP` (the legacy `openvpn.externalIP` still works), they are also used as `remote` addresses of the client configs;
-* `podSecurityContext` - IPv6 forwarding in the pod is an unsafe sysctl in Kubernetes: allow `net.ipv6.conf.all.forwarding` on the kubelets and set it with `podSecurityContext.sysctls`.
-
-```bash
-helm install openvpn-admin charts/openvpn-admin \
-  --set openvpn.subnetIPv6=fd00:16:200::/64 \
-  --set openvpn.dualStack=true \
-  --set openvpn.inlet=ExternalIP \
-  --set 'openvpn.externalIPs={203.0.113.10,2001:db8::10}'
-```
-
 ### Audit log
 
 The `openvpn` image installs the hooks [client-connect.sh](setup/client-connect.sh) and [client-disconnect.sh](setup/client-disconnect.sh) and the password check [auth.sh](setup/auth.sh) (with `OVPN_PASSWD_AUTH=true`); all three append to one audit log through [audit.sh](setup/audit.sh):
 
-* **Path:** `/etc/openvpn/audit/audit.tsv` in the OpenVPN container (`OVPN_AUDIT_LOG`). ovpn-admin reads the same file through `OVPN_AUDIT_PATH` (`/mnt/audit/audit.tsv`); Docker Compose shares it as the host directory `./audit_master`, the Helm chart as an `emptyDir` volume `audit` (it is lost when the pod is recreated: mount a persistent volume there to keep it).
+* **Path:** `/etc/openvpn/audit/audit.tsv` in the OpenVPN container (`OVPN_AUDIT_LOG`). ovpn-admin reads the same file through `OVPN_AUDIT_PATH` (`/mnt/audit/audit.tsv`); Docker Compose shares it as the host directory `./audit_master`.
 * **Format:** append-only, one tab-separated line per event, a missing value is `-`, tabs and line breaks inside a value are replaced by a space and every value is cut to 128 characters:
 
   ```
@@ -233,7 +215,7 @@ The `openvpn` image installs the hooks [client-connect.sh](setup/client-connect.
 * **Passwords are never logged**, only the username, address and port. The directory is `700` and the file `600`, owned by the `nobody` user that the hooks run as.
 * **Retention is operator-managed:** nothing rotates or truncates `audit.tsv`. Rotate it with `copytruncate` (or move it and restart the container), and keep its size in mind: ovpn-admin only reads the tail. The container does rotate its own `openvpn.log` and `fail2ban.log` from v0.1.4 (see [Ban engine](#ban-engine)).
 * A failed write never blocks a client: the hooks print a warning to the container log and exit `0`.
-* The hooks need `script-security 2`, which `configure.sh` now always sets. The Helm chart's `openvpn.conf` loads the hooks from `/etc/openvpn/setup/` of the image, so use an image that contains them (the chart `appVersion` has to be the release that ships them).
+* The hooks need `script-security 2`, which `configure.sh` now always sets.
 
 ### Ban engine
 

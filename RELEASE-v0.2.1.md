@@ -25,7 +25,7 @@ config had `disable-dco`, or the tunnel device named in the `dev` option already
    the control packet was delivered in the same run, with a counter on the server's wire interface showing the packet arrived encrypted and
    was discarded there, not inside the client. `[SB8]`
 2. **The device test could never pass on a shipped config.** It looked up `/sys/class/net/<dev>/tun_flags` with the literal `dev` value. The
-   chart says `dev tun`, so it looked for a device named `tun`, which never exists (the real one is `tun0`), and the check runs at
+   chart said `dev tun`, so it looked for a device named `tun`, which never exists (the real one is `tun0`), and the check runs at
    `sync --boot`, before OpenVPN creates the device. Compose passes `--dev tun0`, so its name worked, but its kernel path is exactly what
    `[SB8]` measured. The clause rejected correct installs. `[W]`
 
@@ -57,19 +57,18 @@ if not any(n == "disable-dco" for n, p, s in opts):
 
 It did **not**:
 
-- **run the chart.** The runs used a hand-built server config with the product's options, not the Helm chart's own start path.
+- **run anything on Kubernetes.** The runs used a hand-built server config with the product's options, not a cluster.
 - **run SB7** (`duplicate-cn`: two sessions of one user on one fixed address). The kernel path refused the second session outright, before
   any packet existed, with `dco_new_peer: failed to send netlink message: Address in use (-98)`. That refusal is recorded as a result, not as a
-  pass of SB7. The chart sets `duplicate-cn`, so this case is open for the chart.
+  pass of SB7. The case stays open.
 - cover other kernels or architectures. One host, one kernel version.
 - leave an operator-visible log line for a dropped packet. It does not; the counters were the evidence.
 
 ### Version and documents
 
-- `main.go` `version` is `0.2.1`. The chart's `version` is `0.2.1` and `appVersion` is `v0.2.1`; the chart README badges follow.
-- The chart README (and its `README.md.gotmpl`, so the next `helm-docs` run does not bring the old sentence back) no longer says the access
-  list is unusable without `disable-dco`; it states the bounded claim above. The comment in `templates/configmap.yaml` that said the check
-  "still requires disable-dco" is rewritten.
+- `main.go` `version` is `0.2.1`.
+- **The Helm chart is removed.** `charts/`, the `chart-test` and `chart-release` workflows, the Dependabot `helm` entry, the `gh-pages`
+  chart index and the 15 published `Helm chart` releases are all deleted. Docker Compose is the only supported deployment.
 - `RELEASE-v0.2.0.md` and `WIRING-NOTES.md` are not edited. They are the record of what was true when written; where they say lists are
   refused without `disable-dco`, this release supersedes them.
 
@@ -86,17 +85,16 @@ Full steps: [UPGRADING.md](UPGRADING.md#v020--v021).
 ## Known limitations
 
 - **The binding measurement is narrow:** one host, one image, compose shape, UDP and TCP, IPv4 and IPv6. See above.
-- **The chart was not run against a live cluster for the kernel path.** Its rendered `openvpn.conf` (no `disable-dco`, `dev tun`, no tunnel
-  device present) was run through the real rule script in a disposable container and the script published `ok`; that proves the refusal is
-  gone for the chart's config, not that source binding holds on the chart's data path.
+- **Kubernetes is no longer supported at all.** The chart is gone, so nothing is measured or maintained there. A cluster deployment of any
+  earlier version is on its own from v0.2.1 on.
 - **`duplicate-cn` with two sessions of one user is not measured** on the kernel path (the second session is refused, `Address in use`).
-- **Everything else in the v0.2.0 known limitations list is unchanged**, including the address-range split, slave lag, no default-deny
-  forwarding for users without a list, and the chart not being hardened to the compose level.
+- **Everything else in the v0.2.0 known limitations list is unchanged**, including the address-range split, slave lag and no default-deny
+  forwarding for users without a list.
 
 ## Evidence
 
 - `v020-access-acl/SB8-KERNEL-PATH.md` and `sb8-evidence/` (13 files, every run kept): the kernel-path measurement.
-- `WIRING-NOTES.md`: how the device test failed on the chart config (section "The second blocker").
+- `WIRING-NOTES.md`: how the device test could never pass on a shipped config (section "The second blocker").
 - The new Go test `aclcheck_test.go`: no data-path reason without `disable-dco` and without a device, and each other reason still refuses on
   its own. It fails on the v0.2.0 script and passes on this one.
 - `probes/acl-dco.sh` and `probes/acl-more2.sh` (variant `no-disable-dco`): the same checks against real iptables in a disposable container.
