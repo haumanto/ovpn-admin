@@ -7,9 +7,9 @@ package main
 // Rows of SPEC.md and what this file does with them:
 //
 //	T-N1   right password, wrong code      DONE: 401, the same body as a wrong password, no cookie, lock +1, no WWW-Authenticate.
-//	                                       NOT DONE, step 6 (D8): "ceiling counter +1". NOT DONE, step 8 (D10): the audit
+//	                                       DONE, step 6 (D8): "ceiling counter +1" (ceiling_test.go). NOT DONE, step 8 (D10): the audit
 //	                                       line auth.totp.fail.
-//	T-N1b  wrong password, right code      DONE: 401, same body, lock +1. NOT DONE, step 6: "ceiling unchanged". NOT DONE, step 8:
+//	T-N1b  wrong password, right code      DONE: 401, same body, lock +1. DONE, step 6: "ceiling unchanged" (ceiling_test.go). NOT DONE, step 8:
 //	                                       the audit line auth.session.login.fail.
 //	T-N4   automation still works          DONE through the real sync handlers: both archives with token and Basic, 200, a gzip
 //	                                       body, sync.export recorded as "ok" twice. No code was asked for.
@@ -37,8 +37,8 @@ package main
 //	  T-N2 at the endpoint's audit detail ("replayed"): step 8. The replayed code IS refused with the same 401 and counted:
 //	  TestLoginEveryWrongCombinationIsTheSame.
 //	  T-N3b (clock hint on the page): the hint line of D6 is tested (TestLoginClockHint); the page is step 9.
-//	  T-L1..T-L9, the ceiling: step 6. (T-L2 and T-L3 hold for the one counter already: TestLockCounterIsOneAndOnlyAFullLoginClearsIt.)
-//	  T-B*, T-R*: step 7. Recovery codes are not accepted at the login yet.
+//	  T-L1..T-L9, the ceiling: DONE in step 6, ceiling_test.go. (T-L1..T-L3 also hold for the one counter here: TestLockCounterIsOneAndOnlyAFullLoginClearsIt.)
+//	  T-B*, T-R*: step 7. Step 6 added only the bare hook the ceiling needs to be tested (a code that is not six digits is offered to consumeRecovery).
 //	  T-M2: 5a (adminmode_test.go).
 
 import (
@@ -67,8 +67,9 @@ type sxRig struct {
 	handler  http.Handler
 	opts     sxOpts
 	app      http.Handler
-	reached  []string // "METHOD path" of every request that got through to the application
-	who      []string // the who-is-this value each of them carried
+	reached  []string        // "METHOD path" of every request that got through to the application
+	who      []string        // the who-is-this value each of them carried
+	stops    []ceilingResult // every ceiling stop the guard announced (the Telegram line of D8), oldest first
 }
 
 type sxOpts struct {
@@ -123,6 +124,7 @@ func newSxRig(t *testing.T, o sxOpts) *sxRig {
 	r.guard = newAuthGuard(cfg, r.dir)
 	r.guard.now = r.clock.now
 	r.guard.alert = func(time.Duration, []string) {}
+	r.guard.ceilingAlert = func(res ceilingResult, _ time.Duration) { r.stops = append(r.stops, res) }
 	r.build()
 	return r
 }
@@ -156,6 +158,7 @@ func (r *sxRig) restart() {
 	r.guard = newAuthGuard(cfg, r.dir)
 	r.guard.now = r.clock.now
 	r.guard.alert = func(time.Duration, []string) {}
+	r.guard.ceilingAlert = func(res ceilingResult, _ time.Duration) { r.stops = append(r.stops, res) }
 	if err := r.guard.load(); err != nil {
 		r.t.Fatal(err)
 	}

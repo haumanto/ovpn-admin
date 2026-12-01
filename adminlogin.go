@@ -33,9 +33,12 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -48,6 +51,10 @@ import (
 const (
 	adminLoginFailedBody = "Login failed. Check the user name, the password and the code.\n"
 	adminClockHintLine   = "If the code looks right, check the clock of your phone.\n"
+
+	// adminCeilingBody is the 429 of a login with a six-digit code while the ceiling (D8 rule 2) has stopped code
+	// checking. %s is the time left, from waitText. It is the same for every such login, right code or wrong.
+	adminCeilingBody = "Too many wrong codes. Code checking is stopped for everyone. Try again in %s, or use a recovery code.\n"
 
 	adminLoginPath  = "api/session/login"
 	adminLogoutPath = "api/session/logout"
@@ -229,7 +236,18 @@ func (sa *sessionAuth) credentialsMatch(user, pass string) bool {
 // attempt in the lock, whichever factor was wrong, and every wrong combination gets the same 401 text.
 //
 // Order: the transport rule (426, nothing compared), the same-origin check (403), the lock (429, before
-// anything is compared), then the comparison.
+// anything is compared), the ceiling (429 for a six-digit code, before anything is compared), then the comparison.
+//
+// The ceiling (D8 rule 2) counts a login with the right password and a wrong code, from any source, allowlisted
+// ones included; it is the one thing here that an allowlisted source takes part in. While it has stopped code
+// checking, a login with a six-digit code is refused with 429 and nothing is compared. A login whose code is not
+// six digits is a recovery code attempt: it is still checked, because 80 bits cannot be guessed, so the owner
+// is not shut out by the attacker.
+//
+// STEP 7 (D12) owns the recovery code properly (its normal form, the Telegram line when one is used, the audit
+// line, the message for an unwritable state file, re-enrollment). Here there is only the one thing the ceiling
+// needs to be real: a code that is not six digits, trimmed, is hashed and offered to totpStore.consumeRecovery,
+// which marks it used on disk before it counts and refuses when it cannot.
 func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	if !sa.transportOK(r) {
 		sa.refuseTransport(w, r)
@@ -251,6 +269,13 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		}
 		at = &authAttempt{g: sa.guard, key: key, src: src}
 	}
+	_, sixDigits := normalizeTOTPCode(code)
+	if sa.guard != nil && sixDigits {
+		if stopped, wait := sa.guard.ceilingStopped(); stopped {
+			sa.refuseCeiling(w, wait)
+			return
+		}
+	}
 
 	// both factors, always
 	credsOK := sa.credentialsMatch(user, pass)
@@ -258,12 +283,32 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	if res.PersistErr != nil {
 		log.Errorf("session-totp: the accepted code could not be stored, logins keep working and a restart waits for the next code: %v", res.PersistErr)
 	}
+	codeOK, recoveryRefused := res.OK, false
+	if !sixDigits && credsOK {
+		// A recovery code is spent only by a login whose password is right: a wrong password must not burn it.
+		ok, _, err := sa.totp.consumeRecovery(totpRecoveryHash(strings.TrimSpace(code)))
+		if err != nil {
+			log.Errorf("session-totp: a recovery code was refused because its use could not be stored: %v", err)
+			recoveryRefused = true
+		}
+		codeOK = ok
+	}
+	if codeOK && sixDigits && sa.guard != nil {
+		// A request that was already past the check above when another one began the stop: the code is not honoured.
+		if stopped, wait := sa.guard.ceilingStopped(); stopped {
+			sa.refuseCeiling(w, wait)
+			return
+		}
+	}
 
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	if !credsOK || !res.OK {
+	if !credsOK || !codeOK {
 		log.Warnf("session-totp: login failed remote=%s", r.RemoteAddr) // the factor is not named here, see STEP 8
 		at.failed(r, user)                                              // nil-safe: the lock counts one attempt
+		if credsOK && !recoveryRefused && sa.guard != nil {
+			sa.guard.ceilingFail() // password right, code wrong: the one ceiling counter, whatever the source
+		}
 		// STEP 8 (D10): auth.session.login.fail (password) or auth.totp.fail (code, with the reason) goes here.
 		h.Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -285,6 +330,21 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	// STEP 8 (D10): auth.session.login.ok (detail: totp) goes here; with --admin-audit.required a failed write refuses the login.
 	http.SetCookie(w, adminSessionCookie(sa.base, token, sa.allowInsecureHTTP))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// refuseCeiling is the 429 of a login with a code while the ceiling has stopped code checking.
+func (sa *sessionAuth) refuseCeiling(w http.ResponseWriter, wait time.Duration) {
+	secs := int((wait + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	// STEP 8 (D10): nothing is recorded per refused request here; the stop itself is auth.totp.locked.
+	h := w.Header()
+	h.Set("Retry-After", strconv.Itoa(secs))
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusTooManyRequests)
+	fmt.Fprintf(w, adminCeilingBody, waitText(secs))
 }
 
 // logout is POST <base>api/session/logout of a request that already carries a valid session: it deletes the

@@ -36,6 +36,11 @@ import (
 //     counted like every other path. A source inside --admin.allow-cidr is trusted: never locked, never
 //     counted. More than authFloodSources distinct sources failing within the window is reported once
 //     (CRITICAL log line + one Telegram line); it never locks the account.
+//   - the ceiling (mode session-totp only, SPEC D8 rule 2): attempts with the right password and a wrong code are
+//     counted across ALL sources, allowlisted ones included; the 10th inside --auth.fail-window stops code checking
+//     for everyone (login with a six-digit code answers 429; a recovery code still works), for 15 min, 1 h, 4 h, 24 h.
+//     A stop that begins within 24 h of the END of the previous one is a repeat, so the step stays at 24 h under a
+//     steady attack. One Telegram line per stop. It lives in the same file as the lock, as one additive field.
 //   - adminAllowlistMiddleware: --admin.allow-cidr, checked before authentication.
 //
 // The source address is the direct peer address; with --admin.trust-proxy it is the last X-Forwarded-For
@@ -53,6 +58,12 @@ const (
 	authMaxSources         = 4096           // entries kept; the oldest go first
 	authSaveWarnEvery      = time.Minute
 
+	// authCeilingAttempts is the ceiling of SPEC D8 rule 2 (P3b): the number of attempts with the right password
+	// and a wrong code, from all sources together and allowlisted ones included, that inside --auth.fail-window
+	// stop code checking for everyone. The 10th one stops it. Not a flag: the arithmetic of the spec (1 in 8,000
+	// on the first day of an attack) is written for this number.
+	authCeilingAttempts = 10
+
 	auditActLoginLocked   = "auth.login.locked"
 	auditActAllowlistDeny = "admin.allowlist.deny"
 	auditActRehash        = "auth.rehash"
@@ -62,6 +73,10 @@ const (
 )
 
 var authLockSteps = []time.Duration{15 * time.Minute, time.Hour, 4 * time.Hour, 24 * time.Hour}
+
+// authCeilingSteps is how long the ceiling stops code checking: 15 min, 1 h, 4 h, then 24 h, which it stays at.
+// The same numbers as authLockSteps, but its own value: the ceiling has its own repeat rule (see ceilingFail).
+var authCeilingSteps = []time.Duration{15 * time.Minute, time.Hour, 4 * time.Hour, 24 * time.Hour}
 
 var (
 	insecureNoAuth  = kingpin.Flag("insecure-no-auth", "start the panel although --basic.username and --basic.password are both empty: the panel is then open to everyone who can reach it. Without this flag the panel refuses to start without credentials").Default("false").Envar("OVPN_INSECURE_NO_AUTH").Bool()
@@ -230,9 +245,23 @@ type throttleEntry struct {
 	LockedUntil int64   `json:"locked_until"` // 0 = not locked
 }
 
+// ceilingState is the ceiling of SPEC D8 rule 2. It rides in the same file as the per-source lock, so a restart
+// does not reset it to zero.
+//
+// FORMAT: this is an ADDITIVE, OPTIONAL field of auth-throttle.json ("ceiling"). The version stays 1, no existing
+// field changes its meaning and none is removed. A file written before this field existed has no ceiling and
+// loads as "not stopped, no history" (that is the upgrade path); a program that does not know the field ignores
+// it. It is written only when it holds something, so a panel in mode basic writes the file it always wrote.
+type ceilingState struct {
+	Attempts     []int64 `json:"attempts,omitempty"` // password right, code wrong: Unix seconds inside the window, oldest first
+	Strikes      int     `json:"strikes"`            // the step of the newest stop, 1..len(authCeilingSteps); 0 = no stop yet
+	StoppedUntil int64   `json:"stopped_until"`      // end of the newest stop; also the start of the 24 h repeat window
+}
+
 type throttleFile struct {
 	Version int                       `json:"version"`
 	Sources map[string]*throttleEntry `json:"sources"`
+	Ceiling *ceilingState             `json:"ceiling,omitempty"`
 }
 
 type authGuard struct {
@@ -246,9 +275,15 @@ type authGuard struct {
 	floodActive bool
 	lastSaveLog time.Time
 
+	ceiling      ceilingState
+	ceilingSteps []time.Duration
+
 	// alert is called (outside the lock) once when more than authFloodSources distinct sources fail within
 	// the window. Tests replace it.
 	alert func(window time.Duration, addrs []string)
+
+	// ceilingAlert is called (outside the lock) once per ceiling stop. Tests replace it.
+	ceilingAlert func(res ceilingResult, window time.Duration)
 
 	lockedSeen adminLoginThrottle // audit throttle of the 429 lines
 }
@@ -265,6 +300,9 @@ func newAuthGuard(cfg authConfig, stateDir string) *authGuard {
 		path:        filepath.Join(stateDir, authThrottleFileName),
 		entries:     map[string]*throttleEntry{},
 		alert:       sendFloodAlert,
+
+		ceilingSteps: authCeilingSteps,
+		ceilingAlert: sendCeilingAlert,
 	}
 }
 
@@ -312,7 +350,36 @@ func (g *authGuard) load() error {
 		}
 		g.entries[src] = e
 	}
+	g.loadCeilingLocked(tf.Ceiling, now)
 	return nil
+}
+
+// loadCeilingLocked takes the ceiling of an earlier run. A file without one (written before the field existed) is
+// a ceiling that has never fired. Values that cannot be true are cut back, not trusted: no negative count, a step
+// inside the list, a stop that ends no later than the longest step from now, no more attempts than it takes to
+// fire, none outside the window.
+func (g *authGuard) loadCeilingLocked(c *ceilingState, now int64) {
+	g.ceiling = ceilingState{}
+	if c == nil {
+		return
+	}
+	out := ceilingState{Strikes: c.Strikes, StoppedUntil: c.StoppedUntil}
+	if out.Strikes < 0 || out.Strikes > len(g.ceilingSteps) || out.StoppedUntil < 0 {
+		return
+	}
+	if max := now + int64(g.ceilingSteps[len(g.ceilingSteps)-1]/time.Second); out.StoppedUntil > max {
+		out.StoppedUntil = max
+	}
+	windowS := int64(g.window / time.Second)
+	for _, t := range c.Attempts {
+		if t <= now && now-t < windowS {
+			out.Attempts = append(out.Attempts, t)
+		}
+	}
+	if len(out.Attempts) >= authCeilingAttempts {
+		out.Attempts = out.Attempts[len(out.Attempts)-(authCeilingAttempts-1):]
+	}
+	g.ceiling = out
 }
 
 type limitedFile struct {
@@ -387,9 +454,17 @@ func (g *authGuard) saveLocked() {
 	}
 }
 
-func (g *authGuard) writeFileLocked() error {
+// fileBytesLocked is the content of the state file. The ceiling is written only when it holds something.
+func (g *authGuard) fileBytesLocked() ([]byte, error) {
 	tf := throttleFile{Version: 1, Sources: g.entries}
-	data, err := json.Marshal(tf)
+	if c := g.ceiling; c.Strikes != 0 || c.StoppedUntil != 0 || len(c.Attempts) > 0 {
+		tf.Ceiling = &c // a copy, taken with g.mu held
+	}
+	return json.Marshal(tf)
+}
+
+func (g *authGuard) writeFileLocked() error {
+	data, err := g.fileBytesLocked()
 	if err != nil {
 		return err
 	}
@@ -529,6 +604,121 @@ func (g *authGuard) fail(src string) lockResult {
 		g.alert(g.window, alertAddrs)
 	}
 	return res
+}
+
+// ---- the ceiling (SPEC D8 rule 2) ----
+
+// ceilingResult is the stop one counted attempt caused.
+type ceilingResult struct {
+	stopped bool
+	dur     time.Duration
+	strikes int // the step: 1 = 15 min, 2 = 1 h, 3 = 4 h, 4 = 24 h
+	until   time.Time
+}
+
+// ceilingStopped says whether code checking is stopped and for how long. It is the first thing a login with a
+// six-digit code meets, before anything is compared.
+func (g *authGuard) ceilingStopped() (bool, time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ceiling.StoppedUntil == 0 {
+		return false, 0
+	}
+	if wait := time.Unix(g.ceiling.StoppedUntil, 0).Sub(g.now()); wait > 0 {
+		return true, wait
+	}
+	return false, 0
+}
+
+// ceilingFail counts one attempt with the right password and a wrong code, whatever its source. There is one
+// counter for all sources and no per-source one: the per-source lock is a different thing and counts what it
+// always counted. The authCeilingAttempts-th inside the window stops code checking.
+//
+// The steps do NOT copy the repeat arithmetic of the per-source lock. A stop is a repeat when it BEGINS before
+// 24 h have passed since the END of the previous stop; the step then goes up one, and the last step (24 h) is
+// where it stays. Under a steady attack the stop is 24 h long, every time. (Measured from the start of the
+// previous lock, as F6b does, a 24 h lock would never count as a repeat and the steps would start over at 15 min;
+// and escalating past the last step would lock the owner out for good.) A stop that begins exactly 24 h after the
+// end of the previous one is not a repeat.
+//
+// Attempts that arrive while it is stopped are not counted: nothing is being checked.
+func (g *authGuard) ceilingFail() ceilingResult {
+	var res ceilingResult
+	g.mu.Lock()
+	nowU := g.now().Unix()
+	c := &g.ceiling
+	if c.StoppedUntil > nowU {
+		g.mu.Unlock()
+		return res
+	}
+	windowS := int64(g.window / time.Second)
+	if windowS < 1 {
+		windowS = 1
+	}
+	kept := c.Attempts[:0]
+	for _, t := range c.Attempts {
+		if nowU-t < windowS {
+			kept = append(kept, t)
+		}
+	}
+	c.Attempts = append(kept, nowU)
+	if len(c.Attempts) >= authCeilingAttempts {
+		repeat := c.StoppedUntil != 0 && nowU < c.StoppedUntil+int64(authRepeatWindow/time.Second)
+		if !repeat {
+			c.Strikes = 0
+		}
+		if c.Strikes < len(g.ceilingSteps) {
+			c.Strikes++
+		}
+		dur := g.ceilingSteps[c.Strikes-1]
+		c.StoppedUntil = nowU + int64(dur/time.Second)
+		c.Attempts = nil
+		res = ceilingResult{stopped: true, dur: dur, strikes: c.Strikes, until: time.Unix(c.StoppedUntil, 0)}
+	}
+	g.saveLocked()
+	window := g.window
+	g.mu.Unlock()
+
+	if res.stopped {
+		log.Warnf("auth ceiling: code checking is stopped for %s after %d logins with the right password and a wrong code (step %d)", res.dur, authCeilingAttempts, res.strikes)
+		// STEP 8 (D10): the audit line auth.totp.locked goes here.
+		if g.ceilingAlert != nil {
+			g.ceilingAlert(res, window)
+		}
+	}
+	return res
+}
+
+// ceilingAttempts is the number of counted attempts inside the window (tests).
+func (g *authGuard) ceilingAttempts() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.ceiling.Attempts)
+}
+
+// ceilingAlertText is the one Telegram line of a stop. Plain text. No code, no user name, no password.
+func ceilingAlertText(res ceilingResult, window time.Duration) string {
+	return fmt.Sprintf("ovpn-admin: someone with the panel password is guessing login codes: %d wrong codes within %s. "+
+		"Code checking is stopped for %s (step %d of %d). A recovery code still works.",
+		authCeilingAttempts, window, res.dur, res.strikes, len(authCeilingSteps))
+}
+
+// sendCeilingAlert logs CRITICAL and sends the Telegram line, when Telegram is configured, the way sendFloodAlert does.
+func sendCeilingAlert(res ceilingResult, window time.Duration) {
+	text := ceilingAlertText(res, window)
+	log.Errorf("CRITICAL: %s", text)
+	cfg, why := telegramConfigFromEnv()
+	if !cfg.enabled {
+		log.Warnf("auth ceiling: no Telegram line sent: %s", why)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), floodTelegramTimeout)
+		defer cancel()
+		if err := telegramSend(ctx, cfg, text); err != nil {
+			log.Errorf("auth ceiling: the Telegram line was not sent: %v", err)
+		}
+	}()
 }
 
 // floodCheckLocked returns the addresses once when more than authFloodSources distinct sources have failed
