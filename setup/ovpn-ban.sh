@@ -27,6 +27,8 @@
 #                                ban in force without its rule gets the rule (also done by every ban and by the jail start, and every 30 s by
 #                                the watcher ovpn-ban-control, or by the supervisor of configure.sh while the watcher is down)
 #   ovpn-ban.sh jail-bantime     print the bantime for the fail2ban jail (the first escalation step in seconds, -1 = permanent)
+#   ovpn-ban.sh escalation       print the escalation list in force (as written, 10m,1h,24h,0 by default) and, on a second line, where it comes
+#                                from (OVPN_BAN_ESCALATION, the earlier OVPN_BAN_BANTIME/OVPN_BAN_REPEAT_COUNT, or built-in); configure.sh prints both
 #   ovpn-ban.sh flush            remove every DROP rule of both chains and clear the ban list
 #   ovpn-ban.sh teardown         remove the INPUT jumps, flush, delete both chains (actionstop, ban engine disabled); the ban list is
 #                                emptied too, except while the history cannot vouch for it (a refused init): then the rows stay
@@ -292,6 +294,7 @@ parse_escalation() {
 }
 
 ESCALATION="${OVPN_BAN_ESCALATION:-}"
+ESCALATION_SOURCE="OVPN_BAN_ESCALATION"
 LEGACY_BANTIME="${OVPN_BAN_BANTIME:-}"
 LEGACY_REPEAT="${OVPN_BAN_REPEAT_COUNT:-}"
 # the earlier settings are checked whenever they are set, also when OVPN_BAN_ESCALATION wins: a typo is not silently ignored
@@ -309,8 +312,10 @@ if [ -z "$ESCALATION" ]; then
     ESCALATION=""
     for ((i = 1; i < LEGACY_REPEAT && i <= 1000; i++)); do ESCALATION="${ESCALATION}${LEGACY_BANTIME},"; done
     ESCALATION="${ESCALATION}0"
+    ESCALATION_SOURCE="legacy OVPN_BAN_BANTIME=${LEGACY_BANTIME} OVPN_BAN_REPEAT_COUNT=${LEGACY_REPEAT}: ${LEGACY_BANTIME} seconds x $((LEGACY_REPEAT - 1)), then permanent"
   else
     ESCALATION="10m,1h,24h,0"
+    ESCALATION_SOURCE="built-in"
   fi
 fi
 parse_escalation "$ESCALATION" || die "OVPN_BAN_ESCALATION must be a comma separated list of durations (whole number, optional unit s, m, h or d; 0 = permanent), got \"${OVPN_BAN_ESCALATION:-}\""
@@ -2435,6 +2440,12 @@ cmd_jail_bantime() {
   if [ "${STEPS[0]}" -eq 0 ]; then echo -1; else echo "${STEPS[0]}"; fi
 }
 
+# escalation: the list this engine enforces, as resolved above (two lines: the list, then where it comes from). configure.sh prints it in
+# its start line, so the line can never name another list than the one in force.
+cmd_escalation() {
+  printf '%s\n%s\n' "$ESCALATION" "$ESCALATION_SOURCE"
+}
+
 cmd_flush() {
   with_state_lock txn_flush
 }
@@ -2483,7 +2494,8 @@ case "$action" in
   unban) cmd_unban "$@" ;;
   expire) [ "$#" -eq 0 ] || die "usage: expire"; cmd_expire ;;
   jail-bantime) [ "$#" -eq 0 ] || die "usage: jail-bantime"; cmd_jail_bantime ;;
+  escalation) [ "$#" -eq 0 ] || die "usage: escalation"; cmd_escalation ;;
   flush) [ "$#" -eq 0 ] || die "usage: flush"; cmd_flush ;;
   teardown) [ "$#" -eq 0 ] || die "usage: teardown"; cmd_teardown ;;
-  *) die "usage: $0 init | setup | check | ban IP FAILURES | ban-manual [--force] [--minutes N] IP [REASON] | unban IP [--force] | expire | jail-bantime | flush | teardown" ;;
+  *) die "usage: $0 init | setup | check | ban IP FAILURES | ban-manual [--force] [--minutes N] IP [REASON] | unban IP [--force] | expire | jail-bantime | escalation | flush | teardown" ;;
 esac

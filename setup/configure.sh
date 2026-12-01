@@ -34,26 +34,6 @@ BAN_BANTIME="${OVPN_BAN_BANTIME:-}"
 BAN_ESCALATION="${OVPN_BAN_ESCALATION:-}"
 # the Nth ban of the same address is permanent (never expires; kept across restarts in bans-history.tsv); 1 = every ban is permanent
 BAN_REPEAT_COUNT="${OVPN_BAN_REPEAT_COUNT:-}"
-# ban_escalation_used: sets BAN_ESCALATION_USED (the list ovpn-ban.sh enforces, for the start log) and BAN_ESCALATION_SOURCE (where it
-# comes from). Message only: it repeats the rule of ovpn-ban.sh (OVPN_BAN_ESCALATION wins; else a set OVPN_BAN_BANTIME or
-# OVPN_BAN_REPEAT_COUNT builds "BANTIME x (REPEAT_COUNT-1), then 0", defaults 3600 and 2; else 10m,1h,24h,0) and decides nothing.
-ban_escalation_used() {
-  local bantime repeat i
-  if [ -n "${BAN_ESCALATION}" ]; then
-    BAN_ESCALATION_USED="${BAN_ESCALATION}"
-    BAN_ESCALATION_SOURCE="OVPN_BAN_ESCALATION"
-  elif [ -n "${BAN_BANTIME}" ] || [ -n "${BAN_REPEAT_COUNT}" ]; then
-    bantime="${BAN_BANTIME:-3600}"
-    repeat="${BAN_REPEAT_COUNT:-2}"
-    BAN_ESCALATION_USED=""
-    for ((i = 1; i < repeat && i <= 1000; i++)); do BAN_ESCALATION_USED="${BAN_ESCALATION_USED}${bantime},"; done
-    BAN_ESCALATION_USED="${BAN_ESCALATION_USED}0"
-    BAN_ESCALATION_SOURCE="legacy OVPN_BAN_BANTIME=${bantime} OVPN_BAN_REPEAT_COUNT=${repeat}: ${bantime} seconds x $((repeat - 1)), then permanent"
-  else
-    BAN_ESCALATION_USED="10m,1h,24h,0"
-    BAN_ESCALATION_SOURCE="built-in"
-  fi
-}
 # days without an offence after which the offence count of an address starts again; IPv6 bans cover the prefix of this length (48..128);
 # at most this many active bans (the oldest temporary ban is dropped when the list is full; a permanent ban never is)
 BAN_DECAY_DAYS="${OVPN_BAN_DECAY_DAYS:-30}"
@@ -492,6 +472,10 @@ export OVPN_BAN_TOOL="${BAN_TOOL}" OVPN_BAN_CONTROL_DIR="${BAN_CONTROL_DIR}" OVP
 # the jail bantime is the first escalation step: fail2ban only schedules its own unban with it, the length of a ban is decided by
 # ovpn-ban.sh and enforced by its "expire" (also run every 30 s by the watcher); a bad OVPN_BAN_ESCALATION stops the container here
 BAN_JAIL_BANTIME="$("${BAN_TOOL}" jail-bantime)"
+# the list in force and its source, for the start line: asked of ovpn-ban.sh, which resolved and validated it (this script keeps no copy of the rule)
+BAN_ESCALATION_OUT="$("${BAN_TOOL}" escalation)"
+BAN_ESCALATION_USED="${BAN_ESCALATION_OUT%%$'\n'*}"
+BAN_ESCALATION_SOURCE="${BAN_ESCALATION_OUT#*$'\n'}"
 # Clear the ban list once, before fail2ban starts: a fresh network namespace has no bans, so no stale rows. init also migrates the ban
 # history of an earlier release and fails (the file named on stderr) when the history of the PERMANENT bans is not known: unreadable,
 # not in a recognised format, or an earlier-release file that could not be converted. A fresh installation (no history anywhere) is
@@ -754,7 +738,6 @@ if [ "${BAN_ENABLED}" = "true" ]; then
     fi
   fi
   if start_fail2ban && ban_check_wait; then
-    ban_escalation_used
     echo "fail2ban: jail ovpn-admin running (maxretry=${BAN_MAXRETRY} findtime=${BAN_FINDTIME}s jail-bantime=${BAN_JAIL_BANTIME}s escalation=\"${BAN_ESCALATION_USED}\" (${BAN_ESCALATION_SOURCE}) decay-days=${BAN_DECAY_DAYS} ipv6-prefix=/${BAN_IPV6_PREFIX} max-entries=${BAN_MAX_ENTRIES})"
     # after the jail start (its start action rebuilt the chains and restored the permanent bans), before OpenVPN. The watcher is what lifts
     # a 1 h or 24 h ban when it runs out (nothing in the kernel does). It is started below, after this whole block, so that it also runs
