@@ -643,6 +643,7 @@ func main() {
 	// opened here: a missing or damaged state file is a store that is not enrolled, which accepts no code at all.
 	adminSessionMode = adminAuthMode == adminAuthModeSessionTOTP
 	var totpSecondFactor *totpStore
+	var totpSetupCode *totpSetup
 	if adminSessionMode {
 		if err := checkTOTPStateDir(authStateDirFromFlags()); err != nil {
 			log.Fatal(err)
@@ -655,7 +656,14 @@ func main() {
 			log.Warn(rep.Notice)
 		}
 		if !store.Enrolled() {
-			log.Warn("session-totp: no TOTP secret is enrolled, so no login can succeed and the panel is closed (only its password-only paths answer); the way back is --admin.auth-mode=basic and a restart")
+			// D11: bootstrap. The panel is closed (only the login page, the enrollment and its password-only paths
+			// answer). A one-time setup code is printed once in this log and sent nowhere else; a first run and a
+			// reset state directory look the same here.
+			log.Warn("session-totp: no TOTP secret is enrolled, so the panel is closed: only the login page, the enrollment and its password-only paths answer; the way back is --admin.auth-mode=basic and a restart")
+			totpSetupCode, err = startTOTPBootstrap(time.Now(), sendPanelNotice)
+			if err != nil {
+				log.Fatal(err)
+			}
 		}
 		totpSecondFactor = store
 	}
@@ -784,43 +792,8 @@ func main() {
 
 	staticFS, _ := fs.Sub(staticFiles, "frontend/static")
 	static := CacheControlWrapper(http.FileServer(http.FS(staticFS)), staticFS)
-
-	http.Handle(*listenBaseUrl, http.StripPrefix(strings.TrimRight(*listenBaseUrl, "/"), static))
-	http.HandleFunc(*listenBaseUrl+"api/server/settings", ovpnAdmin.serverSettingsHandler)
-	http.HandleFunc(*listenBaseUrl+"api/address-plan", ovpnAdmin.addressPlanHandler)
-	http.HandleFunc(*listenBaseUrl+"api/users/list", ovpnAdmin.userListHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/create", ovpnAdmin.userCreateHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/change-password", ovpnAdmin.userChangePasswordHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/rotate", ovpnAdmin.userRotateHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/delete", ovpnAdmin.userDeleteHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/revoke", ovpnAdmin.userRevokeHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/unrevoke", ovpnAdmin.userUnrevokeHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/config/show", ovpnAdmin.userShowConfigHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/disconnect", ovpnAdmin.userDisconnectHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/statistic", ovpnAdmin.userStatisticHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/audit", ovpnAdmin.userAuditHandler)
-	http.HandleFunc(*listenBaseUrl+"api/bans", ovpnAdmin.bansHandler)
-	http.HandleFunc(*listenBaseUrl+"api/ban/manual", ovpnAdmin.banManualHandler)
-	http.HandleFunc(*listenBaseUrl+"api/unban", ovpnAdmin.unbanHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/ccd", ovpnAdmin.userShowCcdHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/ccd/apply", ovpnAdmin.userApplyCcdHandler)
-	http.HandleFunc(*listenBaseUrl+"api/audit/admin", ovpnAdmin.adminAuditListHandler)
-	http.HandleFunc(*listenBaseUrl+"api/audit/verify", ovpnAdmin.adminAuditVerifyHandler)
-	http.HandleFunc(*listenBaseUrl+"api/certs/expiry", ovpnAdmin.certsExpiryHandler)
-	http.HandleFunc(*listenBaseUrl+"api/user/renew", ovpnAdmin.userRenewHandler)
-	http.HandleFunc(*listenBaseUrl+"api/server/renew", ovpnAdmin.serverRenewHandler)
-	http.HandleFunc(*listenBaseUrl+"api/server/confirm-renew", ovpnAdmin.serverConfirmRenewHandler)
-	http.HandleFunc(*listenBaseUrl+"api/selftest", ovpnAdmin.selfTestHandler)
-
-	http.HandleFunc(*listenBaseUrl+"api/sync/last/try", ovpnAdmin.lastSyncTimeHandler)
-	http.HandleFunc(*listenBaseUrl+"api/sync/last/successful", ovpnAdmin.lastSuccessfulSyncTimeHandler)
-	http.HandleFunc(*listenBaseUrl+downloadCertsApiUrl, ovpnAdmin.downloadCertsHandler)
-	http.HandleFunc(*listenBaseUrl+downloadCcdApiUrl, ovpnAdmin.downloadCcdHandler)
-
-	http.Handle(*metricsPath, promhttp.HandlerFor(ovpnAdmin.promRegistry, promhttp.HandlerOpts{}))
-	http.HandleFunc(*listenBaseUrl+"ping", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "pong")
-	})
+	registerPanelRoutes(http.DefaultServeMux, ovpnAdmin, *listenBaseUrl, static, *metricsPath,
+		promhttp.HandlerFor(ovpnAdmin.promRegistry, promhttp.HandlerOpts{}))
 
 	log.Printf("Bind: %s", bindURL(*listenHost, *listenPort, *listenBaseUrl))
 	// /ping stays open for health checks; everything else, /metrics included, needs credentials.
@@ -843,6 +816,8 @@ func main() {
 			base: *listenBaseUrl, metricsPath: *metricsPath,
 			sessions:          newAdminSessions(adminSessionIdle, adminSessionMax, time.Now),
 			totp:              totpSecondFactor,
+			setup:             totpSetupCode,
+			notify:            sendPanelNotice,
 			allowInsecureHTTP: adminAllowInsecureHTTP,
 		})
 		if err != nil {

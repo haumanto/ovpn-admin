@@ -137,6 +137,23 @@ func (s *adminSessions) revoke(token string) bool {
 	return ok
 }
 
+// revokeOthers deletes every session except the one of keepToken (re-enrollment, D12: it ends every other
+// session) and returns how many it ended.
+func (s *adminSessions) revokeOthers(keepToken string) int {
+	keep := adminSessionKey(keepToken)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.purgeLocked(s.now())
+	n := 0
+	for k := range s.m {
+		if k != keep {
+			delete(s.m, k)
+			n++
+		}
+	}
+	return n
+}
+
 // count is the number of sessions in the table that have not expired.
 func (s *adminSessions) count() int {
 	s.mu.Lock()

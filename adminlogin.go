@@ -38,7 +38,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -75,6 +75,8 @@ type sessionAuthConfig struct {
 	totp               *totpStore
 	allowInsecureHTTP  bool
 	now                func() time.Time
+	setup              *totpSetup   // the one-time setup code of the bootstrap state (D11); nil when a secret is enrolled
+	notify             func(string) // sends one Telegram line (D10); nil in a test that does not look at it
 }
 
 type sessionAuth struct {
@@ -83,7 +85,10 @@ type sessionAuth struct {
 	passwordOnly http.Handler // Basic Auth, and the lock in front of it, for the paths on the list
 	listed       map[string]bool
 	cookieName   string
-	refusedSeen  adminLoginThrottle // log throttle of the 426 lines
+	refusedSeen  adminLoginThrottle  // log throttle of the 426 lines
+	own          map[string]ownRoute // the paths this chain answers itself (adminenroll.go)
+	tickets      *enrollTickets      // begun enrollments, in memory only
+	enrollMu     sync.Mutex          // one confirm at a time: the ticket, the setup code and the write change together
 }
 
 // buildPanelAuthChain is main()'s one choice between the two chains. In mode basic it is buildAuthChain with the
@@ -100,6 +105,16 @@ func buildPanelAuthChain(sessionMode bool, app http.Handler, sc sessionAuthConfi
 // (403 before anything else) outermost, then the session gate. It refuses to build without credentials: the
 // list paths compare Basic, and a chain without credentials would serve them open.
 func buildSessionAuthChain(app http.Handler, sc sessionAuthConfig) (http.Handler, error) {
+	sa, err := newSessionAuth(app, sc)
+	if err != nil {
+		return nil, err
+	}
+	return adminAllowlistMiddleware(sa, sc.cfg.allow, sc.cfg.trustProxy), nil
+}
+
+// newSessionAuth is the session gate itself, without the source allowlist in front of it. buildSessionAuthChain
+// wraps it; a test reads its list of routes.
+func newSessionAuth(app http.Handler, sc sessionAuthConfig) (*sessionAuth, error) {
 	if sc.username == "" || sc.password == "" {
 		return nil, errors.New("the session-totp chain needs --basic.username and --basic.password")
 	}
@@ -110,7 +125,8 @@ func buildSessionAuthChain(app http.Handler, sc sessionAuthConfig) (http.Handler
 		sc.now = time.Now
 	}
 	pingPath := sc.base + "ping"
-	sa := &sessionAuth{sessionAuthConfig: sc, app: app, cookieName: adminSessionCookieName(sc.allowInsecureHTTP)}
+	sa := &sessionAuth{sessionAuthConfig: sc, app: app, cookieName: adminSessionCookieName(sc.allowInsecureHTTP), tickets: newEnrollTickets()}
+	sa.own = sa.ownRoutes()
 
 	sa.listed = map[string]bool{
 		sc.base + "api/sync/last/try":        true,
@@ -128,7 +144,7 @@ func buildSessionAuthChain(app http.Handler, sc sessionAuthConfig) (http.Handler
 	} else {
 		sa.passwordOnly = basic
 	}
-	return adminAllowlistMiddleware(sa, sc.cfg.allow, sc.cfg.trustProxy), nil
+	return sa, nil
 }
 
 // keepLockOnBasicSuccess marks the lock attempt of a request so that a correct Basic comparison does not clear
@@ -164,6 +180,10 @@ func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sa.login(w, r)
 		return
 	}
+	if rt, ok := sa.own[path]; ok { // the login page, the state, enrollment (adminenroll.go)
+		sa.serveOwn(w, r, rt)
+		return
+	}
 
 	cookies := sessionCookieValues(r, sa.cookieName)
 	onList := sa.passwordOnlyPath(r)
@@ -176,15 +196,19 @@ func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, c := range cookies {
-		if s, ok := sa.sessions.lookup(c); ok {
-			r = withAuthWho(r, authKindSession, s.user)
-			if path == sa.base+adminLogoutPath {
-				sa.logout(w, r, c)
+	// While no secret is enrolled the panel is CLOSED (D11): no session is honoured, so nothing but the login page,
+	// the enrollment and the password-only list is served. A session cannot exist then; this makes sure of it.
+	if sa.totp.Enrolled() {
+		for _, c := range cookies {
+			if s, ok := sa.sessions.lookup(c); ok {
+				r = withAuthWho(r, authKindSession, s.user)
+				if path == sa.base+adminLogoutPath {
+					sa.logout(w, r, c)
+					return
+				}
+				sa.app.ServeHTTP(w, r)
 				return
 			}
-			sa.app.ServeHTTP(w, r)
-			return
 		}
 	}
 
@@ -244,10 +268,11 @@ func (sa *sessionAuth) credentialsMatch(user, pass string) bool {
 // six digits is a recovery code attempt: it is still checked, because 80 bits cannot be guessed, so the owner
 // is not shut out by the attacker.
 //
-// STEP 7 (D12) owns the recovery code properly (its normal form, the Telegram line when one is used, the audit
-// line, the message for an unwritable state file, re-enrollment). Here there is only the one thing the ceiling
-// needs to be real: a code that is not six digits, trimmed, is hashed and offered to totpStore.consumeRecovery,
-// which marks it used on disk before it counts and refuses when it cannot.
+// STEP 7 (D12) made the recovery code proper: its normal form (normalizeRecoveryCode), the Telegram line when one is
+// used, the message for an unwritable state file (503, the code not used), and re-enrollment (adminenroll.go). A
+// code that is not six digits is a recovery code attempt: it is hashed and offered to totpStore.consumeRecovery,
+// which marks it used on disk before it counts and refuses when it cannot. That ordering is the security property:
+// a crash must not leave a used code usable.
 func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	if !sa.transportOK(r) {
 		sa.refuseTransport(w, r)
@@ -278,21 +303,10 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// both factors, always
+	enrolled := sa.totp.Enrolled()
 	credsOK := sa.credentialsMatch(user, pass)
-	res := sa.totp.check(code, sa.now())
-	if res.PersistErr != nil {
-		log.Errorf("session-totp: the accepted code could not be stored, logins keep working and a restart waits for the next code: %v", res.PersistErr)
-	}
-	codeOK, recoveryRefused := res.OK, false
-	if !sixDigits && credsOK {
-		// A recovery code is spent only by a login whose password is right: a wrong password must not burn it.
-		ok, _, err := sa.totp.consumeRecovery(totpRecoveryHash(strings.TrimSpace(code)))
-		if err != nil {
-			log.Errorf("session-totp: a recovery code was refused because its use could not be stored: %v", err)
-			recoveryRefused = true
-		}
-		codeOK = ok
-	}
+	f := sa.checkSecondFactor(code, credsOK) // a recovery code is spent only by a login whose password is right
+	res, codeOK := f.res, f.ok
 	if codeOK && sixDigits && sa.guard != nil {
 		// A request that was already past the check above when another one began the stop: the code is not honoured.
 		if stopped, wait := sa.guard.ceilingStopped(); stopped {
@@ -303,11 +317,20 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
+	if f.refused != nil {
+		// The password and the recovery code were right and the use of the code could not be stored (D12): the
+		// login is refused, the code is not used, and the operator is told why. Not a failure of the lock: nothing
+		// was guessed. Only someone with the password and a right recovery code can see this answer.
+		writeSessionText(w, http.StatusServiceUnavailable, adminRecoveryNotStoredBody)
+		return
+	}
 	if !credsOK || !codeOK {
 		log.Warnf("session-totp: login failed remote=%s", r.RemoteAddr) // the factor is not named here, see STEP 8
 		at.failed(r, user)                                              // nil-safe: the lock counts one attempt
-		if credsOK && !recoveryRefused && sa.guard != nil {
-			sa.guard.ceilingFail() // password right, code wrong: the one ceiling counter, whatever the source
+		if credsOK && enrolled && sa.guard != nil {
+			// password right, code wrong: the one ceiling counter, whatever the source. In bootstrap there is no code
+			// to guess, so a login there is a failure of the lock and nothing else.
+			sa.guard.ceilingFail()
 		}
 		// STEP 8 (D10): auth.session.login.fail (password) or auth.totp.fail (code, with the reason) goes here.
 		h.Set("Content-Type", "text/plain; charset=utf-8")
@@ -327,6 +350,10 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	at.succeeded() // only a full login clears the entry (D8 rule 1)
+	if f.recovery {
+		// STEP 8 (D10): auth.recovery.used (how many remain) goes here.
+		sa.say(recoveryUsedNotice(src, f.remaining))
+	}
 	// STEP 8 (D10): auth.session.login.ok (detail: totp) goes here; with --admin-audit.required a failed write refuses the login.
 	http.SetCookie(w, adminSessionCookie(sa.base, token, sa.allowInsecureHTTP))
 	w.WriteHeader(http.StatusNoContent)
