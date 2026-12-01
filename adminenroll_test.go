@@ -17,15 +17,15 @@ package main
 //	      present after the right one).
 //	T-B4  full enrollment: file 0600, ten codes once, a second use of the setup code refused
 //	      DONE: TestFullEnrollmentWritesTheFileAndShowsTheCodesOnce, TestTenRecoveryCodesEightyBitsShownOnceStoredOnlyAsHashes.
-//	      NOT DONE, step 8 (D10): the audit line auth.totp.enroll.
+//	      DONE, step 8 (D10): the audit line auth.totp.enroll, ok and fail (adminaudit_test.go: TestD10EnrollLines).
 //	T-B5  setup code after 15 minutes: refused
 //	      DONE: TestSetupCodeIsPrintedOnceLivesFifteenMinutesAndARestartMakesANewOne (14:59 works, 15:00 does not, a restart
 //	      makes a new one, it is printed once).
-//	      NOT DONE, step 8: the audit line auth.totp.unenrolled and auth.session.login.fail for a wrong setup code. The Telegram
-//	      line of the start IS done and is asserted.
+//	      DONE, step 8: the audit line auth.totp.unenrolled (TestD10UnenrolledLine) and auth.session.login.fail for a wrong setup
+//	      code (TestD10LoginFailLineBootstrap). The Telegram line of the start IS done and is asserted.
 //	T-R1  recovery code: once, refused the second time, Telegram call
-//	      DONE: TestUsedRecoveryCodeIsRefusedTheSecondTime. NOT DONE, step 8: the remaining count in the audit line
-//	      (auth.recovery.used); the count is in the Telegram line and is asserted there.
+//	      DONE: TestUsedRecoveryCodeIsRefusedTheSecondTime. DONE, step 8: the remaining count in the audit line
+//	      (auth.recovery.used: TestD10RecoveryUsedLineCarriesTheRemainingCount); the count is in the Telegram line and is asserted there.
 //	T-R2  recovery code with the state file unwritable: login refused, code not consumed
 //	      DONE: TestRecoveryCodeIsMarkedUsedBeforeTheSessionIsIssued (the file says "used" at the instant the session is created).
 //	T-R3  re-enrollment from a session: old secret and old codes refused, other sessions ended
@@ -35,7 +35,7 @@ package main
 //	Also  a recovery code works while the ceiling is stopped (D8): TestRecoveryCodeWorksWhileTheCeilingIsStopped
 //	Also  no remote reset exists, by positive enumeration: TestNoRemoteResetExists
 //
-//	NOT DONE, by ID, deferred to step 8 (D10), not invented here: auth.totp.unenrolled, auth.totp.enroll (ok and fail),
+//	Done in step 8 (D10), adminaudit_test.go, not here: auth.totp.unenrolled, auth.totp.enroll (ok and fail),
 //	auth.session.login.fail for a wrong setup code, auth.recovery.used, auth.session.login.ok with detail recovery.
 //	NOT DONE, step 9 (D14): the login page, and GET api/session (the state of D14). adminLoginPageHTML is a placeholder so
 //	that the endpoints can be used by hand. GET /api/session is refused here as any unknown path, as step 5b's

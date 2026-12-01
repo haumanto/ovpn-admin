@@ -98,7 +98,11 @@ import (
 // user.disconnect (ok with the number of sessions OpenVPN ended, a failure with the real error otherwise), ban.manual,
 // unban, auth.login.ok (once per user and source per 30 minutes), auth.login.fail (once per source per
 // 10 seconds), pki.crl.rebuild (the scheduled one), sync.export, audit.verify, audit.read (GET
-// /api/audit/admin), and the lines the trail writes about itself: audit.rotate and audit.gap. Not
+// /api/audit/admin), and the lines the trail writes about itself: audit.rotate and audit.gap. In mode session-totp
+// (adminaudit.go, SPEC D10) also auth.totp.unenrolled, auth.totp.enroll, auth.session.login.ok,
+// auth.session.login.fail (throttled like auth.login.fail), auth.totp.fail, auth.totp.locked, auth.recovery.used,
+// auth.session.logout and auth.transport.refused (once per source per window); no code, secret, recovery code or
+// setup code is ever in any of them. Not
 // recorded: requests refused before the handler (wrong method, other origin, slave role), the browser
 // challenge without an Authorization header, rebuilds inside user operations, the slave's import of PKI
 // and CCD, and the 403 of the audit endpoints when no admin credentials are configured (that would let an
@@ -1788,14 +1792,14 @@ func (a *adminAuditLog) loginFail(r *http.Request, user string) {
 	a.loginEvent(auditActLoginFail, user, src, adminAuditResultFail, detail)
 }
 
-func (a *adminAuditLog) loginEvent(action, user, src, result, detail string) error {
-	user = auditText(user, 64, nil)
+func (a *adminAuditLog) loginEvent(action, user, src, result, detail string, secrets ...string) error {
+	user = auditText(user, 64, secrets)
 	// a failed login is the actor's claim, not a proof; a successful one passed the middleware's comparison
 	actor := adminAuditUnauthActorMark + user
 	if result == adminAuditResultOK {
 		actor = authWho{Kind: authKindBasic, User: user}.actor()
 	}
-	_, err := a.Record(actor, action, user, src, result, detail)
+	_, err := a.Record(actor, action, user, src, result, detail, secrets...)
 	if err != nil {
 		log.Errorf("admin audit: %s was NOT recorded: %v", action, err)
 	}

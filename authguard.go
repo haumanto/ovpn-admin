@@ -228,6 +228,16 @@ func recordAuthRefusal(th *adminLoginThrottle, action, user, src, detail string)
 	if !rec {
 		return
 	}
+	writeAuthRefusal(action, user, src, detail, skipped)
+}
+
+// writeAuthRefusal is the line of a refusal once the throttle has said it is due. recordAuthRefusal and the transport
+// refusal of session-totp (which has its own clock and shares one decision with its log line) both end here: one
+// recorder, one format.
+func writeAuthRefusal(action, user, src, detail string, skipped int) {
+	if adminAudit == nil {
+		return
+	}
 	if skipped > 0 {
 		detail = fmt.Sprintf("%s; %d more from this source in the last %s not recorded", detail, skipped, adminAuditLoginFailWindow)
 	}
@@ -681,7 +691,11 @@ func (g *authGuard) ceilingFail() ceilingResult {
 
 	if res.stopped {
 		log.Warnf("auth ceiling: code checking is stopped for %s after %d logins with the right password and a wrong code (step %d)", res.dur, authCeilingAttempts, res.strikes)
-		// STEP 8 (D10): the audit line auth.totp.locked goes here.
+		// D10: the stop is one line, by the system: the attempt that tipped it came from any source, and the ones
+		// before it have their own auth.totp.fail lines. Not throttled: a stop is rare by construction.
+		_ = adminAudit.system(auditActTOTPLocked, auditTOTPTarget, false, fmt.Sprintf(
+			"code checking stopped for %s after %d wrong codes with the right password within %s (step %d of %d); a recovery code still works",
+			res.dur, authCeilingAttempts, window, res.strikes, len(authCeilingSteps)))
 		if g.ceilingAlert != nil {
 			g.ceilingAlert(res, window)
 		}

@@ -10,9 +10,11 @@ package main
 //	T-L4        10 attempts, right password, wrong code, new address each: stop on the 10th, an 11th with a RIGHT code is 429,
 //	            one Telegram call                                    DONE: TestCeilingFiresOnTheTenthAndNotBefore,
 //	                                                                       TestCeilingStopIsOneTelegramLinePerStop.
-//	            "auth.totp.locked"                                   NOT DONE, step 8 (D10): the audit names are step 8's.
-//	T-L5        the same from a source inside the allowlist          DONE: TestCeilingCountsAcrossSourcesAllowlistedIncluded.
-//	T-L6        during a stop, a valid recovery code                 DONE: TestCeilingStoppedCodeLoginIs429AndARecoveryCodeStillWorks.
+//	            "auth.totp.locked"                                   DONE, step 8 (D10): TestD10LockedLine (adminaudit_test.go).
+//	T-L5        the same from a source inside the allowlist          DONE: TestCeilingCountsAcrossSourcesAllowlistedIncluded; its audit
+//	                                                                       line: TestD10LockedLineAndRecoveryFromAllowlistedSources.
+//	T-L6        during a stop, a valid recovery code                 DONE: TestCeilingStoppedCodeLoginIs429AndARecoveryCodeStillWorks; its
+//	                                                                       audit lines: TestD10LockedLineAndRecoveryFromAllowlistedSources.
 //	T-L7        10 attempts with a wrong password, new address each  DONE: TestCeilingCountsOnlyRightPasswordWrongCode.
 //	T-L8        the steps rise to 24 h and stay there                DONE: TestCeilingStepSequence, TestCeilingRepeatBoundary.
 //	T-L9        9 attempts, longer than the window, 1                DONE: TestCeilingOldAttemptsLeaveTheWindow.

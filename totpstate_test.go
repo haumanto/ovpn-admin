@@ -18,9 +18,9 @@ package main
 //	T-R2  recovery code, state file read-only        DONE at the store: the use is refused and the code is not
 //	                                                 consumed (TestTOTPLaterUnwritable...). NOT DONE: the login
 //	                                                 answer, no login endpoint yet.
-//	T-B4  full enrollment                            DONE for "file mode 0600" only (TestTOTPStateWriteModes...).
-//	                                                 NOT DONE: ten codes returned once, auth.totp.enroll, the
-//	                                                 second use of the setup code: endpoints, steps 5 and 7.
+//	T-B4  full enrollment                            DONE for "file mode 0600" here (TestTOTPStateWriteModes...); the
+//	                                                 ten codes returned once: step 7; auth.totp.enroll: step 8
+//	                                                 (adminaudit_test.go: TestD10EnrollLines).
 //	T-N2c restart, replay the same code              DONE at the store, with a restored older file, which is
 //	                                                 the harder case (TestTOTPStartFloorSurvives...).
 //

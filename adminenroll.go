@@ -42,8 +42,8 @@ package main
 // One admin (F1): the panel has one account, one secret and one set of recovery codes. Nothing here has a user
 // table.
 //
-// The audit names of D10 are step 8; their call sites are marked "STEP 8". The Telegram lines of this step are the
-// ones D10 lists for enrollment and recovery (and the start-up line of D11).
+// The audit names of D10 are in adminaudit.go; the lines of this file are marked by what they write. The Telegram lines of
+// this step are the ones D10 lists for enrollment and recovery (and the start-up line of D11).
 //
 // NOT HERE, step 9 (D14): the page proper and GET api/session (the state). adminLoginPageHTML below is a placeholder
 // with all the forms always shown; it is there so that the endpoints can be used by hand.
@@ -167,7 +167,10 @@ func startTOTPBootstrap(now time.Time, notify func(string)) (*totpSetup, error) 
 	}
 	log.Warnf("session-totp: SETUP CODE %s (one time, kept in memory, valid for %s from now or until an enrollment is written; "+
 		"enter it with the user name and the password on the login page to enroll the authenticator app; a restart makes a new one)", code, totpSetupLifetime)
-	// STEP 8 (D10): the audit line auth.totp.unenrolled goes here.
+	// D10: auth.totp.unenrolled. By the system, written with the trail, so this is called after the trail is open
+	// (main.go). The line holds no code: the setup code is in the log line above and nowhere else.
+	_ = adminAudit.system(auditActTOTPUnenrolled, auditTOTPTarget, true,
+		"started with the second factor on and no secret enrolled: the panel is closed until an enrollment with the setup code; a first run and a reset state directory look the same")
 	if notify != nil {
 		notify(totpUnenrolledNotice)
 	}
@@ -491,9 +494,18 @@ func (sa *sessionAuth) bootstrapBegin(w http.ResponseWriter, r *http.Request) {
 	credsOK := sa.credentialsMatch(user, pass)
 	setupOK := sa.setup.valid(setupCode, sa.now())
 	if !credsOK || !setupOK {
-		log.Warnf("session-totp: enrollment refused remote=%s", r.RemoteAddr) // the factor is not named: see STEP 8
+		log.Warnf("session-totp: enrollment refused remote=%s", r.RemoteAddr) // the factor is in the audit line, never in the answer
 		at.failed(r, user)
-		// STEP 8 (D10): auth.session.login.fail (password or setup code) goes here, throttled as D10 says.
+		// D10: auth.session.login.fail, throttled like every password failure; the line says which one was wrong
+		var which []string
+		if !credsOK {
+			which = append(which, "user name or password rejected")
+		}
+		if !setupOK {
+			which = append(which, "setup code rejected (wrong, used or expired)")
+		}
+		recordTOTPLineThrottled(claimedActor(user), auditActSessionLoginFail, user, src,
+			"enrollment refused: "+strings.Join(which, "; "), auditSecrets(pass, setupCode))
 		writeSessionText(w, http.StatusUnauthorized, adminEnrollFailedBody)
 		return
 	}
@@ -544,7 +556,17 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 		if credsOK && sa.guard != nil {
 			sa.guard.ceilingFail() // password right, code wrong: the one ceiling counter, as at the login
 		}
-		// STEP 8 (D10): auth.totp.enroll (fail) goes here.
+		// D10: auth.totp.enroll (fail); the line says which factor (the password, or the way the code failed)
+		detail := "re-enrollment refused: "
+		if !credsOK {
+			detail += "password rejected"
+			if !f.ok {
+				detail += "; code also rejected: " + codeFailureDetail(sixDigits, f.res)
+			}
+		} else {
+			detail += "code rejected: " + codeFailureDetail(sixDigits, f.res)
+		}
+		_ = recordTOTPLine(sessionActor(sess.user), auditActTOTPEnroll, sess.user, src, false, detail, auditSecrets(pass, code))
 		body := adminReenrollFailedBody
 		if f.res.ClockHint() {
 			body += adminClockHintLine
@@ -553,7 +575,8 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f.recovery {
-		// STEP 8 (D10): auth.recovery.used (how many remain) goes here.
+		// D10: auth.recovery.used, with how many remain
+		_ = sa.auditRecoveryUsed(sess.user, src, "to re-enroll", f.remaining, auditSecrets(pass, code))
 		sa.say(recoveryUsedNotice(src, f.remaining))
 	}
 	sa.beginAnswer(w, sess.user, true, adminSessionKey(token))
@@ -598,7 +621,9 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 	if !res.OK {
 		log.Warnf("session-totp: the code that proves the new secret was refused remote=%s", r.RemoteAddr)
 		at.failed(r, tk.user)
-		// STEP 8 (D10): auth.totp.enroll (fail) goes here.
+		// D10: auth.totp.enroll (fail). The code is not in the line, only the way it failed. A bootstrap enrollment has no
+		// session yet: its actor is the claim of the ticket, not a proof.
+		_ = recordTOTPLine(enrollActor(tk), auditActTOTPEnroll, tk.user, src, false, "enrollment proof rejected: "+res.Detail(), auditSecrets(code))
 		body := adminConfirmFailedBody
 		if res.ClockHint() {
 			body += adminClockHintLine
@@ -626,17 +651,19 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 	if err := sa.totp.enroll(tk.secret, hashes, now); err != nil {
 		// nothing changed: the old state (or none) stands, the ticket stays so a retry works once the directory is writable
 		log.Errorf("session-totp: enrollment not stored: %v", err)
-		// STEP 8 (D10): auth.totp.enroll (fail) goes here.
+		_ = recordTOTPLine(enrollActor(tk), auditActTOTPEnroll, tk.user, src, false, "enrollment not stored, nothing changed: "+firstLine(err.Error()), auditSecrets(code))
 		writeSessionJSON(w, http.StatusInternalServerError, map[string]string{"status": "error",
 			"message": "Nothing was changed: the enrollment could not be stored. " + err.Error()})
 		return
 	}
 	sa.tickets.remove(tokenForm)
-	// STEP 8 (D10): auth.totp.enroll (ok, detail first enrollment or re-enrollment) goes here.
 
 	if tk.reenroll {
 		ended := sa.sessions.revokeOthers(sessToken)
 		at.succeeded()
+		// D10: auth.totp.enroll (ok). The state file is written already, so a trail that cannot take the line does not undo it.
+		_ = recordTOTPLine(sessionActor(tk.user), auditActTOTPEnroll, tk.user, src, true,
+			"re-enrollment: the secret and the recovery codes were replaced; "+plural(ended, "other session")+" ended", auditSecrets(code))
 		sa.say(fmt.Sprintf("ovpn-admin: the second factor of the panel login was re-enrolled from %s: the secret and the recovery codes were replaced and %s ended.", src, plural(ended, "other session")))
 		writeSessionJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 		return
@@ -644,7 +671,16 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 
 	sa.setup.consume()
 	at.succeeded()
+	enrollErr := recordTOTPLine(sessionActor(tk.user), auditActTOTPEnroll, tk.user, src, true,
+		"first enrollment: a secret and "+plural(totpRecoveryCount, "recovery code")+" were stored; the session starts", auditSecrets(code))
 	sa.say(fmt.Sprintf("ovpn-admin: a second factor was enrolled for the panel login from %s.", src))
+	if enrollErr != nil && auditRequired() {
+		// --admin-audit.required: no session without its line. The enrollment is on disk and its codes are shown (they
+		// cannot be shown again), so the answer carries them; the operator logs in afterwards, which needs the same trail.
+		writeSessionJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes,
+			"notice": "No session was started: the audit record of the enrollment could not be written and --admin-audit.required is on. Keep these codes, fix the trail, then log in."})
+		return
+	}
 	// the codes are made and stored; only now does the session start
 	if tok, err := sa.sessions.create(tk.user, src); err != nil {
 		log.Errorf("session-totp: no session could be made after the enrollment: %v", err)

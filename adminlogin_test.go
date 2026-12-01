@@ -7,10 +7,10 @@ package main
 // Rows of SPEC.md and what this file does with them:
 //
 //	T-N1   right password, wrong code      DONE: 401, the same body as a wrong password, no cookie, lock +1, no WWW-Authenticate.
-//	                                       DONE, step 6 (D8): "ceiling counter +1" (ceiling_test.go). NOT DONE, step 8 (D10): the audit
-//	                                       line auth.totp.fail.
-//	T-N1b  wrong password, right code      DONE: 401, same body, lock +1. DONE, step 6: "ceiling unchanged" (ceiling_test.go). NOT DONE, step 8:
-//	                                       the audit line auth.session.login.fail.
+//	                                       DONE, step 6 (D8): "ceiling counter +1" (ceiling_test.go). DONE, step 8 (D10): the audit
+//	                                       line auth.totp.fail, with the way it failed (adminaudit_test.go: TestD10TOTPFailLineSaysWhichFailure).
+//	T-N1b  wrong password, right code      DONE: 401, same body, lock +1. DONE, step 6: "ceiling unchanged" (ceiling_test.go). DONE, step 8:
+//	                                       the audit line auth.session.login.fail (adminaudit_test.go: TestD10LoginFailLine).
 //	T-N4   automation still works          DONE through the real sync handlers: both archives with token and Basic, 200, a gzip
 //	                                       body, sync.export recorded as "ok" twice. No code was asked for.
 //	T-N4b  last/successful with Basic      DONE (and last/try, and HEAD).
@@ -31,11 +31,10 @@ package main
 //	and its lock still clears on a good login), the ninth session drops the oldest, replay of a cookie after Log out,
 //	cookie attributes, the 256-bit value and its hash, a Basic header is ignored on a session-only path.
 //
+//	Also DONE, step 8 (D10), adminaudit_test.go: every audit action name of the login (auth.session.login.ok, auth.session.login.fail,
+//	auth.totp.fail, auth.session.logout, the transport refusal line) and T-N2 at the endpoint's audit detail ("replayed").
+//
 //	NOT DONE, by ID, and why:
-//	  every audit action name of D10 (auth.session.login.ok, auth.session.login.fail, auth.totp.fail, auth.session.logout,
-//	  the transport refusal line): step 8 names them; the call sites are marked "STEP 8" in adminlogin.go.
-//	  T-N2 at the endpoint's audit detail ("replayed"): step 8. The replayed code IS refused with the same 401 and counted:
-//	  TestLoginEveryWrongCombinationIsTheSame.
 //	  T-N3b (clock hint on the page): the hint line of D6 is tested (TestLoginClockHint); the page is step 9.
 //	  T-L1..T-L9, the ceiling: DONE in step 6, ceiling_test.go. (T-L1..T-L3 also hold for the one counter here: TestLockCounterIsOneAndOnlyAFullLoginClearsIt.)
 //	  T-B*, T-R*: step 7. Step 6 added only the bare hook the ceiling needs to be tested (a code that is not six digits is offered to consumeRecovery).
@@ -70,6 +69,7 @@ type sxRig struct {
 	reached  []string        // "METHOD path" of every request that got through to the application
 	who      []string        // the who-is-this value each of them carried
 	stops    []ceilingResult // every ceiling stop the guard announced (the Telegram line of D8), oldest first
+	said     []string        // every Telegram line the gate asked for (D10), oldest first
 }
 
 type sxOpts struct {
@@ -138,6 +138,7 @@ func (r *sxRig) build() {
 		username: honestAdminUser, password: honestAdminPass, guard: r.guard, cfg: cfg,
 		base: r.opts.base, metricsPath: "/metrics", sessions: r.sessions, totp: r.store,
 		allowInsecureHTTP: r.opts.allowHTTP, now: r.clock.now,
+		notify: func(s string) { r.said = append(r.said, s) },
 	})
 	if err != nil {
 		r.t.Fatal(err)

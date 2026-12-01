@@ -1,7 +1,7 @@
 package main
 
 // Step 7, the smaller rows: the shapes, the limits and the doors of enrollment. See adminenroll_test.go for the table
-// of SPEC rows and for what is NOT DONE (the audit names of step 8, the page of step 9).
+// of SPEC rows and for what is NOT DONE (the page of step 9). The audit names of step 8 are in adminaudit_test.go.
 
 import (
 	"net/http"

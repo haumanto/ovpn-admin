@@ -660,10 +660,7 @@ func main() {
 			// answer). A one-time setup code is printed once in this log and sent nowhere else; a first run and a
 			// reset state directory look the same here.
 			log.Warn("session-totp: no TOTP secret is enrolled, so the panel is closed: only the login page, the enrollment and its password-only paths answer; the way back is --admin.auth-mode=basic and a restart")
-			totpSetupCode, err = startTOTPBootstrap(time.Now(), sendPanelNotice)
-			if err != nil {
-				log.Fatal(err)
-			}
+			// the setup code is made after the trail is open (below): its audit line, auth.totp.unenrolled, needs it
 		}
 		totpSecondFactor = store
 	}
@@ -695,6 +692,15 @@ func main() {
 	}
 	closeTrailOnSignal() // SIGTERM/SIGINT close the trail with its final checkpoint, also while the panel is still starting
 
+	if totpSecondFactor != nil && !totpSecondFactor.Enrolled() {
+		// D11, D10: bootstrap. The setup code is printed once in this log, the audit line auth.totp.unenrolled is written
+		// (so the trail is open by now) and the Telegram line is sent. A first run and a reset state directory look the same.
+		var err error
+		totpSetupCode, err = startTOTPBootstrap(time.Now(), sendPanelNotice)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	if *storageBackend == "kubernetes.secrets" {
 		err := app.run()
 		if err != nil {

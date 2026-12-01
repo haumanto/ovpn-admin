@@ -24,9 +24,10 @@ package main
 // password without a code. They feed the same lock counter, so they give no extra guesses, but a correct
 // password there is confirmed to the caller.
 //
-// Audit lines (auth.session.login.ok, auth.session.login.fail, auth.totp.fail, auth.session.logout and the
-// refusal of the transport rule) belong to step 8 (D10). Their call sites are marked "STEP 8" below; nothing
-// is invented here to stand in for them.
+// Audit lines (SPEC D10, the names and the throttles are in adminaudit.go): auth.session.login.ok, auth.session.login.fail,
+// auth.totp.fail, auth.recovery.used, auth.session.logout and the refusal of the transport rule are written from here.
+// The line says which factor failed; the answer never does. With --admin-audit.required a login whose line cannot be
+// written is refused and no session is issued.
 
 import (
 	"context"
@@ -224,13 +225,14 @@ func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(adminSessionRequiredBody))
 }
 
-// refuseTransport answers 426. The refusal is logged once per source per window (the audit line is step 8).
+// refuseTransport answers 426. The refusal is logged and recorded once per source per window, by the recorder every
+// refusal uses (writeAuthRefusal): one decision for the log line and the audit line.
 func (sa *sessionAuth) refuseTransport(w http.ResponseWriter, r *http.Request) {
 	src := sessionSource(r, sa.cfg.trustProxy)
-	if rec, _ := sa.refusedSeen.shouldRecordFail(src, sa.now()); rec {
+	if rec, skipped := sa.refusedSeen.shouldRecordFail(src, sa.now()); rec {
 		log.Warnf("session-totp: plain HTTP refused with 426 remote=%s method=%s path=%s", r.RemoteAddr, r.Method, truncateRunes(r.URL.Path, 80))
+		writeAuthRefusal(auditActTransportRefused, "", src, "plain HTTP refused: "+r.Method+" "+truncateRunes(r.URL.Path, 80), skipped)
 	}
-	// STEP 8 (D10): the one audit line of a transport refusal goes here.
 	h := w.Header()
 	h.Set("Upgrade", "TLS/1.2, HTTP/1.1")
 	h.Set("Connection", "Upgrade")
@@ -325,14 +327,16 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !credsOK || !codeOK {
-		log.Warnf("session-totp: login failed remote=%s", r.RemoteAddr) // the factor is not named here, see STEP 8
+		log.Warnf("session-totp: login failed remote=%s", r.RemoteAddr) // the factor is in the audit line, never in the answer
 		at.failed(r, user)                                              // nil-safe: the lock counts one attempt
+		// D10: the line says which factor failed (the answer does not). It goes before the ceiling counts, so that the
+		// attempt that tips it is written before auth.totp.locked.
+		sa.auditLoginFailure(user, pass, code, src, credsOK, enrolled, sixDigits, f)
 		if credsOK && enrolled && sa.guard != nil {
 			// password right, code wrong: the one ceiling counter, whatever the source. In bootstrap there is no code
 			// to guess, so a login there is a failure of the lock and nothing else.
 			sa.guard.ceilingFail()
 		}
-		// STEP 8 (D10): auth.session.login.fail (password) or auth.totp.fail (code, with the reason) goes here.
 		h.Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		body := adminLoginFailedBody
@@ -349,12 +353,29 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
 		return
 	}
-	at.succeeded() // only a full login clears the entry (D8 rule 1)
+	// D10: the lines of a login are written before the session is handed out. With --admin-audit.required a line that
+	// cannot be written refuses the login: the session is taken back, no cookie is set, and the lock is not cleared.
+	secrets := auditSecrets(code, pass)
+	auditErr := error(nil)
+	factor := "totp"
 	if f.recovery {
-		// STEP 8 (D10): auth.recovery.used (how many remain) goes here.
-		sa.say(recoveryUsedNotice(src, f.remaining))
+		factor = "recovery"
+		auditErr = sa.auditRecoveryUsed(user, src, "to log in", f.remaining, secrets)
+		sa.say(recoveryUsedNotice(src, f.remaining)) // the code is spent whatever the trail says: the owner is told
 	}
-	// STEP 8 (D10): auth.session.login.ok (detail: totp) goes here; with --admin-audit.required a failed write refuses the login.
+	if err := recordTOTPLine(sessionActor(user), auditActSessionLoginOK, user, src, true, "login accepted, second factor: "+factor, secrets); err != nil && auditErr == nil {
+		auditErr = err
+	}
+	if auditErr != nil && auditRequired() {
+		sa.sessions.revoke(token)
+		body := adminAuditRequiredLoginBody
+		if f.recovery {
+			body = adminAuditRecoverySpentNote + body
+		}
+		writeSessionText(w, http.StatusInternalServerError, body)
+		return
+	}
+	at.succeeded() // only a full login clears the entry (D8 rule 1)
 	http.SetCookie(w, adminSessionCookie(sa.base, token, sa.allowInsecureHTTP))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -365,7 +386,7 @@ func (sa *sessionAuth) refuseCeiling(w http.ResponseWriter, wait time.Duration) 
 	if secs < 1 {
 		secs = 1
 	}
-	// STEP 8 (D10): nothing is recorded per refused request here; the stop itself is auth.totp.locked.
+	// D10: nothing is recorded per refused request here; the stop itself is auth.totp.locked (authguard.go).
 	h := w.Header()
 	h.Set("Retry-After", strconv.Itoa(secs))
 	h.Set("Content-Type", "text/plain; charset=utf-8")
@@ -381,7 +402,8 @@ func (sa *sessionAuth) logout(w http.ResponseWriter, r *http.Request, token stri
 		return
 	}
 	sa.sessions.revoke(token)
-	// STEP 8 (D10): auth.session.logout goes here.
+	who, _ := authWhoFrom(r)
+	_ = recordTOTPLine(sessionActor(who.User), auditActSessionLogout, who.User, sessionSource(r, sa.cfg.trustProxy), true, "session ended by the user", nil)
 	w.Header().Set("Cache-Control", "no-store")
 	http.SetCookie(w, adminSessionCookie(sa.base, "", sa.allowInsecureHTTP))
 	w.WriteHeader(http.StatusNoContent)
