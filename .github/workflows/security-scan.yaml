@@ -2,7 +2,8 @@ name: Security scan (SBOM, CVE, dependencies)
 
 # Tracks the components that ship in the two images (see COMPONENTS.md):
 #   sbom      builds both images (linux/amd64, local only, nothing is pushed) and writes SPDX-JSON SBOMs
-#   scan      Trivy CVE scan of both images (OS packages and Go binary)
+#   scan      Trivy CVE scan of both images (OS packages and Go binary), and for ovpn-admin the seccomp write check
+#             (scripts/seccomp-write-check.sh: users.db writes and the password re-hash under Docker's default profile)
 #   go-vuln   govulncheck on the Go module graph (reachable vulnerabilities only)
 #   npm-audit npm audit on the production dependencies of the frontend
 # The four jobs are independent: one failing job does not stop or hide the others.
@@ -146,6 +147,16 @@ jobs:
         with:
           sarif_file: trivy-${{ matrix.image }}.sarif
           category: trivy-${{ matrix.image }}
+
+      # A write to users.db must work under Docker's default seccomp profile (the rehash spool silently failed to drain on a
+      # host whose libseccomp did not allow pwritev2). Builds the image itself (layers are cached by the build step above),
+      # runs three containers with --security-opt seccomp=..., never unconfined, never with added capabilities. It always gates,
+      # also on pull requests: a regression here is not a CVE finding. Exit 2 (host cannot run containers) fails the step too.
+      # Last step on purpose, with always(): a CVE finding at the Trivy gate must not hide this check, and a failure here must
+      # not hide the SARIF upload above.
+      - name: Seccomp write check (users.db writes and rehash under the default profile)
+        if: ${{ always() && matrix.image == 'ovpn-admin' }}
+        run: sh scripts/seccomp-write-check.sh
 
   go-vuln:
     name: govulncheck
