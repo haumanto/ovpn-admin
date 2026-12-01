@@ -7,7 +7,10 @@ ARG ALPINE_VERSION=3.24
 # and falls back to zig if it keeps failing. Same source and Go flags: only the C toolchain differs. The zig path adds
 # "-s" to the external linker (zig ld does not strip on its own, the binary would be 14 MB instead of 6 MB) and
 # "-fno-sanitize=undefined" (zig cc enables UBSan traps by default, gcc does not).
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS openvpn-user-builder
+# PINNED to Alpine 3.23 (musl 1.2.5): do not let this float back to "golang:1.26-alpine". musl 1.2.6 (Alpine 3.24) makes the
+# static binary call pwritev2(RWF_NOAPPEND), which old libseccomp allowlists (e.g. CentOS 7, libseccomp 2.3.1) reject with EPERM,
+# so password rehash fails with "disk I/O error: operation not permitted". The native amd64 link takes its libc from this image.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.23 AS openvpn-user-builder
 ARG BUILDARCH
 ARG TARGETARCH
 RUN apk add --no-cache gcc musl-dev
