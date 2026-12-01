@@ -74,8 +74,16 @@ and the capability reporting `ok`:
 - both probes ran in the **same** session (`Initialization Sequence Completed` once, no reconnect), and the denied destination was proven alive
   by fetching it from the VPN server itself, so the block is the rule and not a dead target.
 
-The rows this run covered are `tcp6` outer with IPv4 payloads. `udp`, `udp6`, outer IPv6 and IPv6 payload chains were **not** run this way.
-Evidence: `v021-compose-e2e/RESULT.md` and `ADDENDUM-TRAFFIC.md`.
+IPv4 payloads on a `tcp6` listener are proven that way. A later run extended it to **IPv6 payloads**, on both a `tcp6` and a
+`udp` listener, each on one DCO session with the denied fixture proven alive from the server:
+
+- `tcp6`: allowed IPv6 destination answered, `OVPN_ACL_OUT6` RETURN moved `0 -> 7` packets / `619` bytes; the denied IPv6
+  destination timed out, DROP moved `0 -> 4` packets / `320` bytes.
+- `udp`: same pair, RETURN `0 -> 6` packets / `547` bytes, DROP `0 -> 4` packets / `320` bytes.
+
+So the allow list is proven on the **IPv4 and IPv6 payloads** and on **`tcp6` and `udp` listeners**. It is **not** proven for
+`tcp`/`tcp4`, `udp4`/`udp6` listeners, IPv6 outer connections, IPv4 payloads on `udp`, or published host-port traffic.
+Evidence: `v021-compose-e2e/RESULT.md`, `ADDENDUM-TRAFFIC.md`, and `v021-gaps-redcap/RESULT.md`.
 
 ### Version and documents
 
@@ -97,7 +105,10 @@ Full steps: [UPGRADING.md](UPGRADING.md#v020--v021).
 
 ## Known limitations
 
-- **The binding measurement is narrow:** one host, one image, compose shape, UDP and TCP, IPv4 and IPv6. See above.
+- **The measurement is narrow in the ways listed above:** one host, one kernel, one set of shipped images, IPv4 and IPv6 payloads on a
+  `tcp6` and a `udp` listener, and not `tcp`/`tcp4`, `udp4`/`udp6`, IPv6 outer connections, or published host-port traffic. No transport
+  beyond those should be assumed. Two sessions of one user on one fixed address cannot be measured at all: the kernel refuses the second
+  session before any packet exists.
 - **Kubernetes is no longer supported at all.** The chart is gone, so nothing is measured or maintained there. A cluster deployment of any
   earlier version is on its own from v0.2.1 on.
 - **`duplicate-cn` with two sessions of one user is not measured** on the kernel path (the second session is refused, `Address in use`).
