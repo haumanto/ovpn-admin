@@ -1,8 +1,7 @@
 # ovpn-admin v0.2.1 release notes
 
-**Status: release candidate, not published.** Local branch `wt/v021-remove-dco-refusal` on top of the `v0.2.0` tag (`acbedb3`). Nothing here is
-tagged, pushed or released; the owner merges and releases. This is a small release: **one behaviour change in the rule script**, a version
-bump, and the documents that said the opposite.
+**Status: ready to publish.** Tag `v0.2.1` from `master`, on top of the `v0.2.0` tag (`acbedb3`). This is a small release: **one behaviour change in the rule script**, a
+version bump, the removal of the Helm chart, and the documents that said the opposite.
 
 **Nothing in this release changes the address plan or any config file.** Upgrading is a version bump. See `UPGRADING.md`.
 
@@ -63,6 +62,20 @@ It did **not**:
   pass of SB7. The case stays open.
 - cover other kernels or architectures. One host, one kernel version.
 - leave an operator-visible log line for a dropped packet. It does not; the counters were the evidence.
+
+### The same thing proven through the product, not only by measurement
+
+`[SB8]` forged packets at the server. A second run went further and used the shipped Compose files on a fresh install, with no `disable-dco`
+and the capability reporting `ok`:
+
+- one real client connected, was given `192.168.100.192`, and its traffic went through `tun0`;
+- the **allowed** destination answered: `qa-destination-ok`, and the server's `RETURN` rule counter moved `0 -> 7` packets;
+- the **denied** destination timed out twice, and the server's `DROP` rule counter moved `0 -> 7` packets / `420` bytes;
+- both probes ran in the **same** session (`Initialization Sequence Completed` once, no reconnect), and the denied destination was proven alive
+  by fetching it from the VPN server itself, so the block is the rule and not a dead target.
+
+The rows this run covered are `tcp6` outer with IPv4 payloads. `udp`, `udp6`, outer IPv6 and IPv6 payload chains were **not** run this way.
+Evidence: `v021-compose-e2e/RESULT.md` and `ADDENDUM-TRAFFIC.md`.
 
 ### Version and documents
 
