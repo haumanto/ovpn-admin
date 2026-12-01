@@ -1,0 +1,301 @@
+package main
+
+// The login, the path list and the session gate of mode session-totp (SPEC D3, D4, D9).
+//
+// This file is the whole of the new auth chain. Mode "basic" does not touch it: main() builds the chain of
+// authguard.go (buildAuthChain) exactly as before and only mode "session-totp" builds this one. If this chain
+// is ever wrong, the way back is --admin.auth-mode=basic and a restart; nothing here changes how that mode
+// answers, and a test (TestBasicModeStillServesWithNoSessionNoCookieNoTOTP) holds it.
+//
+// A request in mode session-totp is served when it carries a valid session, or when its path is on the closed
+// list below and it meets that path's own condition. Nothing else is served.
+//
+//   - <base>ping                                       nothing (F20, unchanged)
+//   - <base>api/data/certs/download, .../ccd/download  Basic, then the sync token and transport rule of the
+//     handler itself (F16, F17, unchanged)
+//   - <base>api/sync/last/try, .../successful          Basic (F18)
+//   - the metrics path                                 Basic (F19, owner's choice O4)
+//
+// Password-only access is GET and HEAD only. On every other path a Basic header is IGNORED: it is not
+// compared, not counted in the lock, and the answer is 401 without WWW-Authenticate (so no browser pop-up).
+// Not comparing it is what stops those paths from being a password oracle.
+//
+// The residual, named in the spec and not fixed here: the password-only paths remain a way to test a
+// password without a code. They feed the same lock counter, so they give no extra guesses, but a correct
+// password there is confirmed to the caller.
+//
+// Audit lines (auth.session.login.ok, auth.session.login.fail, auth.totp.fail, auth.session.logout and the
+// refusal of the transport rule) belong to step 8 (D10). Their call sites are marked "STEP 8" below; nothing
+// is invented here to stand in for them.
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"net/http"
+	"net/netip"
+	"slices"
+	"time"
+
+	log "github.com/sirupsen/logrus"
+)
+
+// adminLoginFailedBody is the one answer to every wrong combination of user name, password and code (D3). It
+// says nothing about which of them was wrong, and a wrong user name, a wrong password, a wrong code, a
+// replayed code and a code that is not six digits all get exactly these bytes. The only addition is the
+// clock hint of D6, and that depends on the code alone.
+const (
+	adminLoginFailedBody = "Login failed. Check the user name, the password and the code.\n"
+	adminClockHintLine   = "If the code looks right, check the clock of your phone.\n"
+
+	adminLoginPath  = "api/session/login"
+	adminLogoutPath = "api/session/logout"
+
+	// adminSessionRequiredBody is the answer to a request that needs a session and has none. It has no
+	// WWW-Authenticate header: a browser must not offer its password pop-up for it.
+	adminSessionRequiredBody = `{"status":"error","message":"a login session is required"}`
+)
+
+// sessionAuthConfig is what the chain of mode session-totp is built from.
+type sessionAuthConfig struct {
+	username, password string
+	guard              *authGuard // the lock of the login; nil only in a test that does not look at it
+	cfg                authConfig
+	base               string // the base URL, with its trailing slash
+	metricsPath        string
+	sessions           *adminSessions
+	totp               *totpStore
+	allowInsecureHTTP  bool
+	now                func() time.Time
+}
+
+type sessionAuth struct {
+	sessionAuthConfig
+	app          http.Handler
+	passwordOnly http.Handler // Basic Auth, and the lock in front of it, for the paths on the list
+	listed       map[string]bool
+	cookieName   string
+	refusedSeen  adminLoginThrottle // log throttle of the 426 lines
+}
+
+// buildPanelAuthChain is main()'s one choice between the two chains. In mode basic it is buildAuthChain with the
+// arguments main() always gave it: the session table and the TOTP store are not looked at, and no session, cookie
+// or code exists. That is the way back from a broken session-totp: --admin.auth-mode=basic and a restart.
+func buildPanelAuthChain(sessionMode bool, app http.Handler, sc sessionAuthConfig) (http.Handler, error) {
+	if !sessionMode {
+		return buildAuthChain(app, sc.username, sc.password, sc.guard, sc.cfg, sc.base+"ping"), nil
+	}
+	return buildSessionAuthChain(app, sc)
+}
+
+// buildSessionAuthChain is the counterpart of buildAuthChain for mode session-totp: the source allowlist
+// (403 before anything else) outermost, then the session gate. It refuses to build without credentials: the
+// list paths compare Basic, and a chain without credentials would serve them open.
+func buildSessionAuthChain(app http.Handler, sc sessionAuthConfig) (http.Handler, error) {
+	if sc.username == "" || sc.password == "" {
+		return nil, errors.New("the session-totp chain needs --basic.username and --basic.password")
+	}
+	if sc.sessions == nil || sc.totp == nil {
+		return nil, errors.New("the session-totp chain needs the session table and the TOTP store")
+	}
+	if sc.now == nil {
+		sc.now = time.Now
+	}
+	pingPath := sc.base + "ping"
+	sa := &sessionAuth{sessionAuthConfig: sc, app: app, cookieName: adminSessionCookieName(sc.allowInsecureHTTP)}
+
+	sa.listed = map[string]bool{
+		sc.base + "api/sync/last/try":        true,
+		sc.base + "api/sync/last/successful": true,
+		sc.base + downloadCertsApiUrl:        true,
+		sc.base + downloadCcdApiUrl:          true,
+	}
+	if sc.metricsPath != "" {
+		sa.listed[sc.metricsPath] = true
+	}
+
+	basic := basicAuthMiddleware(app, sc.username, sc.password, pingPath)
+	if sc.guard != nil {
+		sa.passwordOnly = sc.guard.middleware(keepLockOnBasicSuccess(basic), sc.cfg.trustProxy, sc.cfg.allow, pingPath)
+	} else {
+		sa.passwordOnly = basic
+	}
+	return adminAllowlistMiddleware(sa, sc.cfg.allow, sc.cfg.trustProxy), nil
+}
+
+// keepLockOnBasicSuccess marks the lock attempt of a request so that a correct Basic comparison does not clear
+// the entry (SPEC D8 rule 1): only a full login, password and code, clears it.
+func keepLockOnBasicSuccess(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if at := authAttemptFrom(r); at != nil {
+			marked := *at
+			marked.keepOnSuccess = true
+			r = r.WithContext(context.WithValue(r.Context(), authAttemptKey{}, &marked))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// passwordOnlyPath: the path is on the closed list and the method is GET or HEAD.
+func (sa *sessionAuth) passwordOnlyPath(r *http.Request) bool {
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) && sa.listed[r.URL.Path]
+}
+
+// transportOK is rule D9 for this request, or true when --admin.allow-insecure-http turned the rule off.
+func (sa *sessionAuth) transportOK(r *http.Request) bool {
+	return sa.allowInsecureHTTP || requestSecure(r, sa.cfg.trustProxy)
+}
+
+func (sa *sessionAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if path == sa.base+"ping" {
+		sa.app.ServeHTTP(w, r) // F20: no credentials, any method, as before
+		return
+	}
+	if path == sa.base+adminLoginPath {
+		sa.login(w, r)
+		return
+	}
+
+	cookies := sessionCookieValues(r, sa.cookieName)
+	onList := sa.passwordOnlyPath(r)
+
+	// Login, enrollment and every request that presents a session cookie must be secure; so must everything
+	// that needs a session, because a request without a cookie is on its way to log in. Only the password-only
+	// list keeps today's transport behaviour (the sync has its own rule, F16). Nothing is compared first.
+	if (len(cookies) > 0 || !onList) && !sa.transportOK(r) {
+		sa.refuseTransport(w, r)
+		return
+	}
+
+	for _, c := range cookies {
+		if s, ok := sa.sessions.lookup(c); ok {
+			r = withAuthWho(r, authKindSession, s.user)
+			if path == sa.base+adminLogoutPath {
+				sa.logout(w, r, c)
+				return
+			}
+			sa.app.ServeHTTP(w, r)
+			return
+		}
+	}
+
+	if onList {
+		sa.passwordOnly.ServeHTTP(w, r)
+		return
+	}
+	// No session and not on the list. The Authorization header, if any, was not read.
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(adminSessionRequiredBody))
+}
+
+// refuseTransport answers 426. The refusal is logged once per source per window (the audit line is step 8).
+func (sa *sessionAuth) refuseTransport(w http.ResponseWriter, r *http.Request) {
+	src := sessionSource(r, sa.cfg.trustProxy)
+	if rec, _ := sa.refusedSeen.shouldRecordFail(src, sa.now()); rec {
+		log.Warnf("session-totp: plain HTTP refused with 426 remote=%s method=%s path=%s", r.RemoteAddr, r.Method, truncateRunes(r.URL.Path, 80))
+	}
+	// STEP 8 (D10): the one audit line of a transport refusal goes here.
+	h := w.Header()
+	h.Set("Upgrade", "TLS/1.2, HTTP/1.1")
+	h.Set("Connection", "Upgrade")
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUpgradeRequired)
+	_, _ = w.Write([]byte(adminPlainHTTPRefusal + "\n"))
+}
+
+// allowlisted: the source is inside --admin.allow-cidr. Such a source is trusted: never locked, never counted (F7).
+func (sa *sessionAuth) allowlisted(r *http.Request) bool {
+	addr, ok := clientAddr(r, sa.cfg.trustProxy)
+	return ok && slices.ContainsFunc(sa.cfg.allow, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
+// credentialsMatch compares both the user name and the password, always both, in constant time, hashed first so
+// that the length of the configured secrets does not leak (the comparison basicAuthMiddleware makes).
+func (sa *sessionAuth) credentialsMatch(user, pass string) bool {
+	wantUser, wantPass := sha256.Sum256([]byte(sa.username)), sha256.Sum256([]byte(sa.password))
+	gotUser, gotPass := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(pass))
+	return subtle.ConstantTimeCompare(gotUser[:], wantUser[:])&subtle.ConstantTimeCompare(gotPass[:], wantPass[:]) == 1
+}
+
+// login is POST <base>api/session/login with the form fields username, password and code, in ONE request (D3).
+// There is no "password accepted, waiting for the code" state: nothing half-authenticated exists. Both factors
+// are evaluated whatever the first one gave, so the answer time does not tell either. One request is one
+// attempt in the lock, whichever factor was wrong, and every wrong combination gets the same 401 text.
+//
+// Order: the transport rule (426, nothing compared), the same-origin check (403), the lock (429, before
+// anything is compared), then the comparison.
+func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
+	if !sa.transportOK(r) {
+		sa.refuseTransport(w, r)
+		return
+	}
+	if !requireSameOriginPost(w, r) {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	user, pass, code := r.PostFormValue("username"), r.PostFormValue("password"), r.PostFormValue("code")
+
+	src := sessionSource(r, sa.cfg.trustProxy)
+	var at *authAttempt
+	if sa.guard != nil && !sa.allowlisted(r) {
+		key := lockKey(src, user)
+		if locked, wait := sa.guard.check(key); locked {
+			sa.guard.refuseLocked(w, user, src, wait)
+			return
+		}
+		at = &authAttempt{g: sa.guard, key: key, src: src}
+	}
+
+	// both factors, always
+	credsOK := sa.credentialsMatch(user, pass)
+	res := sa.totp.check(code, sa.now())
+	if res.PersistErr != nil {
+		log.Errorf("session-totp: the accepted code could not be stored, logins keep working and a restart waits for the next code: %v", res.PersistErr)
+	}
+
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	if !credsOK || !res.OK {
+		log.Warnf("session-totp: login failed remote=%s", r.RemoteAddr) // the factor is not named here, see STEP 8
+		at.failed(r, user)                                              // nil-safe: the lock counts one attempt
+		// STEP 8 (D10): auth.session.login.fail (password) or auth.totp.fail (code, with the reason) goes here.
+		h.Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		body := adminLoginFailedBody
+		if res.ClockHint() {
+			body += adminClockHintLine
+		}
+		_, _ = w.Write([]byte(body))
+		return
+	}
+
+	token, err := sa.sessions.create(user, src)
+	if err != nil {
+		log.Errorf("session-totp: no session could be made: %v", err)
+		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
+		return
+	}
+	at.succeeded() // only a full login clears the entry (D8 rule 1)
+	// STEP 8 (D10): auth.session.login.ok (detail: totp) goes here; with --admin-audit.required a failed write refuses the login.
+	http.SetCookie(w, adminSessionCookie(sa.base, token, sa.allowInsecureHTTP))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// logout is POST <base>api/session/logout of a request that already carries a valid session: it deletes the
+// session on the server and clears the cookie.
+func (sa *sessionAuth) logout(w http.ResponseWriter, r *http.Request, token string) {
+	if !requireSameOriginPost(w, r) {
+		return
+	}
+	sa.sessions.revoke(token)
+	// STEP 8 (D10): auth.session.logout goes here.
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, adminSessionCookie(sa.base, "", sa.allowInsecureHTTP))
+	w.WriteHeader(http.StatusNoContent)
+}

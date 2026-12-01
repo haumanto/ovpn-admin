@@ -87,8 +87,13 @@ server {
         proxy_http_version 1.1;
 
         # keep the Host header the client sent (including a non-default port), and tell the
-        # backend how the client reached nginx. ovpn-admin ignores X-Forwarded-For; do not add
-        # a trust relationship to it.
+        # backend how the client reached nginx. With --admin.trust-proxy (OVPN_ADMIN_TRUST_PROXY)
+        # ovpn-admin READS these two headers: the last X-Forwarded-For value is the client address
+        # for the allowlist and the login lock, and in --admin.auth-mode=session-totp the request
+        # counts as secure only when the last X-Forwarded-Proto value is https. Without
+        # --admin.trust-proxy it ignores both. That is why the two lines below SET the headers
+        # (they replace whatever the client sent) and why the panel must not be reachable around
+        # nginx while --admin.trust-proxy is on: a client could then send both headers itself.
         proxy_set_header Host              $http_host;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $remote_addr;

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -141,8 +140,8 @@ func TestAdminAuthModeSessionTOTPWithoutCredentialsRefuses(t *testing.T) {
 			t.Errorf("%q does not name %s", err, want)
 		}
 	}
-	if errors.Is(err, errAdminSessionNotServed) {
-		t.Error("the refusal is the not-served gate, not the credentials sentence")
+	if strings.Contains(err.Error(), "not served by this build") {
+		t.Error("the refusal is the retired not-served gate, not the credentials sentence")
 	}
 	// the advice of the basic mode would mislead here: it must not point at --insecure-no-auth
 	if strings.Contains(err.Error(), "pass --insecure-no-auth") {
@@ -161,8 +160,8 @@ func TestAdminAuthModeSessionTOTPWithInsecureNoAuthRefuses(t *testing.T) {
 				t.Errorf("%q does not name %s", err, want)
 			}
 		}
-		if errors.Is(err, errAdminSessionNotServed) {
-			t.Error("the refusal is the not-served gate")
+		if strings.Contains(err.Error(), "not served by this build") {
+			t.Error("the refusal is the retired not-served gate")
 		}
 	}
 }
@@ -176,15 +175,13 @@ func TestAdminAuthModeSessionTOTPRefusesNonPositiveLimits(t *testing.T) {
 	}
 }
 
-// The gate of 5a: a valid session-totp configuration passes every refusal and then stops at the one gate that 5b
-// replaces. This test is the one 5b edits when it removes the gate.
-func TestAdminAuthModeSessionTOTPValidConfigStopsAtTheGate(t *testing.T) {
-	err := adminModeCheck("session-totp", "u", "p", false, adminSessionIdleDefault, adminSessionMaxDefault, true)
-	if !errors.Is(err, errAdminSessionNotServed) {
-		t.Fatalf("a valid session-totp configuration: %v, want the not-served gate", err)
-	}
-	if !strings.Contains(err.Error(), "--admin.auth-mode=basic") {
-		t.Errorf("the gate does not name the way back: %q", err)
+// 5b replaced the gate of 5a: a valid session-totp configuration passes every refusal and the mode serves. This is
+// the test 5a marked as the one 5b edits; it keeps its place and now asserts the opposite of what it asserted.
+func TestAdminAuthModeSessionTOTPValidConfigIsAccepted(t *testing.T) {
+	for _, allowHTTP := range []bool{false, true} {
+		if err := adminModeCheck("session-totp", "u", "p", false, adminSessionIdleDefault, adminSessionMaxDefault, allowHTTP); err != nil {
+			t.Errorf("a valid session-totp configuration (allow-insecure-http=%v) is refused: %v", allowHTTP, err)
+		}
 	}
 }
 

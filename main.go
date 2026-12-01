@@ -639,6 +639,26 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// D1, D13: mode session-totp. The state directory must be writable before anything starts, and the store is
+	// opened here: a missing or damaged state file is a store that is not enrolled, which accepts no code at all.
+	adminSessionMode = adminAuthMode == adminAuthModeSessionTOTP
+	var totpSecondFactor *totpStore
+	if adminSessionMode {
+		if err := checkTOTPStateDir(authStateDirFromFlags()); err != nil {
+			log.Fatal(err)
+		}
+		store, rep, err := openTOTPStore(authStateDirFromFlags(), time.Now())
+		if err != nil {
+			log.Fatal(err)
+		}
+		if rep.Notice != "" {
+			log.Warn(rep.Notice)
+		}
+		if !store.Enrolled() {
+			log.Warn("session-totp: no TOTP secret is enrolled, so no login can succeed and the panel is closed (only its password-only paths answer); the way back is --admin.auth-mode=basic and a restart")
+		}
+		totpSecondFactor = store
+	}
 	if *basicUsername == "" && *basicPassword == "" {
 		log.Warn("--insecure-no-auth is set: the panel has no authentication and is open to everyone who can reach it")
 	}
@@ -814,12 +834,32 @@ func main() {
 		}
 		guard.flush() // proves now that the state can be written; a failure is logged, the counters then live in memory only
 	}
-	handler := securityHeadersMiddleware(
-		buildAuthChain(auditRequiredMiddleware(http.DefaultServeMux), *basicUsername, *basicPassword, guard, authCfg, *listenBaseUrl+"ping"),
-		*listenBaseUrl+"api/")
-	if *basicUsername != "" {
+	var authChain http.Handler
+	{
+		// mode basic builds the chain of authguard.go, unchanged; mode session-totp builds the chain of adminlogin.go
+		var err error
+		authChain, err = buildPanelAuthChain(adminSessionMode, auditRequiredMiddleware(http.DefaultServeMux), sessionAuthConfig{
+			username: *basicUsername, password: *basicPassword, guard: guard, cfg: authCfg,
+			base: *listenBaseUrl, metricsPath: *metricsPath,
+			sessions:          newAdminSessions(adminSessionIdle, adminSessionMax, time.Now),
+			totp:              totpSecondFactor,
+			allowInsecureHTTP: adminAllowInsecureHTTP,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+	if adminSessionMode {
+		if warn, line := adminTransportLine(authCfg.trustProxy, adminAllowInsecureHTTP); warn {
+			log.Warn(line)
+		} else {
+			log.Info(line)
+		}
+		log.Info("session-totp is enabled: a login session (password and code) is needed everywhere except /ping and the password-only paths (sync archives, sync timestamps, metrics: HTTP Basic Auth, GET and HEAD)")
+	} else if *basicUsername != "" {
 		log.Info("HTTP Basic Auth is enabled")
 	}
+	handler := securityHeadersMiddleware(authChain, *listenBaseUrl+"api/")
 	// a stop by SIGTERM/SIGINT closes the audit trail first (its final checkpoint), see serveUntilStopped
 	log.Fatal(serveUntilStopped(listenAddress(*listenHost, *listenPort), handler))
 }

@@ -619,6 +619,10 @@ type authAttempt struct {
 	g   *authGuard
 	key string
 	src string
+	// keepOnSuccess: a correct comparison does not clear the entry. Mode session-totp sets it on the
+	// password-only paths (SPEC D8 rule 1): a correct Basic request there is not a full login, and must not
+	// reset the counter of someone who is guessing codes. Always false in mode basic.
+	keepOnSuccess bool
 }
 
 func authAttemptFrom(r *http.Request) *authAttempt {
@@ -642,7 +646,7 @@ func (at *authAttempt) failed(r *http.Request, user string) {
 }
 
 func (at *authAttempt) succeeded() {
-	if at != nil {
+	if at != nil && !at.keepOnSuccess {
 		at.g.succeeded(at.key)
 	}
 }
@@ -665,20 +669,26 @@ func (g *authGuard) middleware(next http.Handler, trustProxy bool, allow []netip
 		user, _, _ := r.BasicAuth()
 		key := lockKey(src, user)
 		if locked, wait := g.check(key); locked {
-			secs := int((wait + time.Second - 1) / time.Second)
-			if secs < 1 {
-				secs = 1
-			}
-			recordAuthRefusal(&g.lockedSeen, auditActLoginLocked, user, src,
-				fmt.Sprintf("request refused, source is locked for another %ds", secs))
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusTooManyRequests)
-			fmt.Fprintf(w, "Too many failed logins for this account from this address. Try again in %s.\n", waitText(secs))
+			g.refuseLocked(w, user, src, wait)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authAttemptKey{}, &authAttempt{g: g, key: key, src: src})))
 	})
+}
+
+// refuseLocked is the 429 of a locked (source, account) pair: the audit line (once per source per window),
+// Retry-After and the sentence. The Basic Auth middleware and the login form of session-totp share it.
+func (g *authGuard) refuseLocked(w http.ResponseWriter, user, src string, wait time.Duration) {
+	secs := int((wait + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	recordAuthRefusal(&g.lockedSeen, auditActLoginLocked, user, src,
+		fmt.Sprintf("request refused, source is locked for another %ds", secs))
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusTooManyRequests)
+	fmt.Fprintf(w, "Too many failed logins for this account from this address. Try again in %s.\n", waitText(secs))
 }
 
 // waitText says how long a lock lasts, rounded up to whole minutes and carried into the hours, so that the

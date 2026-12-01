@@ -11,7 +11,7 @@ import (
 // D1 of the v0.3.0 TOTP work: one switch, two modes, default unchanged.
 //
 //   - --admin.auth-mode basic (default): the panel answers exactly as it did before this file existed.
-//   - --admin.auth-mode session-totp: the second factor for the operator's panel login. Not served yet (step 5b).
+//   - --admin.auth-mode session-totp: the second factor for the operator's panel login (adminsession.go, adminlogin.go).
 //
 // The other three settings belong to session-totp (D2, D9). They are declared here so that setting one of them in
 // `basic` mode is a refusal at start rather than a silent no-op. validateAdminAuthMode is the one refusal function;
@@ -36,20 +36,10 @@ var (
 )
 
 func init() {
-	kingpin.Flag("admin.auth-mode", "how the operator logs in to the panel: basic (HTTP Basic Auth, as before) or session-totp (password plus a TOTP code, then a session; not served yet, the panel refuses to start in it) (default basic)").Default(adminAuthModeBasic).Envar("OVPN_ADMIN_AUTH_MODE").StringVar(&adminAuthMode)
+	kingpin.Flag("admin.auth-mode", "how the operator logs in to the panel: basic (HTTP Basic Auth, as before) or session-totp (password plus a TOTP code, then a login session; the way back is basic and a restart) (default basic)").Default(adminAuthModeBasic).Envar("OVPN_ADMIN_AUTH_MODE").StringVar(&adminAuthMode)
 	kingpin.Flag("admin.session-idle", "session-totp only: a session with no request for this long ends (default 30m). Refused at start with --admin.auth-mode=basic when changed").Default(adminSessionIdleDefault.String()).Envar("OVPN_ADMIN_SESSION_IDLE").DurationVar(&adminSessionIdle)
 	kingpin.Flag("admin.session-max", "session-totp only: a session ends this long after the login, however busy it is (default 12h). Refused at start with --admin.auth-mode=basic when changed").Default(adminSessionMaxDefault.String()).Envar("OVPN_ADMIN_SESSION_MAX").DurationVar(&adminSessionMax)
 	kingpin.Flag("admin.allow-insecure-http", "session-totp only: accept the login and the session cookie over plain HTTP from a non-loopback address, for a lab (default false). Refused at start with --admin.auth-mode=basic when set").Default("false").Envar("OVPN_ADMIN_ALLOW_INSECURE_HTTP").BoolVar(&adminAllowInsecureHTTP)
-}
-
-// errAdminSessionNotServed is the gate of step 5a. In session-totp mode the panel has no session and no login page
-// yet, so a configuration that passed every refusal still must not start: it would serve the panel open or not at all.
-// Step 5b deletes adminSessionGate (and with it this error) and the mode serves.
-var errAdminSessionNotServed = errors.New("--admin.auth-mode=session-totp is not served by this build yet: the session and the login page are not in it. Remove the setting (or set --admin.auth-mode=basic) to run the panel with HTTP Basic Auth")
-
-// adminSessionGate is the single point step 5b replaces. Until then it refuses.
-func adminSessionGate() error {
-	return errAdminSessionNotServed
 }
 
 // validateAdminAuthMode refuses the configurations that make no sense. It performs no I/O and starts nothing.
@@ -90,7 +80,7 @@ func validateAdminAuthMode(mode, username, password string, insecureNoAuth bool,
 		if max <= 0 {
 			return errors.New("--admin.session-max must be longer than zero")
 		}
-		return adminSessionGate()
+		return nil
 	}
 	return fmt.Errorf("--admin.auth-mode=%q is not a mode: the two values are %q (HTTP Basic Auth, the default) and %q (password plus TOTP code, then a session)",
 		mode, adminAuthModeBasic, adminAuthModeSessionTOTP)
