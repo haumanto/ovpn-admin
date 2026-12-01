@@ -4,7 +4,8 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
-* [v0.1.13 → v0.2.0](#v0113--v020) (this release)
+* [v0.2.0 → v0.2.1](#v020--v021) (this release)
+* [v0.1.13 → v0.2.0](#v0113--v020)
 * [v0.1.12 → v0.1.13](#v0112--v0113)
 * [v0.1.0 → v0.1.1](#v010--v011)
 * [v0.1.1 → v0.1.2](#v011--v012)
@@ -21,6 +22,51 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments: see `charts/openvpn-admin/README.md`. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.2.0 → v0.2.1
+
+Status: release candidate. This release changes **no address plan and no config file**. Upgrading is a **version bump**: rebuild, restart, check.
+
+What changed for you: the rule script no longer refuses the per-user allow list because the kernel data path might be active. In v0.2.0 a
+server without `disable-dco` published `acl-capability` as `unsupported: the data path is not shown to be user space: set disable-dco`, and
+no list could be saved. In v0.2.1 that clause is gone. Every other reason (`client-to-client`, topology, script-security, the connect hook,
+the ccd directory, the pool agreement, `dev tap`) still refuses as before. See [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md).
+
+1. **Nothing to check or migrate first.** There is no step 1 this time: no range split, no rewritten file. Your ccd files, PKI and
+   `openvpn.conf` are not touched.
+2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
+3. **Update the checkout** once the `v0.2.1` tag exists: `git fetch --tags && git checkout v0.2.1`.
+4. **Back up before you upgrade**, as for every release:
+   ```bash
+   mkdir -p -m 700 backups
+   tar -czf backups/pre-v0.2.1-$(date -u +%Y%m%dT%H%M%SZ).tar.gz easyrsa_master ccd_master audit_master
+   sha256sum backups/pre-v0.2.1-*.tar.gz
+   ```
+5. **Rebuild both images and start them in order.** `openvpn` changes (`setup/ovpn-acl.sh`) and `ovpn-admin` changes (the version string):
+   ```bash
+   docker compose -p openvpn-master build --pull ovpn-admin openvpn
+   docker compose -p openvpn-master up -d --no-deps openvpn
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   curl -fsS http://127.0.0.1:8080/ping
+   ```
+   Restarting the `openvpn` container drops connected VPN clients. Do this in a quiet window.
+6. **`disable-dco`: you may drop it if you only set it for the v0.2.0 refusal.** If you added `disable-dco` to your server config only so
+   that the allow list would be accepted, it is no longer needed for that. If you set it for throughput or any reason of your own, nothing
+   requires you to remove it, and a config that has it is accepted exactly as before. Removing it changes the data path of the OpenVPN
+   process (the kernel path is used where the host supports it); decide that on its own merits. The change takes effect when you restart
+   the `openvpn` container.
+7. **What the removal rests on, and what it does not.** The kernel data path was measured binding source to session on **one amd64 host,
+   one image (`openvpn:v0.1.13`), the compose shape, UDP and TCP, IPv4 and IPv6**. It was **not** measured on the Helm chart, and the
+   `duplicate-cn` case (two sessions of one user on one fixed address) could not be run: the kernel refuses the second session with
+   `Address in use`. Do not treat the allow list as proven for every combination.
+8. **Verify the rules are in force.** The watcher syncs them every 30 seconds. In the VPN container the rule script reports its verdict:
+   `acl-capability` is `ok`, or a refusal naming its reason. Run the self-test: `docker compose exec ovpn-admin /ovpn-admin --selftest`, then
+   `echo $?` (0 = no check failed).
+9. **Helm.** The chart moves to `0.2.1`/`appVersion v0.2.1`. Its `openvpn.conf` is unchanged. The chart does not need a `disable-dco` line
+   for the allow list any more. It is still not hardened to the compose level, see `charts/openvpn-admin/README.md`.
+10. **Rollback.** Check out your previous tag, rebuild both images with the commands in step 5 and start them again. No data format
+    changes, so your files stay as they are. On v0.2.0 the allow list is refused again on a server without `disable-dco`; a list already
+    saved stays in its ccd file.
 
 ## v0.1.13 → v0.2.0
 
@@ -63,7 +109,7 @@ changes nothing for a user who has no list.
    unrestricted, as before. Before you rely on it, check your data path: on a server running OpenVPN's kernel data path
    the list is **refused** with a message telling you to set `disable-dco`, because source binding on that path was never
    proven. That refusal is deliberate. Turn `disable-dco` on only if you accept the throughput change; nothing sets it
-   for you.
+   for you. (Superseded by v0.2.1: the refusal was removed, see the section above.)
 8. **Verify the rules are in force.** The watcher syncs them every 30 seconds. In the panel, a restricted user shows an
    applied change with `(access list: N entries)`. In the VPN container the rule script reports its verdict, and a
    refusal names its reason.

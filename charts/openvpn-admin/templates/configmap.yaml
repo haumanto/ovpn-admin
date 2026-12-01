@@ -305,8 +305,10 @@ data:
     # Started in the background before openvpn, which stays the foreground process (its exit status is the container's, as before). It waits for
     # the tunnel device, runs the sync, logs the verdict of the rule script, and, while the policy is still unknown (status 3 or 4), syncs again
     # as soon as a manifest file appears (polled every 5 s, at most post_retry_s seconds). THIS SYNC DOES NOT DECIDE THE CAPABILITY ON ITS OWN AUTHORITY: it reruns the same check_server as every
-    # other sync, and that check still requires the option disable-dco (or a device named in the dev option that has tun_flags). This chart sets
-    # neither (D11), so acl-capability stays "unsupported" and access lists stay refused; the log line below prints what the script decided.
+    # other sync. Since v0.2.1 that check no longer asks for disable-dco or for a tun device: the kernel-path refusal was removed (SB8 measured the kernel
+    # path binding source to session on one amd64 host, one image, compose shape; it did not run this chart). Every other reason still refuses
+    # (topology, script-security, the connect hook, the ccd directory, the pool agreement, dev tap, client-to-client), so acl-capability is "unsupported"
+    # for those and only those; the log line below prints what the script decided.
     (
       set +x
       tun_wait_s=120

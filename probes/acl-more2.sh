@@ -42,14 +42,13 @@ for s in 2 3 4; do
   [ "$(ls "$OVPN_ACL_DIR/gen" | wc -l)" = 2 ] && [ "$(sha256sum <"$OVPN_ACL_DIR/gen/$(readyfield gen)/index" | cut -d' ' -f1)" = "$(readyfield index)" ]; verdict "S33 publication $s" $?
 done
 
-echo; echo "######## S28: configurations the rule script cannot enforce: restricted users become broken, the others connect"
-for variant in client-to-client dev-tap other-ccd no-disable-dco; do
+echo; echo "######## S28: configurations the rule script cannot enforce: restricted users become broken, the others connect (the data-path variant was removed in v0.2.1: see below)"
+for variant in client-to-client dev-tap other-ccd; do
   scenario rules4
   case "$variant" in
     client-to-client) echo "client-to-client" >>"$OVPN_ACL_CONF" ;;
     dev-tap) sed -i 's/^tun0$/tap0/' "$OVPN_ACL_DIR/launch" ;;
     other-ccd) sed -i "s#^$OVPN_ACL_CCD\$#/etc/other-ccd#" "$OVPN_ACL_DIR/launch" ;;
-    no-disable-dco) sed -i '/^disable-dco$/d' "$OVPN_ACL_CONF" ;;
   esac
   sh "$ACL" sync --boot >/tmp/s28.out 2>/tmp/s28.err; rc=$?
   echo "    [$variant] exit=$rc  alice=$(cls alice) carol=$(cls carol)  ready rules=$(readyfield rules)"
@@ -58,6 +57,15 @@ for variant in client-to-client dev-tap other-ccd no-disable-dco; do
   hookrun carol 172.16.100.210 ""; [ "$rc" = 0 ]; verdict "S28 $variant: the unrestricted user connects" $?
   hookrun alice 172.16.100.200 ""; [ "$rc" = 1 ]; verdict "S28 $variant: the restricted user is refused" $?
 done
+echo "    [no-disable-dco] (v0.2.1: the kernel-path refusal is gone; before v0.2.1 this variant was refused with a disable-dco reason)"
+scenario rules4
+sed -i '/^disable-dco$/d' "$OVPN_ACL_CONF"
+sh "$ACL" sync --boot >/tmp/s28.out 2>/tmp/s28.err; rc=$?
+echo "    [no-disable-dco] exit=$rc  alice=$(cls alice) carol=$(cls carol)  ready rules=$(readyfield rules)"
+echo "      acl-capability: $(head -n 1 "$OVPN_ACL_QUEUE_DIR/acl-capability" | cut -c1-200)"
+[ "$(head -n 1 "$OVPN_ACL_QUEUE_DIR/acl-capability")" = ok ]; verdict "S28 no-disable-dco: capability ok (no data-path reason)" $?
+head -n 1 "$OVPN_ACL_QUEUE_DIR/acl-capability" | grep -q 'disable-dco'; [ $? -ne 0 ]; verdict "S28 no-disable-dco: acl-capability does not mention disable-dco" $?
+[ "$(cls alice)" = r ] && [ "$(cls carol)" = u ]; verdict "S28 no-disable-dco: alice class r, carol class u" $?
 echo "    (base: with the shipped-style files the capability is ok):"
 scenario rules4; sh "$ACL" sync --boot >/dev/null 2>&1; head -n 1 "$OVPN_ACL_QUEUE_DIR/acl-capability"
 

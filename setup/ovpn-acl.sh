@@ -366,10 +366,6 @@ def check_server(opts, problems, plan, plan_err, ccd, launch_ok, have_conf):
     ccdopt = last(opts, "client-config-dir")
     if not ccdopt or os.path.normpath(ccdopt[0]) != os.path.normpath(ccd):
         reasons.append("client-config-dir is not the directory this script reads (%s)" % esc(ccd))
-    if not any(n == "disable-dco" for n, p, s in opts):
-        # SB8 proved no kernel path, so DCO must be off: the option, or a tunnel device that is a plain tun device (it has tun_flags).
-        if not (dname and "/" not in dname and os.path.exists("/sys/class/net/%s/tun_flags" % dname)):
-            reasons.append("the data path is not shown to be user space: set disable-dco")
     agree = pool_agrees(opts, plan, launch_ok)
     if plan is not None and not agree[0]:
         reasons.append("the automatic pool differs from the address plan (%s)" % agree[1])
