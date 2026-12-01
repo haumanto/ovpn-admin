@@ -393,11 +393,19 @@ func (g *authGuard) writeFileLocked() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(g.path)
+	return writeFileAtomic0600(g.path, data)
+}
+
+// writeFileAtomic0600 is the one way a state file of this panel is written: the directory is created 0700,
+// the content goes to a temporary file in the same directory (0600), is fsynced, and is renamed over the
+// target; then the directory is synced. The lock (auth-throttle.json) and the TOTP state (admin-totp.json,
+// D13) both use it, so there is no second style.
+func writeFileAtomic0600(path string, data []byte) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "."+authThrottleFileName+".tmp-*") // created 0600
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*") // created 0600
 	if err != nil {
 		return err
 	}
@@ -420,7 +428,7 @@ func (g *authGuard) writeFileLocked() error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, g.path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
