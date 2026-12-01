@@ -629,6 +629,9 @@ func main() {
 	if err := validateBasicAuthConfig(*basicUsername, *basicPassword); err != nil {
 		log.Fatal(err)
 	}
+	if err := validateAdminAuthModeFromFlags(); err != nil { // D1: before validateNoAuthConfig, whose advice is for basic mode
+		log.Fatal(err)
+	}
 	if err := validateNoAuthConfig(*basicUsername, *basicPassword, *insecureNoAuth); err != nil {
 		log.Fatal(err)
 	}

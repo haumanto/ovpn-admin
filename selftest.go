@@ -746,6 +746,11 @@ func (s *selfTest) checkPkiReadable() (string, string) {
 // credentials and sync: the settings of this process
 
 func (s *selfTest) checkCredentials() (string, string) {
+	// D1: the admin auth mode is one of the refusals; it is read here because the report has exactly 11 checks. In the
+	// default mode with the default settings validateAdminAuthMode returns nil and nothing below changes.
+	if err := validateAdminAuthModeFromFlags(); err != nil && (*basicUsername != "") == (*basicPassword != "") {
+		return selfTestFail, "the panel would refuse to start: " + err.Error()
+	}
 	user, pass := *basicUsername != "", *basicPassword != ""
 	switch {
 	case user && pass:
