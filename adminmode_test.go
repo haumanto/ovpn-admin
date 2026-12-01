@@ -185,7 +185,7 @@ func TestAdminAuthModeSessionTOTPValidConfigIsAccepted(t *testing.T) {
 	}
 }
 
-// The self-test reports a panel that would refuse to start as a FAIL line. The report keeps its 11 checks.
+// The self-test reports a panel that would refuse to start as a FAIL line. The report keeps its checks (credentials stays one of them).
 func TestAdminAuthModeSelfTestReportsTheRefusal(t *testing.T) {
 	oldMode, oldIdle, oldUser, oldPass, oldNoAuth := adminAuthMode, adminSessionIdle, *basicUsername, *basicPassword, *insecureNoAuth
 	defer func() {

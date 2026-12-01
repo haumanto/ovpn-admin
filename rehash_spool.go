@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -131,7 +133,34 @@ type rehashSpoolApplier struct {
 	run      func(ctx context.Context) (string, error) // runs "openvpn-user rehash-apply"
 	lastWarn time.Time
 	now      func() time.Time
+
+	// lastError and lastErrorAt are what the last drain that failed said and when. They are set on every failure (the
+	// warn below is throttled to one a minute, so the log alone can hide a drain that fails every five seconds) and
+	// cleared by the next drain that ends without one. --selftest reads them through LastError and writes nothing.
+	errMu       sync.Mutex
+	lastError   string
+	lastErrorAt time.Time
 }
+
+// LastError is the failure of the last drain ("" when it had none) and the time it happened.
+func (a *rehashSpoolApplier) LastError() (string, time.Time) {
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	return a.lastError, a.lastErrorAt
+}
+
+func (a *rehashSpoolApplier) setLastError(msg string) {
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	if msg == "" {
+		a.lastError, a.lastErrorAt = "", time.Time{}
+		return
+	}
+	a.lastError, a.lastErrorAt = truncateRunes(msg, 300), a.now()
+}
+
+// activeRehashApplier is the applier the panel started; nil in a process that has none (the --selftest command line).
+var activeRehashApplier atomic.Pointer[rehashSpoolApplier]
 
 func newRehashSpoolApplier() *rehashSpoolApplier {
 	return &rehashSpoolApplier{
@@ -161,12 +190,14 @@ func (a *rehashSpoolApplier) warn(format string, args ...any) {
 // drainOnce applies what is in the spool. It does nothing when the directory is empty or missing.
 func (a *rehashSpoolApplier) drainOnce() {
 	if !rehashSpoolNonEmpty(a.dir) {
+		a.setLastError("") // nothing waits, so nothing is failing
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), rehashApplyTimeout)
 	defer cancel()
 	out, err := a.run(ctx)
 	applied, dropped, other := parseRehashApplyOutput(out)
+	failure := ""
 	for _, l := range applied {
 		log.Infof("rehash applied: user=%s cost %d -> 12", l.user, l.oldCost)
 		auditRehashNotice(l.user, fmt.Sprintf("%scost %d -> 12", rehashNoticePrefix, l.oldCost))
@@ -174,12 +205,18 @@ func (a *rehashSpoolApplier) drainOnce() {
 	for _, l := range dropped {
 		log.Warnf("rehash dropped: user=%s: %s", l.user, l.dropped)
 	}
+	// A line the parser does not know is where "openvpn-user rehash-apply" reports an entry it could not store: it
+	// prints "warning: rehash not applied user=...: <sqlite error>" and still exits 0, so the lines count as a
+	// failure of the drain next to a non-zero exit.
 	for _, line := range other {
+		failure = line
 		a.warn("rehash spool: %s", line)
 	}
 	if err != nil {
+		failure = fmt.Sprintf("openvpn-user rehash-apply failed: %v", err)
 		a.warn("rehash spool: openvpn-user rehash-apply failed (the entries stay and are tried again): %v", err)
 	}
+	a.setLastError(failure)
 }
 
 // loop drains once at start, then on a ticker. It stops when ctx ends.
@@ -208,5 +245,7 @@ func (a *rehashSpoolApplier) loop(ctx context.Context, interval time.Duration, u
 // startRehashSpoolApplier is called once at start when password authentication is on.
 func startRehashSpoolApplier() {
 	uid, gid := rehashHookOwner()
-	go newRehashSpoolApplier().loop(context.Background(), rehashSpoolInterval, uid, gid)
+	a := newRehashSpoolApplier()
+	activeRehashApplier.Store(a)
+	go a.loop(context.Background(), rehashSpoolInterval, uid, gid)
 }

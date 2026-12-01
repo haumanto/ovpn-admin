@@ -39,6 +39,10 @@ const (
 	stFenceCmd4 = "iptables -C INPUT -i tun+ -p tcp --dport 8080 -j DROP"
 	stFenceCmd6 = "ip6tables -C INPUT -i tun+ -p tcp --dport 8080 -j DROP"
 	stKeyBody   = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC-PRIVATE-KEY-BODY"
+
+	// real bcrypt hashes of the password "correct horse" at cost 4 and 12 (generated once with golang.org/x/crypto/bcrypt)
+	stHash4  = "$2a$04$rbAh2GYGizuw.ueid9MYdOQZo7phsydjnM2jyhMbOLEaFi9nSQ0Gu"
+	stHash12 = "$2a$12$AM1IqK.aVwc7obr53kDsOetn8w0R8WthyPzMACN6TtJjXjM5lbY4."
 )
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -59,6 +63,7 @@ type stTools struct {
 	// sqlite3
 	sqliteCode int
 	sqliteOut  string
+	hashOut    string // what "SELECT username, password FROM users" prints
 	// versions
 	openvpnOut string
 	easyrsaOut string
@@ -70,6 +75,7 @@ func newStTools() *stTools {
 		fence4: true, fence6: true, chain4: true, jump4: true, chain6: true, jump6: true,
 		missing:    map[string]bool{},
 		sqliteOut:  "3\n",
+		hashOut:    "alice|" + stHash12 + "\nbob|" + stHash12 + "\ncarol|\n", // carol has no password: not a hash
 		openvpnOut: "OpenVPN 2.7.9 x86_64-alpine-linux-musl [SSL (OpenSSL)] [LZO] [LZ4] [EPOLL] [MH/PKTINFO] [AEAD]\nbuilt on Oct 1 2026\n",
 		easyrsaOut: "EasyRSA Version Information\nVersion:     ~VER~\nGenerated:   ~DATE~\nSSL Lib:     OpenSSL 3.5.9\nGit Commit:  ~GITHEAD~\n",
 		apkOut:     "easy-rsa-3.2.5-r0 x86_64 {easy-rsa} (GPL-2.0-only) [installed]\n",
@@ -130,6 +136,9 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 			return b.String(), 0, nil
 		}
 	case "sqlite3":
+		if strings.Contains(args[len(args)-1], "password") { // the hash read of hash_cost
+			return f.hashOut, f.sqliteCode, nil
+		}
 		return f.sqliteOut, f.sqliteCode, nil
 	case "openvpn":
 		return f.openvpnOut, 0, nil
@@ -152,6 +161,7 @@ type stFixture struct {
 	trail    string
 	tools    *stTools
 	ownerUID int
+	applier  *rehashSpoolApplier // the re-hash applier of this "panel process"; healthy until a test sets an error
 }
 
 func stWriteCert(t *testing.T, pki, name string, serial int64, notAfter time.Time, kind string) {
@@ -227,7 +237,8 @@ func newStFixture(t *testing.T) *stFixture {
 	t.Helper()
 	asAdmin(t)
 	root := t.TempDir()
-	f := &stFixture{t: t, root: root, pki: filepath.Join(root, "pki"), state: filepath.Join(root, "state"), tools: newStTools(), ownerUID: os.Getuid()}
+	f := &stFixture{t: t, root: root, pki: filepath.Join(root, "pki"), state: filepath.Join(root, "state"), tools: newStTools(), ownerUID: os.Getuid(),
+		applier: &rehashSpoolApplier{now: func() time.Time { return stNow }}}
 	f.trail = filepath.Join(f.state, "audit", "admin-audit.log")
 	for _, d := range []string{filepath.Join(f.pki, "issued"), filepath.Join(f.pki, "private"), filepath.Join(f.state, "audit")} {
 		stMust(t, os.MkdirAll(d, 0o700))
@@ -294,13 +305,14 @@ func (f *stFixture) writeTrail(n int) {
 // st is the self-test of the fixture: stub commands, the clock at stNow, no mgmt answer.
 func (f *stFixture) st() *selfTest {
 	return &selfTest{
-		now:         func() time.Time { return stNow },
-		run:         f.tools.run,
-		ownerUID:    f.ownerUID,
-		scanCerts:   scanCertsLocked,
-		mgmtVersion: func() string { return "" },
-		appVersion:  func() string { return "0.1.12" },
-		sleep:       func(time.Duration) {},
+		now:           func() time.Time { return stNow },
+		run:           f.tools.run,
+		ownerUID:      f.ownerUID,
+		scanCerts:     scanCertsLocked,
+		mgmtVersion:   func() string { return "" },
+		appVersion:    func() string { return "0.1.12" },
+		sleep:         func(time.Duration) {},
+		rehashApplier: func() *rehashSpoolApplier { return f.applier },
 	}
 }
 
@@ -346,7 +358,7 @@ func useSelfTest(t *testing.T, s *selfTest) {
 	t.Cleanup(func() { newSelfTestFor = old })
 }
 
-var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "sync", "versions", "pki_readable"}
+var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "sync", "versions", "pki_readable", "rehash_spool", "rehash_drain", "hash_cost"}
 
 // ---------------------------------------------------------------------------------------------------------------
 // the report as a whole
@@ -370,7 +382,7 @@ func TestSelfTestHealthyFixtureIsAllPass(t *testing.T) {
 	if r.Verdict != selfTestPass || selfTestExitCode(r) != 0 {
 		t.Fatalf("verdict %s, exit %d", r.Verdict, selfTestExitCode(r))
 	}
-	if pass, warn, fail := r.counts(); pass != 11 || warn != 0 || fail != 0 {
+	if pass, warn, fail := r.counts(); pass != 14 || warn != 0 || fail != 0 {
 		t.Fatalf("counts %d/%d/%d", pass, warn, fail)
 	}
 	if _, err := time.Parse(time.RFC3339, r.GeneratedAt); err != nil {
@@ -391,7 +403,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	if len(lines) != 1+11+1 {
+	if len(lines) != 1+14+1 {
 		t.Fatalf("%d lines:\n%s", len(lines), out.String())
 	}
 	if !strings.HasPrefix(lines[0], "ovpn-admin ") || !strings.Contains(lines[0], "self-test") {
@@ -404,7 +416,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 			t.Errorf("line %d is not aligned: %q", i, line)
 		}
 	}
-	if lines[len(lines)-1] != "verdict: PASS (11 PASS, 0 WARN, 0 FAIL)" {
+	if lines[len(lines)-1] != "verdict: PASS (14 PASS, 0 WARN, 0 FAIL)" {
 		t.Fatalf("verdict line: %q", lines[len(lines)-1])
 	}
 }
@@ -1207,7 +1219,7 @@ func TestSelfTestEndpointShapeAndAuth(t *testing.T) {
 		} `json:"checks"`
 	}
 	stMust(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	if body.Verdict != "PASS" || len(body.Checks) != 11 {
+	if body.Verdict != "PASS" || len(body.Checks) != 14 {
 		t.Fatalf("%+v", body)
 	}
 	if _, err := time.Parse(time.RFC3339, body.GeneratedAt); err != nil {
@@ -1282,7 +1294,7 @@ func TestSelfTestEndpointRecordsTheRunInTheTrail(t *testing.T) {
 	}
 	recs := auditActions(t, a)
 	last := recs[len(recs)-1]
-	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=11 warn=0 fail=0") {
+	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=14 warn=0 fail=0") {
 		t.Fatalf("%+v", last)
 	}
 }
@@ -1324,7 +1336,7 @@ func TestSelfTestScheduledFailSendsOneMessageAndLogsAnError(t *testing.T) {
 		t.Fatalf("%d messages: %q", len(texts), texts)
 	}
 	msg := texts[0]
-	for _, want := range []string{"self-test FAILED: 2 of 11", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
+	for _, want := range []string{"self-test FAILED: 2 of 14", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q:\n%s", want, msg)
 		}

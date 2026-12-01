@@ -23,6 +23,9 @@ package main
 //	sync             no sync token, or a token with plain HTTP refused
 //	versions         the panel, OpenVPN and easy-rsa versions
 //	pki_readable     index.txt parses, users.db opens read-only
+//	rehash_spool     the re-hash spool (users.db.rehash/) holds no entry older than selfTestSpoolMaxAge
+//	rehash_drain     the applier of that spool reports no failed drain (read from the applier, not from the log)
+//	hash_cost        no account of users.db holds a password hash below bcrypt cost 12 (sqlite3 -readonly; FAIL when it cannot be read)
 //
 // Reading the firewall needs CAP_NET_ADMIN in the container that runs the checks; without it iptables answers "Permission
 // denied" and the two firewall checks are WARN ("cannot read"), never PASS and never a false FAIL: a rule that is not
@@ -72,6 +75,10 @@ const (
 	selfTestWarnDays = 30
 	// a ban list not written for this long is WARN (a quiet box writes it only when a ban starts or ends)
 	selfTestBansStale = 30 * 24 * time.Hour
+	// a re-hash entry waits seconds for the applier (it looks every 5 s); one this old is not being drained
+	selfTestSpoolMaxAge = 5 * time.Minute
+	// the cost the re-hash brings every stored hash to (third_party/openvpn-user/src/commands.go bcryptCost)
+	selfTestHashCost = 12
 
 	selfTestAuditAction = "selftest.run"
 )
@@ -159,17 +166,20 @@ type selfTest struct {
 	mgmtVersion func() string
 	appVersion  func() string
 	sleep       func(time.Duration)
+	// rehashApplier is the applier of the re-hash spool of this process; nil, or a nil result, on the command line
+	rehashApplier func() *rehashSpoolApplier
 }
 
 // newSelfTest builds the production seams. oAdmin is nil on the command line.
 func newSelfTest(oAdmin *OvpnAdmin) *selfTest {
 	s := &selfTest{
-		now:        time.Now,
-		run:        selfTestExec,
-		ownerUID:   0,
-		audit:      adminAudit,
-		sleep:      time.Sleep,
-		appVersion: func() string { return version },
+		now:           time.Now,
+		run:           selfTestExec,
+		ownerUID:      0,
+		audit:         adminAudit,
+		sleep:         time.Sleep,
+		appVersion:    func() string { return version },
+		rehashApplier: func() *rehashSpoolApplier { return activeRehashApplier.Load() },
 	}
 	if oAdmin != nil {
 		s.scanCerts = oAdmin.scanCerts
@@ -255,6 +265,9 @@ func selfTestChecks() []selfTestEntry {
 		{"sync", (*selfTest).checkSync},
 		{"versions", (*selfTest).checkVersions},
 		{"pki_readable", (*selfTest).checkPkiReadable},
+		{"rehash_spool", (*selfTest).checkRehashSpool},
+		{"rehash_drain", (*selfTest).checkRehashDrain},
+		{"hash_cost", (*selfTest).checkHashCost},
 	}
 }
 
@@ -743,10 +756,135 @@ func (s *selfTest) checkPkiReadable() (string, string) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// rehash_spool, rehash_drain, hash_cost: the password re-hash (bcrypt cost below 12 -> 12). When the root-side applier
+// cannot store the hashes the logins leave in users.db.rehash/, every password stays at its old cost and only a
+// throttled warn in the log says so. Three views of the same fault; none of them writes, drains or cleans anything.
+
+const selfTestRehashFix = "Fix: run 'openvpn-user rehash-apply --db.path=<users.db>' in the panel container to see the error; users.db must be writable for it"
+
+func (s *selfTest) checkRehashSpool() (string, string) {
+	dir := rehashSpoolDir()
+	entries, err := os.ReadDir(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return selfTestPass, "there is no re-hash spool directory: no entry waits"
+	case err != nil:
+		return selfTestFail, fmt.Sprintf("cannot check: the re-hash spool %s cannot be read: %v", dir, pathErr(err))
+	case len(entries) == 0:
+		return selfTestPass, "the re-hash spool is empty"
+	}
+	now := s.now()
+	var oldest time.Duration
+	stale := 0
+	for _, e := range entries {
+		fi, err := e.Info()
+		if err != nil { // taken out by the applier while this ran
+			continue
+		}
+		age := now.Sub(fi.ModTime())
+		oldest = max(oldest, age)
+		if age > selfTestSpoolMaxAge {
+			stale++
+		}
+	}
+	if stale > 0 {
+		return selfTestFail, fmt.Sprintf("%d of %d re-hash entries in %s are older than %s, the oldest is %s old: the spool is not draining and those passwords stay below bcrypt cost 12. %s",
+			stale, len(entries), dir, selfTestAgo(selfTestSpoolMaxAge), selfTestAgo(oldest), selfTestRehashFix)
+	}
+	return selfTestPass, fmt.Sprintf("%d re-hash entries wait, the oldest for %s (limit %s)", len(entries), selfTestAgo(oldest), selfTestAgo(selfTestSpoolMaxAge))
+}
+
+func (s *selfTest) checkRehashDrain() (string, string) {
+	var a *rehashSpoolApplier
+	if s.rehashApplier != nil {
+		a = s.rehashApplier()
+	}
+	if a == nil {
+		if !*authByPassword {
+			return selfTestPass, "password authentication is off: there is no re-hash applier"
+		}
+		// the applier is a loop of the panel process; a command line run is another process and cannot ask it
+		return selfTestWarn, "cannot check: the re-hash applier runs in the panel process, not in this one; rehash_spool is the signal here, GET /api/selftest and the scheduled run read the applier"
+	}
+	msg, at := a.LastError()
+	if msg == "" {
+		return selfTestPass, "the last drain of the re-hash spool ended without an error"
+	}
+	return selfTestFail, fmt.Sprintf("the re-hash spool drain failed %s ago and has not succeeded since: %s. %s", selfTestAgo(s.now().Sub(at)), msg, selfTestRehashFix)
+}
+
+// selfTestHashRe is the start of a bcrypt hash: $2a$04$ is cost 4, $2a$12$ is cost 12.
+var selfTestHashRe = regexp.MustCompile(`^\$2[abxy]\$([0-9]{2})\$`)
+
+func (s *selfTest) checkHashCost() (string, string) {
+	// the same route as the users.db line of pki_readable: opened read-only, with the sqlite3 command; there is no
+	// header-only fallback here, because the header says nothing about a cost
+	db := *authDatabase
+	f, err := os.Open(db)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && !*authByPassword:
+		return selfTestPass, "users.db is absent and password authentication is off: no hash to check"
+	case errors.Is(err, fs.ErrNotExist):
+		return selfTestFail, "cannot check: users.db does not exist but password authentication is on"
+	case err != nil:
+		return selfTestFail, fmt.Sprintf("cannot check: users.db cannot be opened: %v", pathErr(err))
+	}
+	head := make([]byte, len(sqliteMagic))
+	_, rerr := io.ReadFull(f, head)
+	f.Close()
+	if rerr != nil || string(head) != sqliteMagic {
+		return selfTestFail, "cannot check: users.db is not an SQLite database"
+	}
+	out, code, qerr := s.run(context.Background(), "sqlite3", "-readonly", db, "SELECT username, password FROM users WHERE deleted = 0;")
+	switch {
+	case qerr != nil && (errors.Is(qerr, exec.ErrNotFound) || errors.Is(qerr, fs.ErrNotExist)):
+		return selfTestFail, "cannot check: the sqlite3 command is not installed, so the password hashes cannot be read"
+	case qerr != nil || code != 0:
+		return selfTestFail, fmt.Sprintf("cannot check: users.db does not open read-only: %s", firstLine(out))
+	}
+	var low, unreadable []string
+	accounts := 0
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		i := strings.LastIndex(line, "|") // a user name may hold a "|", a hash never does
+		if i < 0 {
+			continue
+		}
+		user, hash := line[:i], strings.TrimSpace(line[i+1:])
+		if hash == "" { // not a hash
+			continue
+		}
+		accounts++
+		m := selfTestHashRe.FindStringSubmatch(hash)
+		if m == nil {
+			unreadable = append(unreadable, user)
+			continue
+		}
+		if cost, _ := strconv.Atoi(m[1]); cost < selfTestHashCost {
+			low = append(low, fmt.Sprintf("%s (cost %d)", user, cost))
+		}
+	}
+	list := func(names []string) string {
+		if len(names) > 5 {
+			return strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", len(names)-5)
+		}
+		return strings.Join(names, ", ")
+	}
+	switch {
+	case len(unreadable) > 0:
+		return selfTestFail, fmt.Sprintf("cannot check %d of %d accounts: the stored value is not a bcrypt hash: %s", len(unreadable), accounts, list(unreadable))
+	case len(low) > 0:
+		return selfTestFail, fmt.Sprintf("%d of %d accounts hold a password hash below bcrypt cost %d: %s. The re-hash raises a hash at the next login; if rehash_spool or rehash_drain fail, fix that first",
+			len(low), accounts, selfTestHashCost, list(low))
+	}
+	return selfTestPass, fmt.Sprintf("all %d accounts with a password hold a hash of bcrypt cost %d or more", accounts, selfTestHashCost)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // credentials and sync: the settings of this process
 
 func (s *selfTest) checkCredentials() (string, string) {
-	// D1: the admin auth mode is one of the refusals; it is read here because the report has exactly 11 checks. In the
+	// D1: the admin auth mode is one of the refusals; it is read here because the report has exactly 14 checks. In the
 	// default mode with the default settings validateAdminAuthMode returns nil and nothing below changes.
 	if err := validateAdminAuthModeFromFlags(); err != nil && (*basicUsername != "") == (*basicPassword != "") {
 		return selfTestFail, "the panel would refuse to start: " + err.Error()
