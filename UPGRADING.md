@@ -48,20 +48,31 @@ What changed for you:
 1. **Nothing to check or migrate first.** No address plan change, no rewritten file. Your ccd files, PKI and `openvpn.conf` are not touched.
 2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
 3. **Update the checkout** once the `v0.3.0` tag exists: `git fetch --tags && git checkout v0.3.0`.
-4. **Back up before you upgrade**, as for every release:
+4. **Back up before you upgrade**, as for every release. On a running stack the data is root-owned: the `openvpn` container gives `audit_master/` to `nobody` (mode 700), and the PKI `private` directory is not readable by your user. So the backup runs with `sudo`, and the exit status decides whether it is good. The checksum is printed only if `tar` exits 0 and the archive lists the CA key and `audit_master/`. Only names are printed, never contents.
    ```bash
    mkdir -p -m 700 backups
-   tar -czf backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz easyrsa_master ccd_master audit_master
-   sha256sum backups/pre-v0.3.0-*.tar.gz
+   ARCHIVE="backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+   sudo tar -czf "$ARCHIVE" easyrsa_master ccd_master audit_master \
+     && sudo tar -tzf "$ARCHIVE" | grep -q '^easyrsa_master/pki/private/ca\.key$' \
+     && sudo tar -tzf "$ARCHIVE" | grep -q '^audit_master/' \
+     && sha256sum "$ARCHIVE"
    ```
+   If a line fails, the rest does not run and you get no checksum. A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive is root-owned; keep `backups/` at mode 700.
+
    `scripts/upgrade.sh` backs up the same three directories and **not** `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
 5. **Rebuild both images and restart them in order.** `openvpn` changes (the five fixes) and `ovpn-admin` changes (the login, the fixes):
    ```bash
    docker compose -p openvpn-master build --pull ovpn-admin openvpn
    docker compose -p openvpn-master up -d --no-deps openvpn
    docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   for i in $(seq 1 30); do
+     curl -fsS -o /dev/null http://127.0.0.1:8080/ping && break
+     sleep 2
+   done
    curl -fsS http://127.0.0.1:8080/ping
    ```
+   `up -d` returns before the panel is listening. The loop waits up to about 60 seconds. QA measured the first `/ping` after `up -d` failing with exit 56, and the same URL answering `200` after 6.69 seconds. One failure in the first seconds after `up -d` is expected and is not a failed upgrade. Only the last `curl` failing means the panel did not come up: then read `docker compose -p openvpn-master logs ovpn-admin`.
+
    **Restarting the `openvpn` container drops every connected VPN client.** Each client stays down until it reconnects. Do this in a quiet window. Start `ovpn-admin` after `openvpn`: the panel shares the network namespace of the `openvpn` container (`network_mode: service:openvpn`). `scripts/upgrade.sh` does the same ordered start, and it restarts `openvpn` too.
 
    With the default `basic` mode the panel behaves as before. Check it with your usual Basic Auth login.
@@ -76,7 +87,12 @@ What changed for you:
    - Remove `OVPN_ADMIN_SESSION_IDLE`, `OVPN_ADMIN_SESSION_MAX` and `OVPN_ADMIN_ALLOW_INSECURE_HTTP` if you changed any of them from its default (`30m`, `12h`, `false`). Then set `OVPN_ADMIN_AUTH_MODE=basic` in the compose file and run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`.
    - Log in with Basic Auth. A lock earned in `session-totp` does not carry into `basic`. A lock earned by wrong Basic passwords still holds: the `429` answer names the wait in its `Retry-After` header.
    - If you cannot wait, set `OVPN_ADMIN_ALLOW_CIDR` to your own address with `/32` (for example `203.0.113.7/32`) and recreate the panel in `basic`. A source in the list is never locked. **The list is an allow-list:** every other source then gets `403`. Empty the setting when you are back in.
-   - The second factor stays enrolled. To enrol a new phone later, stop the panel, delete `state_master/admin-totp.json` on the host (the directory is root-owned: use `sudo`), set `session-totp` again and start. The panel comes back closed and prints a new setup code. Deleting the file discards the old second factor. The login lock is kept in `auth-throttle.json`, not in that file, so the reset does not clear it. While the lock holds for your address, the enrolment request is refused with `429` and a `Retry-After` header, even with the new setup code. Wait out the `Retry-After`, or send the setup request from an address that is not locked, then use the new setup code.
+   - The second factor stays enrolled. To enrol a new phone later, stop the panel, delete `state_master/admin-totp.json` on the host (the directory is root-owned: use `sudo`), set `session-totp` again and start. The panel comes back closed and prints a new setup code. Deleting the file discards the old second factor. The login lock is kept in `auth-throttle.json`, not in that file, so the reset does not clear it. While the lock holds for your address, the enrolment request is refused with `429` and a `Retry-After` header, even with a new setup code. Waiting alone is not a recovery. A setup code lives 15 minutes, and a repeat lock lasts 1, 4 or 24 hours. So a code you got before the wait is expired when the lock lifts: the request then gets `401`. A restart is what prints a new code. Do this, in order:
+     1. Wait until the `Retry-After` has passed (up to 24 hours for a repeat lock). Do not restart the panel before that: its code would expire during the wait.
+     2. Restart the panel so it prints a new setup code: `docker compose -p openvpn-master restart ovpn-admin`. A plain `up -d` does not restart a container whose compose file has not changed.
+     3. Read the `SETUP CODE` line in `docker compose -p openvpn-master logs ovpn-admin`. Enrol with that code within 15 minutes of the restart, from the same address.
+
+     If you cannot wait, restart the panel and enrol within 15 minutes from an address that is not locked, such as another machine on another network. Use only the code that this restart printed.
    - Details: [README, Panel login with TOTP](README.md#panel-login-with-totp).
 8. **Verify.** In `session-totp`, `curl -fsS https://<panel-host>/api/session` answers the three fields `mode`, `enrolled` and `authenticated`. Use the HTTPS address your proxy serves the panel on, and add `--cacert <file>` if the host does not trust the proxy's certificate. The plain-HTTP form `http://127.0.0.1:8080/api/session` answers only when the request's TCP peer really is loopback. Under Compose the published port presents the bridge address as the peer, so that form returns `426` on the host. A `426` there does not mean the upgrade failed. Do not switch on `--admin.allow-insecure-http` to make this check pass. In `basic`, the Basic Auth login works as before. Then run the self-test, which has 14 checks:
    ```bash
