@@ -12,7 +12,9 @@ package main
 // The checks, in this order (each one independent: a failure never hides another):
 //
 //	admin_fence      iptables -C INPUT -i tun+ -p tcp --dport PANEL_PORT -j DROP (and ip6tables with IPv6 on)
-//	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on); bans.tsv readable
+//	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on), and for every active row of
+//	                 bans.tsv of that family a "-A CHAIN -s SRC -j DROP" rule, compared source by source (FAIL names the missing ones;
+//	                 a rule without a row is the ban engine's business); bans.tsv readable
 //	crl_age          nextUpdate of pki/crl.pem
 //	cert_expiry      every client certificate, the server certificate and the CA (the scan of the expiry notices)
 //	key_modes        ca.key and server.key 0600 and root-owned; index.txt not world readable (FAIL); users.db: WARN when world
@@ -49,6 +51,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -431,7 +434,59 @@ func selfTestJump(listing, chain string) (chainOK, jumpOK bool) {
 	return
 }
 
-func (s *selfTest) jailOne(bin, chain string) (string, string) {
+// selfTestDropSources returns the sources of the rules "-A chain -s SRC -j DROP" of an "iptables -S" listing, in canonical CIDR form
+// (banPrefix). It reads the one shape the ban engine writes and looks for (ovpn-ban.sh: exactly six fields): a rule with more matches
+// drops less than the ban says, and a rule of another chain is not a ban rule of this one.
+func selfTestDropSources(listing, chain string) map[string]bool {
+	found := map[string]bool{}
+	for _, line := range strings.Split(listing, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 6 || f[0] != "-A" || f[1] != chain || f[2] != "-s" || f[4] != "-j" || f[5] != "DROP" {
+			continue
+		}
+		if src, ok := banPrefix(f[3]); ok {
+			found[src] = true
+		}
+	}
+	return found
+}
+
+// selfTestActiveBans reads the active rows of bans.tsv with the parser of the panel (parseBans). An absent or unreadable file gives nil:
+// bansFile says what is wrong with the file, and a file that cannot be read is no reason to claim a rule is missing.
+func (s *selfTest) selfTestActiveBans() []banEntry {
+	path := banListPath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	active, _ := parseBans(data, s.now())
+	return active
+}
+
+// missingBanRules lists the active bans of one family (v6 or not) that have no DROP rule among the sources of the listing, named as
+// the ban list names them, once each.
+func missingBanRules(active []banEntry, v6 bool, dropped map[string]bool) (missing []string, total int) {
+	seen := map[string]bool{}
+	for _, b := range active {
+		if strings.Contains(b.IP, ":") != v6 || seen[b.IP] {
+			continue
+		}
+		seen[b.IP] = true
+		total++
+		if want, ok := banPrefix(b.IP); !ok || !dropped[want] {
+			missing = append(missing, b.IP)
+		}
+	}
+	sort.Strings(missing)
+	return missing, total
+}
+
+// jailOne checks the ban chain of one family: it exists, INPUT jumps to it, and every active ban of the family (active) has its DROP rule
+// in it. A DROP rule without a row is not looked at here: that is the ban engine's reconcile.
+func (s *selfTest) jailOne(bin, chain string, v6 bool, active []banEntry) (string, string) {
 	state, out, why := s.firewall(bin, "-S")
 	switch state {
 	case "ok":
@@ -441,6 +496,13 @@ func (s *selfTest) jailOne(bin, chain string) (string, string) {
 			return selfTestFail, fmt.Sprintf("%s: the ban chain %s does not exist: addresses are not banned", bin, chain)
 		case !jumpOK:
 			return selfTestFail, fmt.Sprintf("%s: INPUT has no jump to %s: the ban chain is never reached", bin, chain)
+		}
+		missing, total := missingBanRules(active, v6, selfTestDropSources(out, chain))
+		if len(missing) > 0 {
+			return selfTestFail, fmt.Sprintf("%s: %d of %d active ban(s) have no DROP rule in %s: %s", bin, len(missing), total, chain, selfTestList(missing))
+		}
+		if total > 0 {
+			return selfTestPass, fmt.Sprintf("%s: chain %s and its INPUT jump exist, a DROP rule for each of the %d active ban(s)", bin, chain, total)
 		}
 		return selfTestPass, fmt.Sprintf("%s: chain %s and its INPUT jump exist", bin, chain)
 	case "bad":
@@ -456,9 +518,10 @@ func (s *selfTest) checkBanJail() (string, string) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("OVPN_BAN_ENABLED")), "false") {
 		statuses, details = append(statuses, selfTestWarn), append(details, "the ban engine is switched off (OVPN_BAN_ENABLED=false): no chain is checked")
 	} else {
-		st, d := s.jailOne(*selfTestIptablesBin, "OVPN_BAN")
+		active := s.selfTestActiveBans()
+		st, d := s.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, active)
 		if selfTestIPv6() {
-			st6, d6 := s.jailOne(*selfTestIp6tablesBin, "OVPN_BAN6")
+			st6, d6 := s.jailOne(*selfTestIp6tablesBin, "OVPN_BAN6", true, active)
 			st, d = mergeFamilies(st, d, st6, d6)
 		}
 		statuses, details = append(statuses, st), append(details, d)

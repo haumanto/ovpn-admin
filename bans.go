@@ -102,6 +102,23 @@ func parseBanSource(raw string) (string, error) {
 	return ip.String(), nil
 }
 
+// banPrefix is the canonical CIDR text of a ban source, the form in which a ban list row and an "iptables -S" source field are compared.
+// It uses parseBanSource, the parser of the ban list rows, and writes an address with its host prefix: 203.0.113.7 and 203.0.113.7/32
+// are one rule, 2001:db8::7, 2001:0db8::7 and 2001:db8::7/128 are one rule, and a network keeps its own prefix (2001:db8:1:2::/64).
+func banPrefix(raw string) (string, bool) {
+	src, err := parseBanSource(raw)
+	if err != nil {
+		return "", false
+	}
+	if !strings.Contains(src, "/") {
+		if strings.Contains(src, ":") {
+			return src + "/128", true
+		}
+		return src + "/32", true
+	}
+	return src, true
+}
+
 // parseBanLine parses one row of the ban list. The reason is the last column and may be empty.
 func parseBanLine(line string) (banEntry, error) {
 	f := strings.SplitN(strings.TrimRight(line, "\r"), "\t", banFieldCount)

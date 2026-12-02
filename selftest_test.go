@@ -58,6 +58,8 @@ type stTools struct {
 	jump4   bool
 	chain6  bool
 	jump6   bool
+	drop4   []string        // sources of the "-A OVPN_BAN -s SRC -j DROP" rules the stub lists (as iptables -S prints them)
+	drop6   []string        // the same for OVPN_BAN6
 	denied  bool            // "Permission denied (you must be root)", exit 4, like iptables without CAP_NET_ADMIN
 	missing map[string]bool // binaries that are not installed
 	// sqlite3
@@ -73,6 +75,7 @@ type stTools struct {
 func newStTools() *stTools {
 	return &stTools{
 		fence4: true, fence6: true, chain4: true, jump4: true, chain6: true, jump6: true,
+		drop4:      []string{"203.0.113.9/32"}, // the one permanent ban of the fixture's bans.tsv
 		missing:    map[string]bool{},
 		sqliteOut:  "3\n",
 		hashOut:    "alice|" + stHash12 + "\nbob|" + stHash12 + "\ncarol|\n", // carol has no password: not a hash
@@ -110,9 +113,9 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 		if f.denied {
 			return name + ": Could not fetch rule set generation id: Permission denied (you must be root)\n", 4, nil
 		}
-		fence, chain, jump, cname := f.fence4, f.chain4, f.jump4, "OVPN_BAN"
+		fence, chain, jump, cname, drops := f.fence4, f.chain4, f.jump4, "OVPN_BAN", f.drop4
 		if v6 {
-			fence, chain, jump, cname = f.fence6, f.chain6, f.jump6, "OVPN_BAN6"
+			fence, chain, jump, cname, drops = f.fence6, f.chain6, f.jump6, "OVPN_BAN6", f.drop6
 		}
 		switch args[0] {
 		case "-C":
@@ -126,7 +129,13 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 			if chain {
 				b.WriteString("-N " + cname + "\n")
 			}
-			b.WriteString("-N OTHER\n-A OTHER -j " + cname + "\n-A INPUT -j " + cname + "_SPARE\n")
+			if chain {
+				for _, src := range drops {
+					b.WriteString("-A " + cname + " -s " + src + " -j DROP\n")
+				}
+			}
+			// decoys: a DROP of another chain must never count as a ban rule of this one
+			b.WriteString("-N OTHER\n-A OTHER -s 198.51.100.77/32 -j DROP\n-A OTHER -j " + cname + "\n-A INPUT -j " + cname + "_SPARE\n-A " + cname + "_SPARE -s 203.0.113.99/32 -j DROP\n")
 			if jump {
 				b.WriteString("-A INPUT -p tcp -m tcp --dport 1194 -j " + cname + "\n")
 			}
@@ -592,6 +601,293 @@ func TestSelfTestBanJail(t *testing.T) {
 		if strings.Contains(c.Detail, "203.0.113.9") {
 			t.Fatalf("an address in the detail: %s", c.Detail)
 		}
+	})
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ban_jail: the ban list against the DROP rules, source by source
+
+// stRuleSource is the source field "iptables -S" prints for a ban of src: an address carries /32 or /128, a network its prefix.
+func stRuleSource(src string) string {
+	if strings.Contains(src, "/") {
+		return src
+	}
+	if strings.Contains(src, ":") {
+		return src + "/128"
+	}
+	return src + "/32"
+}
+
+// setBans is the healthy state: bans.tsv holds one permanent ban per source and the stub firewall lists exactly one DROP rule for each,
+// in the chain of its family. A test then breaks one side.
+func (f *stFixture) setBans(sources ...string) {
+	f.t.Helper()
+	var rows strings.Builder
+	f.tools.drop4, f.tools.drop6 = nil, nil
+	for _, src := range sources {
+		fmt.Fprintf(&rows, "%s\t%d\t0\t3\tauth-failed\n", src, stNow.Unix())
+		if strings.Contains(src, ":") {
+			f.tools.drop6 = append(f.tools.drop6, stRuleSource(src))
+		} else {
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(src))
+		}
+	}
+	p := filepath.Join(f.state, "bans.tsv")
+	stMust(f.t, os.WriteFile(p, []byte(rows.String()), 0o600))
+	stMust(f.t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+}
+
+func stTenSources() []string {
+	var s []string
+	for i := 1; i <= 10; i++ {
+		s = append(s, fmt.Sprintf("203.0.113.%d", i))
+	}
+	return s
+}
+
+func TestSelfTestBanRules(t *testing.T) {
+	notIn := func(t *testing.T, c selfTestCheck, parts ...string) {
+		t.Helper()
+		for _, p := range parts {
+			if strings.Contains(c.Detail, p) {
+				t.Fatalf("detail %q must not contain %q", c.Detail, p)
+			}
+		}
+	}
+
+	// 1. the reported case: ten active rows, nine DROP rules, chain and jump intact
+	t.Run("ten rows nine rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = f.tools.drop4[:9] // the 10th rule (203.0.113.10) is gone
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestFail, "203.0.113.10", "1 of 10", "OVPN_BAN")
+		notIn(t, c, "203.0.113.9,", "203.0.113.1,")
+		if r.Verdict != selfTestFail {
+			t.Fatalf("verdict %s", r.Verdict)
+		}
+	})
+
+	// 2. control
+	t.Run("ten rows ten rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass, "10 active ban")
+		notIn(t, c, "203.0.113.")
+	})
+
+	// 3. a count match is not enough: ten rules, but one of them is another source
+	t.Run("ten rows ten rules one is another source", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4[6] = "198.51.100.7/32" // 203.0.113.7 is not dropped any more, a stranger is
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+		notIn(t, c, "198.51.100.7", "203.0.113.8")
+	})
+
+	// 4 and 5. the old verdicts survive
+	t.Run("missing jump", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.jump4 = false
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "no jump to OVPN_BAN")
+		notIn(t, c, "have no DROP rule")
+	})
+	t.Run("missing chain", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.chain4 = false
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN", "does not exist")
+		notIn(t, c, "have no DROP rule")
+	})
+
+	// 6. formatting is not a difference
+	t.Run("/32 suffix against the plain address", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7", "203.0.113.8")
+		f.tools.drop4 = []string{"203.0.113.7/32", "203.0.113.8/32"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a listing without the /32", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7", "203.0.113.8")
+		f.tools.drop4 = []string{"203.0.113.7", "203.0.113.8"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a /32 in the row against a plain rule", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7/32")
+		f.tools.drop4 = []string{"203.0.113.7"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+
+	// 7. IPv6
+	t.Run("IPv6 /128 against the plain address, and a /64 network", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7", "2001:db8:1:2::/64", "2001:db8:aa::/48")
+		if got := strings.Join(f.tools.drop6, " "); got != "2001:db8::7/128 2001:db8:1:2::/64 2001:db8:aa::/48" {
+			t.Fatalf("stub rules %q", got)
+		}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "OVPN_BAN6")
+		f.tools.drop6 = []string{"2001:db8::7", "2001:db8:1:2::/64", "2001:db8:aa::/48"} // plain, without /128
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a /64 ban is not met by the /128 of its first address", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8:1:2::/64")
+		f.tools.drop6 = []string{"2001:db8:1:2::/128"}
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN6", "2001:db8:1:2::/64")
+	})
+	t.Run("a /128 ban is not met by the /64 around it", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8:1:2::7")
+		f.tools.drop6 = []string{"2001:db8:1:2::/64"}
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN6", "2001:db8:1:2::7")
+	})
+	t.Run("an IPv6 address written in another form", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:0db8:0000:0000:0000:0000:0000:0007")
+		f.tools.drop6 = []string{"2001:db8::7/128"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("an IPv6 ban with no rule in OVPN_BAN6 names the IPv6 chain only", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop6 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "ip6tables", "OVPN_BAN6", "2001:db8::7")
+		notIn(t, c, "iptables: 1 of")
+	})
+	t.Run("a rule in the chain of the other family does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop4, f.tools.drop6 = []string{"2001:db8::7/128"}, []string{"203.0.113.9/32"}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN", "OVPN_BAN6", "203.0.113.9", "2001:db8::7")
+		if strings.Count(c.Detail, "no DROP rule") != 2 {
+			t.Fatalf("each family names its own missing source: %s", c.Detail)
+		}
+	})
+	t.Run("IPv6 off: an IPv6 row is not compared", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop6 = nil
+		setNetworks(t, "192.168.100.0/24", "")
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+
+	// 8. no substring match
+	t.Run("203.0.113.7 is not 203.0.113.70", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = []string{"203.0.113.70/32"}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+		notIn(t, c, "203.0.113.70")
+	})
+	t.Run("a DROP of another chain does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("198.51.100.77") // the decoy chain OTHER holds a DROP for exactly this address
+		f.tools.drop4 = nil
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "198.51.100.77")
+	})
+	t.Run("a DROP of the spare chain does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.99") // the stub lists a DROP for it in OVPN_BAN_SPARE
+		f.tools.drop4 = nil
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.99")
+	})
+	t.Run("a rule that is not a plain source DROP does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = []string{"203.0.113.7/32 -p tcp"} // "-s SRC -p tcp -j DROP" drops less than the ban says
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+	})
+
+	// the list is capped like the rest of the file
+	t.Run("the missing sources are capped at five", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "10 of 10", "and 5 more")
+		if n := strings.Count(c.Detail, "203.0.113."); n != 5 {
+			t.Fatalf("%d sources named: %s", n, c.Detail)
+		}
+	})
+
+	// a rule with no row is the ban engine's business
+	t.Run("a DROP rule with no row is not a failure", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = append(f.tools.drop4, "192.0.2.55/32", "192.0.2.56/32")
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("an expired row is not expected", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		p := filepath.Join(f.state, "bans.tsv")
+		expired := fmt.Sprintf("203.0.113.7\t%d\t0\t3\tauth-failed\n203.0.113.8\t%d\t%d\t1\tauth-failed\n", stNow.Unix(), stNow.Unix()-7200, stNow.Unix()-60)
+		stMust(t, os.WriteFile(p, []byte(expired), 0o600))
+		stMust(t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "1 active ban")
+	})
+	t.Run("a temporary ban that has not run out is expected", func(t *testing.T) {
+		f := newStFixture(t)
+		p := filepath.Join(f.state, "bans.tsv")
+		stMust(t, os.WriteFile(p, []byte(fmt.Sprintf("203.0.113.8\t%d\t%d\t1\tauth-failed\n", stNow.Unix()-60, stNow.Unix()+3600)), 0o600))
+		stMust(t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.8") // the stub lists only 203.0.113.9
+	})
+
+	// 9. the file states stay what they were; a missing file is not a rule-comparison FAIL
+	t.Run("no bans.tsv", func(t *testing.T) {
+		f := newStFixture(t)
+		stMust(t, os.Remove(filepath.Join(f.state, "bans.tsv")))
+		f.tools.drop4 = nil
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestWarn, "no ban has ever been written")
+		notIn(t, c, "no DROP rule")
+		if r.Verdict != selfTestPass {
+			t.Fatalf("WARN must not fail the verdict: %s", r.Verdict)
+		}
+	})
+	t.Run("bans.tsv unreadable", func(t *testing.T) {
+		f := newStFixture(t)
+		p := filepath.Join(f.state, "bans.tsv")
+		stMust(t, os.Remove(p))
+		stMust(t, os.Mkdir(p, 0o700))
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "not readable")
+		notIn(t, c, "no DROP rule")
+	})
+	t.Run("an empty bans.tsv with DROP rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans()
+		f.tools.drop4 = []string{"192.0.2.55/32"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "0 active ban")
+	})
+
+	// 10. the engine is off
+	t.Run("engine switched off", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = nil // ten rows and no rule at all: with the engine off nothing is compared
+		t.Setenv("OVPN_BAN_ENABLED", "false")
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestWarn, "OVPN_BAN_ENABLED=false")
+		notIn(t, c, "no DROP rule")
+		if f.tools.ran("iptables -S") {
+			t.Fatalf("the firewall was listed with the engine off: %v", f.tools.called())
+		}
+		if r.Verdict != selfTestPass {
+			t.Fatalf("WARN must not fail the verdict: %s", r.Verdict)
+		}
+	})
+
+	// the firewall cannot be read: the old WARN, no comparison
+	t.Run("a firewall that cannot be read", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.denied = true
+		c := expectStatus(t, f.report(), "ban_jail", selfTestWarn, "CAP_NET_ADMIN")
+		notIn(t, c, "no DROP rule")
 	})
 }
 
@@ -1554,9 +1850,12 @@ func TestSelfTestExecPathWithRealProcesses(t *testing.T) {
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("the hanging command held the run for %s", time.Since(start))
 	}
-	// the listing for ban_jail, as the real tool prints it
-	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN'`))
+	// the listing for ban_jail, as the real tool prints it: the fixture's one ban (203.0.113.9) has its DROP rule
+	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN' '-A OVPN_BAN -s 203.0.113.9/32 -j DROP'`))
 	expectStatus(t, s.Run(), "ban_jail", selfTestPass, "OVPN_BAN")
+	// the same listing without the rule of the ban: the real exec path reaches the comparison too
+	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list-norule", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN'`))
+	expectStatus(t, s.Run(), "ban_jail", selfTestFail, "no DROP rule", "203.0.113.9")
 }
 
 func TestSelfTestExecErrorsAreNotShellErrors(t *testing.T) {
