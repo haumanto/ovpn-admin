@@ -26,14 +26,24 @@ Kubernetes/Helm deployments are no longer supported: **the Helm chart was remove
 
 ## v0.2.1 → v0.3.0
 
-Status: release candidate, not tagged yet. **Nothing changes unless you ask for it.** The new login with a six-digit code is off by default. No flag is required, no config file is rewritten, and a compose file you do not edit behaves as before. See [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
+Status: release candidate, not tagged yet. Details: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
 
-**The way back, first.** If you turn the new login on and want the old one back, set `OVPN_ADMIN_AUTH_MODE=basic` (or `--admin.auth-mode=basic`) in your compose file, then run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`. A plain `restart` does not read a changed environment. That is all it takes. It is also the way back for a lost phone (step 7).
+**This upgrade is not panel-only.** Both images change: `ovpn-admin` (the login and the fixes) and `openvpn` (the five legacy-kernel fixes, see below). **Restarting the `openvpn` container drops every connected VPN tunnel.** Do it in a quiet window. Your PKI, ccd files and audit trail do not change format.
+
+**The new login is off by default.** No flag is required, no config file is rewritten, and a compose file you do not edit keeps the Basic Auth login of v0.2.1.
+
+**The way back, first.** To leave the new login, set `OVPN_ADMIN_AUTH_MODE=basic` (or `--admin.auth-mode=basic`) in your compose file. Remove `OVPN_ADMIN_SESSION_IDLE`, `OVPN_ADMIN_SESSION_MAX` and `OVPN_ADMIN_ALLOW_INSECURE_HTTP` if you set them: the panel refuses to start in `basic` while one of them is set, and the message names it. Then run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`. A plain `restart` does not read a changed environment. This command restarts only the panel, so no VPN tunnel drops. If the phone is lost, read step 7 first.
 
 What changed for you:
 
 - A new option, `--admin.auth-mode=session-totp`, for a login with the password and a six-digit code from an authenticator app. The default is `basic`, the login of v0.2.1.
 - In `session-totp` only: the enrolment page shows a QR code for the panel operator's own authenticator app, next to the secret text and the link.
+- **The five legacy-kernel fixes**, in one block. Detail in [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md#what-changed):
+  - **Password re-hash on old kernels.** The `openvpn-user` builder is pinned to `golang:1.26-alpine3.23` (musl 1.2.5) in `Dockerfile.openvpn` and `Dockerfile.ovpn-admin`. On an old libseccomp the newer musl's `pwritev2` call is refused with `EPERM`, and the re-hash failed with `disk I/O error: operation not permitted`. The operator who reported it measured 0 of 15 re-hashes succeeding before the pin and 15 of 15 after. **The pin applies to the native amd64 build.** An arm64 image built on an amd64 host is a zig cross-build and does not get musl 1.2.5. Do not read this as "musl pinned on both architectures".
+  - **Seccomp write check.** `scripts/seccomp-write-check.sh` runs in the CI security-scan workflow against the `ovpn-admin` image. It checks that writes to `users.db` and the re-hash work under Docker's default seccomp profile. You do not run it on your host, and the panel does not change.
+  - **`--selftest` has 14 checks, not 11.** Three are new: `rehash_spool`, `rehash_drain` and `hash_cost` (see step 8).
+  - **IPv6 notice.** The `openvpn` start log now says plainly, with a `NOTICE` line, when IPv6 bans or the IPv6 panel fence are not enforced. The verdict does not change: with IPv6 on and no IPv6 ban chain, the container still stops unless `OVPN_BAN_IPV6_REQUIRED=false`.
+  - **Start line escalation.** The fail2ban start line prints the escalation list the ban engine enforces, and where it comes from. The escalation rule itself is unchanged.
 
 1. **Nothing to check or migrate first.** No address plan change, no rewritten file. Your ccd files, PKI and `openvpn.conf` are not touched.
 2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
@@ -44,22 +54,36 @@ What changed for you:
    tar -czf backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz easyrsa_master ccd_master audit_master
    sha256sum backups/pre-v0.3.0-*.tar.gz
    ```
-   `scripts/upgrade.sh` backs up the same three directories and not `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
-5. **Rebuild and restart `ovpn-admin`.** This release changes the panel only. The `openvpn` image and its files are the same as in v0.2.1, so you do not need to restart `openvpn`, and restarting it drops connected clients.
+   `scripts/upgrade.sh` backs up the same three directories and **not** `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
+5. **Rebuild both images and restart them in order.** `openvpn` changes (the five fixes) and `ovpn-admin` changes (the login, the fixes):
    ```bash
-   docker compose -p openvpn-master build --pull ovpn-admin
+   docker compose -p openvpn-master build --pull ovpn-admin openvpn
+   docker compose -p openvpn-master up -d --no-deps openvpn
    docker compose -p openvpn-master up -d --no-deps ovpn-admin
    curl -fsS http://127.0.0.1:8080/ping
    ```
+   **Restarting the `openvpn` container drops every connected VPN client.** Each client stays down until it reconnects. Do this in a quiet window. Start `ovpn-admin` after `openvpn`: the panel shares the network namespace of the `openvpn` container (`network_mode: service:openvpn`). `scripts/upgrade.sh` does the same ordered start, and it restarts `openvpn` too.
+
    With the default `basic` mode the panel behaves as before. Check it with your usual Basic Auth login.
-6. **Turn `session-totp` on (optional).** Add `OVPN_ADMIN_AUTH_MODE: "session-totp"` to the `environment` of the `ovpn-admin` service in your compose file, then run the command of step 5 again.
-   - Read the one-time setup code in the panel's log: `docker compose -p openvpn-master logs ovpn-admin`. Look for the line `SETUP CODE`. It lasts 15 minutes; a restart makes a new one.
+6. **Turn `session-totp` on (optional).** Add `OVPN_ADMIN_AUTH_MODE: "session-totp"` to the `environment` of the `ovpn-admin` service in your compose file, then recreate only the panel: `docker compose -p openvpn-master up -d --no-deps ovpn-admin`. No VPN tunnel drops.
+   - Read the one-time setup code in the panel's log: `docker compose -p openvpn-master logs ovpn-admin`. Look for the line `SETUP CODE`. It lasts 15 minutes; a restart makes a new one. The line is printed whatever `--log.level` is.
    - While no secret is enrolled the panel is closed. Enrol on the login page with the user name, password and setup code. Scan the QR code, or enter the secret, and confirm with one code from the app.
    - Save the ten recovery codes that the panel shows once.
+   - After enrolment you are logged in. If you log out, wait one minute before you log in again: a code of the step you enrolled in, or of the next step, is refused. The same applies after every restart of the panel.
+   - Behind a reverse proxy, the proxy must send `X-Forwarded-For` and `X-Forwarded-Proto: https`, and must not strip or rewrite the session cookie. See [docs/hardening](docs/hardening/README.md#session-totp-and-the-reverse-proxy).
    - Full description and limits: [README, Panel login with TOTP](README.md#panel-login-with-totp).
-7. **If you are locked out** (the phone is lost and you have no recovery code): set `OVPN_ADMIN_AUTH_MODE=basic` in the compose file, run the command of step 5, and log in with Basic Auth. The second factor stays enrolled. To enrol a new phone later, stop the panel, delete `state_master/admin-totp.json` on the host (the directory is root-owned: use `sudo`), set `session-totp` again and start. The panel comes back closed and prints a new setup code. Deleting the file discards the old second factor.
-8. **Verify.** In `session-totp`, `curl -s http://127.0.0.1:8080/api/session` answers the three fields `mode`, `enrolled` and `authenticated`. In `basic`, the Basic Auth login works as before.
-9. **Rollback.** Before you roll back, set `OVPN_ADMIN_AUTH_MODE` back to `basic` or remove it, so the panel is not left in `session-totp` by accident. Then check out your previous tag and rebuild and start `ovpn-admin` as in step 5. Nothing in `easyrsa_master`, `ccd_master` or `audit_master` changes format in this release.
+7. **If you are locked out** (the phone is lost and you have no recovery code). Changing the mode alone is not always enough:
+   - Remove `OVPN_ADMIN_SESSION_IDLE`, `OVPN_ADMIN_SESSION_MAX` and `OVPN_ADMIN_ALLOW_INSECURE_HTTP` if they are set. Then set `OVPN_ADMIN_AUTH_MODE=basic` in the compose file and run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`.
+   - Log in with Basic Auth. A lock earned in `session-totp` does not carry into `basic`. A lock earned by wrong Basic passwords still holds: the `429` answer names the wait in its `Retry-After` header.
+   - If you cannot wait, set `OVPN_ADMIN_ALLOW_CIDR` to your own address with `/32` (for example `203.0.113.7/32`) and recreate the panel in `basic`. A source in the list is never locked. **The list is an allow-list:** every other source then gets `403`. Empty the setting when you are back in.
+   - The second factor stays enrolled. To enrol a new phone later, stop the panel, delete `state_master/admin-totp.json` on the host (the directory is root-owned: use `sudo`), set `session-totp` again and start. The panel comes back closed and prints a new setup code. Deleting the file discards the old second factor.
+   - Details: [README, Panel login with TOTP](README.md#panel-login-with-totp).
+8. **Verify.** In `session-totp`, `curl -s http://127.0.0.1:8080/api/session` answers the three fields `mode`, `enrolled` and `authenticated`. In `basic`, the Basic Auth login works as before. Then run the self-test, which has 14 checks:
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest; echo $?
+   ```
+   Exit 0 means no check failed. A WARN line is allowed. A FAIL names its check: read the detail and fix that check. `hash_cost` can FAIL for a while after the upgrade: it fails while an account still holds a hash below bcrypt cost 12. Such a hash is raised at that user's next VPN login, so an account that never logs in keeps the old hash. `rehash_drain` is WARN when you run the command line, because the applier runs in the panel process; the panel's own scheduled run and `GET /api/selftest` read it.
+9. **Rollback.** Before you roll back, set `OVPN_ADMIN_AUTH_MODE` back to `basic` or remove it, and remove the session-only settings (step 7), so the panel is not left in `session-totp` by accident. Then check out your previous tag and rebuild and start both images as in step 5. Rolling back restarts `openvpn` too, so it drops tunnels again. Nothing in `easyrsa_master`, `ccd_master` or `audit_master` changes format in this release.
 
 ## v0.2.0 → v0.2.1
 

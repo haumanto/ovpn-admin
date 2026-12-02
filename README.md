@@ -89,7 +89,7 @@ You can also download and use prebuilt binaries from the [releases](https://gith
 Step-by-step guide with a ready nginx config and fail2ban jails: [docs/hardening/README.md](docs/hardening/README.md). fail2ban can watch both the OpenVPN audit log (`audit_master/audit.tsv`) and the reverse proxy's access log.
 
 * **Basic Auth is mandatory.** `docker-compose.yaml` refuses to start without credentials: it needs `BASIC_USERNAME` and `BASIC_PASSWORD`, `start.sh` passes your environment through (the old `admin`/`changeme` defaults are rejected).
-* **Scope of Basic Auth.** In the default mode (`--admin.auth-mode=basic`) it covers the web UI, the API and `/metrics`. In `session-totp` the web UI and the API use the login page and a session instead; Basic Auth then covers `/metrics` and the sync downloads only (see [Panel login with TOTP](#panel-login-with-totp)). `/ping` stays open without credentials, so a health probe can use it.
+* **Scope of Basic Auth.** In the default mode (`--admin.auth-mode=basic`) it covers the web UI, the API and `/metrics`. In `session-totp` the web UI and the API use the login page and a session instead; Basic Auth then covers `/metrics` and the sync endpoints only (see [Panel login with TOTP](#panel-login-with-totp)). `/ping` stays open without credentials, so a health probe can use it.
 * **Failed logins are logged.** A request with wrong credentials writes one warn line, `auth failed remote=<address> path=<path>` (no credentials, no `X-Forwarded-For`); a request without an `Authorization` header writes nothing. Behind a reverse proxy `remote` is the proxy address: use the line for detection, not for banning.
 * **Terminate TLS in a reverse proxy** in front of the admin UI. Basic Auth over plain HTTP exposes the credentials.
 * **Block direct access to the backend** (port 8080 / 8000) with a firewall or NetworkPolicy, only the proxy may reach it.
@@ -130,13 +130,15 @@ The shipped `docker-compose.yaml` does not pass these variables. To use `session
 
 **First start and enrolment.**
 
-1. Start in `session-totp` with no secret enrolled. The panel is **closed** until enrolment succeeds: only the login page, the enrolment and the password-only paths (`/ping`, `/metrics`, the sync downloads) answer. The log says so: `session-totp: no TOTP secret is enrolled, so the panel is closed`.
+1. Start in `session-totp` with no secret enrolled. The panel is **closed** until enrolment succeeds: only the login page, the enrolment, `/ping`, and the Basic Auth paths (`/metrics` and the sync endpoints) answer. The log says so: `session-totp: no TOTP secret is enrolled, so the panel is closed`.
 2. The panel prints a **setup code** once in its log (`docker compose logs ovpn-admin`). It is one-time, lasts 15 minutes or until an enrolment is written, and a restart makes a new one. The line is printed whatever `--log.level` is (a quiet level cannot hide it, and the panel says so at start); an unknown `--log.level` or `--log.format` value is refused at start with the valid values. If Telegram is on, the message says the panel started closed; it never contains the code.
 3. On the login page, use the enrolment form with user name, password and setup code. The page then shows a **QR code**, the **secret as text**, and an **"Open in the authenticator app" link**. The QR code and the link hold the same `otpauth://` string, which contains the same secret as the text.
 4. Add the account to your app, then type one code from the app. Nothing is written until that code is right.
 5. The panel shows **ten recovery codes, once**. Save them then. The session starts after this.
 
 Once logged in, a new phone is enrolled from the page with the password and a current code or a recovery code. That ends every other session.
+
+**Wait one minute before the next login after an enrolment or a start.** The panel does not accept a code of the 30-second step it enrolled or started in, nor of the step after it. So if you log out straight after enrolment, or the panel was just restarted, a correct code can get `401`. Wait one minute, then type the code the app shows then.
 
 **What the QR code is, and is not.**
 
@@ -146,14 +148,18 @@ Once logged in, a new phone is enrolled from the page with the password and a cu
 
 **Recovery codes.** Ten codes, each works once in place of the six-digit code. The panel stores only their hashes. A code is marked as used on disk before the login is granted. They exist because phones get lost.
 
-**Lost phone and no recovery code: the way back.**
+**Lost phone and no recovery code: the way back.** Changing the mode alone is not always enough. Work through these steps in order.
 
-* Set `--admin.auth-mode=basic` (or `OVPN_ADMIN_AUTH_MODE=basic`) and restart the panel. Under compose, change the value in the compose file and run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`: a plain restart does not read a changed environment. It then serves the login exactly as before v0.3.0, with Basic Auth. The second factor is kept on disk, but the panel does not use it in `basic` mode.
-* To enrol a new authenticator later, stop the panel, delete `admin-totp.json` in the state directory (`state_master/` under compose, root-owned: use `sudo`), and start it in `session-totp` again. It comes back closed and prints a new setup code. Deleting that file discards the old second factor. It needs access to the host, and that is the only reset without the phone.
+1. **Remove the session-only settings.** `--admin.session-idle`, `--admin.session-max` and `--admin.allow-insecure-http` (and their `OVPN_ADMIN_*` variables) do nothing in `basic`. While one of them is set the panel refuses to start in `basic`, and the message names the setting to remove.
+2. **Set `--admin.auth-mode=basic`** (or `OVPN_ADMIN_AUTH_MODE=basic`) and recreate the panel. Under compose run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`: a plain restart does not read a changed environment. The panel then serves the Basic Auth login as before v0.3.0. The second factor stays on disk, unused.
+3. **Log in with the Basic Auth user and password.** Locks are kept per mode. A lock earned in `session-totp` does not carry into `basic`. A lock earned by wrong Basic passwords still holds in `basic`: the `429` answer names the wait in its `Retry-After` header. Wait it out, or go on to step 4.
+4. **If you cannot wait, allow-list your own address.** Set `--admin.allow-cidr` (`OVPN_ADMIN_ALLOW_CIDR`) to your address with `/32` (or `/128`), for example `203.0.113.7/32`, and recreate the panel in `basic`. Behind a proxy, use the address the panel sees for you, which is the one your browser connects from. A source in the list is never locked and never counted. **Careful: the list is an allow-list.** Once it is set, every other source gets `403`, so only the listed addresses can reach the panel. Empty the setting again when you are back in.
+5. **To enrol a new authenticator later**, stop the panel, delete `admin-totp.json` in the state directory (`state_master/` under compose, root-owned: use `sudo`), and start it in `session-totp` again. It comes back closed and prints a new setup code. Deleting that file discards the old second factor. This needs access to the host, and it is the only reset without the phone.
 
 **Limits, stated plainly.**
 
 * **TLS is still the reverse proxy's job.** The panel has no TLS listener. Under compose it is published on `127.0.0.1:8080`, and it must be reached through the proxy. See [docs/hardening](docs/hardening/README.md).
+* **The proxy must send two headers and keep the cookie.** With `--admin.trust-proxy` (the compose default) the panel reads the client address from `X-Forwarded-For` and treats a request as secure only when `X-Forwarded-Proto` is `https`. Without that header the login is refused with `426`. The proxy must also pass `Cookie` and `Set-Cookie` through unchanged. The example in [docs/hardening](docs/hardening/README.md) does both.
 * **TOTP does not make a panel published on all interfaces safe.** Keep it on loopback behind the proxy.
 * **Plain HTTP is refused** (`426`) for the login and the session. `--admin.allow-insecure-http` turns that rule off, and also the cookie's `Secure` attribute and `__Secure-` name. Use it only for a lab, never behind a proxy that already does TLS.
 * **A ceiling stops code checking.** On the tenth login with the right password and a wrong code, code checking stops for everyone: 15 minutes, then 1 hour, 4 hours and 24 hours for repeats. Recovery codes still work during a stop. The login lock (above) applies to the login too.
@@ -164,7 +170,7 @@ Once logged in, a new phone is enrolled from the page with the password and a cu
 
 [COMPONENTS.md](COMPONENTS.md) lists every component that ships in the `ovpn-admin` and `openvpn` images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages), where each one comes from and how to bump it. How to read a scan finding and what to change: [docs/components.md](docs/components.md).
 
-The `Security scan` workflow (`.github/workflows/security-scan.yaml`) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, on every push to master, on every tag, and on every pull request. A pull request only reports findings. On master, on tags and in the weekly run, a critical or high Trivy finding fails the Trivy jobs.
+The `Security scan` workflow (`.github/workflows/security-scan.yaml`) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, on every push to master, on every tag, and on every pull request. On a pull request the findings are only reported, except the seccomp write check (`scripts/seccomp-write-check.sh`, added in v0.3.0), which gates every run, pull requests included. On master, on tags and in the weekly run, a critical or high Trivy finding fails the Trivy jobs.
 
 [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, npm packages in `frontend/`, Docker base images and GitHub Actions.
 
