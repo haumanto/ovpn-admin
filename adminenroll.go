@@ -166,7 +166,10 @@ func startTOTPBootstrap(now time.Time, notify func(string)) (*totpSetup, error) 
 	if err != nil {
 		return nil, err
 	}
-	log.Warnf("session-totp: SETUP CODE %s (one time, kept in memory, valid for %s from now or until an enrollment is written; "+
+	// logAlways, not log.Warnf: this line is the only way into a closed panel, and --log.level=error used to drop it
+	// (a start with no output and no way in). It keeps the log's output and format and ignores the level. The audit
+	// line and the Telegram line below do not hold it.
+	logAlways("session-totp: SETUP CODE %s (one time, kept in memory, valid for %s from now or until an enrollment is written; "+
 		"enter it with the user name and the password on the login page to enroll the authenticator app; a restart makes a new one)", code, totpSetupLifetime)
 	// D10: auth.totp.unenrolled. By the system, written with the trail, so this is called after the trail is open
 	// (main.go). The line holds no code: the setup code is in the log line above and nowhere else.

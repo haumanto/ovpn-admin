@@ -609,14 +609,20 @@ func main() {
 	kingpin.Version(version)
 	kingpin.Parse()
 
-	log.SetLevel(logLevels[*logLevel])
-	log.SetFormatter(logFormats[*logFormat])
+	// a level or format that is not in the tables is refused by name; before this an unknown level was the zero value
+	// (PanicLevel) and the process exited with nothing in its log (loglevel.go)
+	lvl, formatter, err := parseLogSettings(*logLevel, *logFormat)
+	if err != nil {
+		refuseLogSettings(err)
+	}
+	setLogLevel(lvl)
+	log.SetFormatter(formatter)
 
 	// --selftest reads the settings and the files and exits; it starts no listener and no scheduler, and it comes before the
 	// refusals below so that a panel that would refuse to start is reported as a FAIL line instead
 	if *selfTestCLI {
 		if *logLevel == "info" {
-			log.SetLevel(log.WarnLevel) // the report is the output; the start-up chatter of the helpers is not
+			setLogLevel(log.WarnLevel) // the report is the output; the start-up chatter of the helpers is not
 		}
 		if err := selfTestPrepare(); err != nil {
 			fmt.Fprintf(os.Stderr, "self-test: %v\n", err)
@@ -659,7 +665,11 @@ func main() {
 			// D11: bootstrap. The panel is closed (only the login page, the enrollment and its password-only paths
 			// answer). A one-time setup code is printed once in this log and sent nowhere else; a first run and a
 			// reset state directory look the same here.
-			log.Warn("session-totp: no TOTP secret is enrolled, so the panel is closed: only the login page, the enrollment and its password-only paths answer; the way back is --admin.auth-mode=basic and a restart")
+			// logAlways: this is why the panel is shut, and --log.level must not be able to hide it
+			logAlways("session-totp: no TOTP secret is enrolled, so the panel is closed: only the login page, the enrollment and its password-only paths answer; the way back is --admin.auth-mode=basic and a restart")
+			if logHides(log.WarnLevel) {
+				logAlways("--log.level=%s hides warnings, so the other start-up warnings are not shown; the notice above and the setup code line are printed whatever the level is, and the panel stays closed until an enrollment with that code (use --log.level=warn or lower to see all warnings)", *logLevel)
+			}
 			// the setup code is made after the trail is open (below): its audit line, auth.totp.unenrolled, needs it
 		}
 		totpSecondFactor = store

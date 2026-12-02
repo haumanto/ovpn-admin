@@ -131,7 +131,7 @@ The shipped `docker-compose.yaml` does not pass these variables. To use `session
 **First start and enrolment.**
 
 1. Start in `session-totp` with no secret enrolled. The panel is **closed** until enrolment succeeds: only the login page, the enrolment and the password-only paths (`/ping`, `/metrics`, the sync downloads) answer. The log says so: `session-totp: no TOTP secret is enrolled, so the panel is closed`.
-2. The panel prints a **setup code** once in its log (`docker compose logs ovpn-admin`). It is one-time, lasts 15 minutes or until an enrolment is written, and a restart makes a new one. If Telegram is on, the message says the panel started closed; it never contains the code.
+2. The panel prints a **setup code** once in its log (`docker compose logs ovpn-admin`). It is one-time, lasts 15 minutes or until an enrolment is written, and a restart makes a new one. The line is printed whatever `--log.level` is (a quiet level cannot hide it, and the panel says so at start); an unknown `--log.level` or `--log.format` value is refused at start with the valid values. If Telegram is on, the message says the panel started closed; it never contains the code.
 3. On the login page, use the enrolment form with user name, password and setup code. The page then shows a **QR code**, the **secret as text**, and an **"Open in the authenticator app" link**. The QR code and the link hold the same `otpauth://` string, which contains the same secret as the text.
 4. Add the account to your app, then type one code from the app. Nothing is written until that code is right.
 5. The panel shows **ten recovery codes, once**. Save them then. The session starts after this.
