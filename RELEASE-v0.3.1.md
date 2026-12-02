@@ -1,6 +1,6 @@
 # ovpn-admin v0.3.1 release notes
 
-**Status: local release candidate, not tagged, not published.** Built on top of the `v0.3.0` tag (`714bf20` is the documentation commit after it). Nothing is deployed: publishing the release does not upgrade any server, and every upgrade step in [UPGRADING.md](UPGRADING.md#v030--v031) is yours to run.
+**Status: local release candidate, not tagged, not published.** Built on top of the `v0.3.0` tag. Nothing is deployed: publishing the release does not upgrade any server, and every upgrade step in [UPGRADING.md](UPGRADING.md#v030--v031) is yours to run.
 
 **This is a base-image refresh, not a feature release.** Two HIGH advisories against `busybox`, published after v0.3.0 shipped, turned the `Security scan (SBOM, CVE, dependencies)` workflow red on every push to `master` and on the `v0.3.0` tag. The Go code was scanned in the same runs and is clean. Both findings sit in the Alpine base layer of the two images.
 
