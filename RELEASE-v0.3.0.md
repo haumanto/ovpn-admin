@@ -1,6 +1,6 @@
 # ovpn-admin v0.3.0 release notes
 
-**Status: not tagged, not published, not ready to publish.** Branch `wt/v050-totp`, local only. The tag waits for a QA re-check of this documentation commit. Nothing has been pushed.
+**Status: released.** Tag `v0.3.0` points at this commit. Nothing is deployed: publishing the release does not upgrade any server, and every upgrade step in [UPGRADING.md](UPGRADING.md#v021--v030) is yours to run.
 
 This release has three parts:
 
@@ -81,7 +81,7 @@ Full steps, with the way back first: [UPGRADING.md](UPGRADING.md#v021--v030).
 - **Sessions do not survive a restart,** by design.
 - **`docker-compose.yaml` does not pass the new variables.** Operators add them by hand.
 - **The nginx example's header** says the Basic Auth check stays in `ovpn-admin`. Under `session-totp` the web UI uses the login page instead. The file is not edited in this release; see [docs/hardening](docs/hardening/README.md).
-- **The binary version** is `0.3.0` (`--version` and the `--selftest` header, verified by QA on a built binary). No tag exists yet.
+- **The binary version** is `0.3.0` (`--version` and the `--selftest` header, verified by QA on a built binary).
 
 ## Verification
 

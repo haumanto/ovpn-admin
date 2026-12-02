@@ -4,7 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
-* [v0.2.1 → v0.3.0](#v021--v030) (next release, not tagged yet)
+* [v0.2.1 → v0.3.0](#v021--v030)
 * [v0.2.0 → v0.2.1](#v020--v021)
 * [v0.1.13 → v0.2.0](#v0113--v020)
 * [v0.1.12 → v0.1.13](#v0112--v0113)
@@ -26,7 +26,7 @@ Kubernetes/Helm deployments are no longer supported: **the Helm chart was remove
 
 ## v0.2.1 → v0.3.0
 
-Status: release candidate, not tagged yet. Details: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
+Status: released as v0.3.0. Details: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md). Nothing is deployed for you: these steps are yours to run.
 
 **This upgrade is not panel-only.** Both images change: `ovpn-admin` (the login and the fixes) and `openvpn` (the five legacy-kernel fixes, see below). **Restarting the `openvpn` container drops every connected VPN tunnel.** Do it in a quiet window. Your PKI, ccd files and audit trail do not change format.
 
