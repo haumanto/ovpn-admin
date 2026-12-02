@@ -47,7 +47,13 @@ const (
 	totpReasonWrong     = "wrong"
 	totpReasonReplayed  = "replayed"
 	totpReasonDrift     = "drift"
+	// totpReasonStale: the code matched, but the enrollment it matched was replaced before the code was spent.
+	totpReasonStale = "stale"
 )
+
+// errEnrollmentReplaced is what a persist function says when the enrollment its replay rule belongs to is no
+// longer the current one. accept turns it into a refusal: a login that matched an old secret must not succeed.
+var errEnrollmentReplaced = errors.New("the enrollment was replaced")
 
 // totpStepOf is the time step of an instant.
 func totpStepOf(t time.Time) int64 { return t.Unix() / totpStepSeconds }
@@ -162,20 +168,39 @@ func (p *totpReplay) snapshotLocked() totpReplaySnapshot {
 	return totpReplaySnapshot{Step: p.highest, Used: append([]string(nil), p.order...)}
 }
 
+// fresh says whether a code of this step would still be accepted: the step is strictly greater than the highest
+// so far. It changes nothing; accept is the one that spends the step.
+func (p *totpReplay) fresh(step int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return step > p.highest
+}
+
 // accept takes the step of a code that matched, if it is strictly greater than the highest so far. The new
 // value is kept in memory even when the write fails; the error is returned for the caller to log, and it
-// is not a reason to refuse the code (D13: logins keep working when the file turns unwritable).
+// is not a reason to refuse the code (D13: logins keep working when the file turns unwritable). The one
+// write failure that is a reason to refuse is errEnrollmentReplaced: the rule belongs to an old secret, the
+// step is not taken and the answer is false.
 func (p *totpReplay) accept(step int64) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if step <= p.highest {
 		return false, nil
 	}
-	p.highest = step
 	if p.persist == nil {
+		p.highest = step
 		return true, nil
 	}
-	return true, p.persist(p.snapshotLocked())
+	prev := p.highest
+	p.highest = step
+	if err := p.persist(p.snapshotLocked()); err != nil {
+		if errors.Is(err, errEnrollmentReplaced) {
+			p.highest = prev
+			return false, err
+		}
+		return true, err
+	}
+	return true, nil
 }
 
 // consume makes key single-use (a recovery code hash). Unlike accept, the use is stored before it counts:
@@ -212,6 +237,9 @@ type totpResult struct {
 	DriftSteps int64
 	// PersistErr is set when the code was accepted and the new value could not be written.
 	PersistErr error
+	// enr is the enrollment the code was compared with (totpStore.verify), so that the spend (totpStore.commit)
+	// goes to the same one. nil for a result that was not made by the store.
+	enr *totpEnrollment
 }
 
 // Detail is the text for the audit line.
@@ -223,6 +251,8 @@ func (r totpResult) Detail() string {
 		return "code is not six digits"
 	case totpReasonReplayed:
 		return "replayed"
+	case totpReasonStale:
+		return "the second factor was re-enrolled while this login was in flight"
 	case totpReasonDrift:
 		n := r.DriftSteps
 		if n < 0 {
@@ -236,10 +266,35 @@ func (r totpResult) Detail() string {
 // ClockHint is true when the login page may say "check the clock of your phone": only after a drift match.
 func (r totpResult) ClockHint() bool { return r.Reason == totpReasonDrift }
 
-// totpCheck tests code against secret at time now and applies the replay rule. A code is accepted for the
-// current step and one either side, if its step is greater than the highest accepted so far. A refused
-// code changes nothing, and a drift match is a refusal like any other.
+// totpCheck tests code against secret at time now and applies the replay rule: totpMatch, then totpSpend. A code
+// is accepted for the current step and one either side, if its step is greater than the highest accepted so far.
+// A refused code changes nothing, and a drift match is a refusal like any other. The login does NOT call this:
+// it compares first (totpStore.verify) and spends only once the password is right (totpStore.commit).
 func totpCheck(secret []byte, code string, now time.Time, replay *totpReplay) totpResult {
+	res := totpMatch(secret, code, now, replay)
+	if !res.OK {
+		return res
+	}
+	return totpSpend(replay, res)
+}
+
+// totpSpend takes the step of a matched result under the replay lock (accept re-tests it there, so two requests
+// that matched the same code cannot both spend it) and says what became of it. The result keeps its enrollment.
+func totpSpend(replay *totpReplay, res totpResult) totpResult {
+	accepted, err := replay.accept(res.Step)
+	switch {
+	case errors.Is(err, errEnrollmentReplaced):
+		return totpResult{Reason: totpReasonStale, enr: res.enr}
+	case !accepted:
+		return totpResult{Reason: totpReasonReplayed, enr: res.enr}
+	}
+	res.PersistErr = err
+	return res
+}
+
+// totpMatch is the comparison half of totpCheck: it changes nothing. OK means a code of the accepted window
+// matched a step that is still fresh; Step is that step, which totpSpend then takes.
+func totpMatch(secret []byte, code string, now time.Time, replay *totpReplay) totpResult {
 	code, ok := normalizeTOTPCode(code)
 	if !ok {
 		return totpResult{Reason: totpReasonMalformed}
@@ -259,9 +314,8 @@ func totpCheck(secret []byte, code string, now time.Time, replay *totpReplay) to
 			continue
 		}
 		matchedInWindow = true
-		accepted, err := replay.accept(step)
-		if accepted {
-			return totpResult{OK: true, Step: step, Reason: totpReasonOK, PersistErr: err}
+		if replay.fresh(step) {
+			return totpResult{OK: true, Step: step, Reason: totpReasonOK}
 		}
 	}
 	if matchedInWindow {

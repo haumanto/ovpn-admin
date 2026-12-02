@@ -230,8 +230,11 @@ type enrollTicket struct {
 	secret   []byte
 	reenroll bool
 	session  [sha256.Size]byte // re-enrollment: the session that began it
-	expires  time.Time
-	seq      uint64
+	// gen is the enrollment generation the ticket was issued against (totpStore.generation; 0 in bootstrap, where
+	// nothing is enrolled). A confirm refuses a ticket whose generation is no longer the current one.
+	gen     uint64
+	expires time.Time
+	seq     uint64
 }
 
 type enrollTickets struct {
@@ -297,6 +300,21 @@ func (t *enrollTickets) remove(token string) {
 	t.mu.Lock()
 	delete(t.m, sha256.Sum256([]byte(token)))
 	t.mu.Unlock()
+}
+
+// invalidateBefore drops every ticket issued against an older generation than gen. It runs when an enrollment has
+// been written: every other outstanding ticket, of the same session or of another, belongs to a secret that is gone.
+func (t *enrollTickets) invalidateBefore(gen uint64) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := 0
+	for k, e := range t.m {
+		if e.gen < gen {
+			delete(t.m, k)
+			n++
+		}
+	}
+	return n
 }
 
 func (t *enrollTickets) count() int {
@@ -410,15 +428,16 @@ type secondFactorResult struct {
 	refused   error // a right recovery code whose use could not be stored: the request is refused
 }
 
-// checkSecondFactor tests a code, six digits or a recovery code, the way the login does. A recovery code is spent
-// only when the password was right (credsOK), so a wrong password cannot burn one. The use is stored before it
-// counts (totpStore.consumeRecovery): when that fails, refused is set and ok is false.
+// checkSecondFactor tests a code, six digits or a recovery code, the way the login does. NEITHER kind is spent
+// unless the password was right (credsOK), so a wrong password cannot burn one.
+//
+// A recovery code is spent here, when credsOK: the use is stored before it counts (totpStore.consumeRecovery), and
+// when that fails, refused is set and ok is false. A six-digit code is only COMPARED here (totpStore.verify): f.ok
+// says it matched a fresh step, and nothing is spent. The caller spends it with spendCode, after the password
+// is known to be right and before anything is issued. Both factors are still evaluated whatever the first gave.
 func (sa *sessionAuth) checkSecondFactor(code string, credsOK bool) secondFactorResult {
 	_, sixDigits := normalizeTOTPCode(code)
-	res := sa.totp.check(code, sa.now())
-	if res.PersistErr != nil {
-		log.Errorf("session-totp: the accepted code could not be stored, logins keep working and a restart waits for the next code: %v", res.PersistErr)
-	}
+	res := sa.totp.verify(code, sa.now())
 	f := secondFactorResult{ok: res.OK, res: res}
 	if !sixDigits && credsOK {
 		ok, remaining, err := sa.totp.consumeRecovery(totpRecoveryHash(normalizeRecoveryCode(code)))
@@ -429,6 +448,21 @@ func (sa *sessionAuth) checkSecondFactor(code string, credsOK bool) secondFactor
 		f.ok, f.recovery, f.remaining = ok, ok, remaining
 	}
 	return f
+}
+
+// spendCode is the second half of a six-digit code: it takes the matched step, under the replay lock, once the
+// credentials are known to be valid and before the session (or the ticket) is issued. Of two requests that matched
+// one code exactly one spends it; the other becomes a failure (replayed), and so does a code that matched an
+// enrollment that has been replaced meanwhile (stale). A recovery code was spent in checkSecondFactor.
+func (sa *sessionAuth) spendCode(f *secondFactorResult) {
+	if !f.ok || f.recovery {
+		return
+	}
+	res := sa.totp.commit(f.res)
+	if res.PersistErr != nil {
+		log.Errorf("session-totp: the accepted code could not be stored, logins keep working and a restart waits for the next code: %v", res.PersistErr)
+	}
+	f.res, f.ok = res, res.OK
 }
 
 func recoveryUsedNotice(src string, remaining int) string {
@@ -470,14 +504,14 @@ func (sa *sessionAuth) enrollBegin(w http.ResponseWriter, r *http.Request) {
 
 // beginAnswer makes the secret and the ticket and answers 200. Nothing is written anywhere: the secret exists in
 // memory, in the ticket, until the operator has proven the app with a valid code.
-func (sa *sessionAuth) beginAnswer(w http.ResponseWriter, user string, reenroll bool, session [sha256.Size]byte) {
+func (sa *sessionAuth) beginAnswer(w http.ResponseWriter, user string, reenroll bool, session [sha256.Size]byte, gen uint64) {
 	secret, err := newTOTPSecret()
 	if err != nil {
 		log.Errorf("session-totp: no secret could be made: %v", err)
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
 		return
 	}
-	token, err := sa.tickets.create(enrollTicket{user: user, secret: secret, reenroll: reenroll, session: session}, sa.now())
+	token, err := sa.tickets.create(enrollTicket{user: user, secret: secret, reenroll: reenroll, session: session, gen: gen}, sa.now())
 	if err != nil {
 		log.Errorf("session-totp: no ticket could be made: %v", err)
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
@@ -523,7 +557,7 @@ func (sa *sessionAuth) bootstrapBegin(w http.ResponseWriter, r *http.Request) {
 		writeSessionText(w, http.StatusUnauthorized, adminEnrollFailedBody)
 		return
 	}
-	sa.beginAnswer(w, user, false, [sha256.Size]byte{})
+	sa.beginAnswer(w, user, false, [sha256.Size]byte{}, 0) // nothing is enrolled: generation 0
 }
 
 // reenrollBegin: a logged-in operator gives the password AND a current code or a recovery code again. It is the
@@ -540,6 +574,9 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pass, code := r.PostFormValue("password"), r.PostFormValue("code")
+	// The generation the ticket will be bound to is read BEFORE the proof is checked: if the enrollment is replaced
+	// while this request is in flight, the ticket carries the old generation and the confirm refuses it.
+	gen := sa.totp.generation()
 	src := sessionSource(r, sa.cfg.trustProxy)
 	at, ok := sa.attempt(w, r, sess.user, src)
 	if !ok {
@@ -563,6 +600,9 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 	if f.refused != nil {
 		writeSessionText(w, http.StatusServiceUnavailable, adminRecoveryNotStoredBody)
 		return
+	}
+	if credsOK {
+		sa.spendCode(&f) // a six-digit code is spent only by a request whose password is right
 	}
 	if !credsOK || !f.ok {
 		log.Warnf("session-totp: re-enrollment refused remote=%s", r.RemoteAddr)
@@ -593,7 +633,7 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 		_ = sa.auditRecoveryUsed(sess.user, src, "to re-enroll", f.remaining, auditSecrets(pass, code))
 		sa.say(recoveryUsedNotice(src, f.remaining))
 	}
-	sa.beginAnswer(w, sess.user, true, adminSessionKey(token))
+	sa.beginAnswer(w, sess.user, true, adminSessionKey(token), gen)
 }
 
 // ---- enroll/confirm ----
@@ -648,9 +688,35 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 
 	sa.enrollMu.Lock()
 	defer sa.enrollMu.Unlock()
-	if _, still := sa.tickets.peek(tokenForm, now); !still {
+	// Everything that decides is revalidated here, under the lock that serialises every write, against a fresh
+	// clock: the ticket (another request may have used it, or it may have expired while the proof was checked),
+	// the generation it was issued against (a rotation since then makes it stale), and, for a re-enrollment, the
+	// session (another rotation ends every other session).
+	now = sa.now()
+	tk, still := sa.tickets.peek(tokenForm, now)
+	if !still {
 		writeSessionText(w, http.StatusUnauthorized, adminConfirmFailedBody) // another request used it first
 		return
+	}
+	if tk.gen != sa.totp.generation() {
+		log.Warnf("session-totp: a stale enrollment ticket was refused remote=%s: the second factor was replaced since it was issued", r.RemoteAddr)
+		_ = recordTOTPLine(enrollActor(tk), auditActTOTPEnroll, tk.user, src, false,
+			"enrollment proof refused: the second factor was replaced since this ticket was issued (stale ticket); nothing was changed", auditSecrets(code))
+		sa.tickets.remove(tokenForm)
+		writeSessionText(w, http.StatusUnauthorized, adminConfirmFailedBody)
+		return
+	}
+	if tk.reenroll {
+		tok, _, ok := sa.sessionOf(r)
+		if !ok || adminSessionKey(tok) != tk.session {
+			h := w.Header()
+			h.Set("Content-Type", "application/json")
+			h.Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(adminSessionRequiredBody))
+			return
+		}
+		sessToken = tok
 	}
 	if !tk.reenroll && (sa.totp.Enrolled() || !sa.setup.open(now)) {
 		writeSessionText(w, http.StatusUnauthorized, adminEnrollFailedBody) // enrolled meanwhile, or the setup code ended
@@ -671,6 +737,8 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sa.tickets.remove(tokenForm)
+	// the enrollment is written and has a new generation: every other ticket was issued against a secret that is gone
+	sa.tickets.invalidateBefore(sa.totp.generation())
 
 	if tk.reenroll {
 		ended := sa.sessions.revokeOthers(sessToken)

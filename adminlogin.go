@@ -320,14 +320,20 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	enrolled := sa.totp.Enrolled()
 	credsOK := sa.credentialsMatch(user, pass)
 	f := sa.checkSecondFactor(code, credsOK) // a recovery code is spent only by a login whose password is right
-	res, codeOK := f.res, f.ok
-	if codeOK && sixDigits && sa.guard != nil {
+	if f.ok && sixDigits && sa.guard != nil {
 		// A request that was already past the check above when another one began the stop: the code is not honoured.
 		if stopped, wait := sa.guard.ceilingStopped(); stopped {
 			sa.refuseCeiling(w, wait)
 			return
 		}
 	}
+	if credsOK {
+		// A six-digit code was only compared so far. It is spent here, once the password is right and before the
+		// session is issued, under the replay lock: a wrong password does not burn a good code, and of two requests
+		// with one code exactly one gets in (the other is "replayed"). A refused request spends nothing.
+		sa.spendCode(&f)
+	}
+	res, codeOK := f.res, f.ok
 
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
@@ -363,6 +369,14 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Errorf("session-totp: no session could be made: %v", err)
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
+		return
+	}
+	if !f.recovery && !sa.totp.current(f.res) {
+		// The second factor was replaced after the code was spent and before the session existed (a re-enrollment
+		// ends every other session, and this one was made too late for that). It is not honoured.
+		sa.sessions.revoke(token)
+		log.Warnf("session-totp: login refused remote=%s: the second factor was re-enrolled while it was in flight", r.RemoteAddr)
+		writeSessionText(w, http.StatusUnauthorized, adminLoginFailedBody)
 		return
 	}
 	// D10: the lines of a login are written before the session is handed out. With --admin-audit.required a line that

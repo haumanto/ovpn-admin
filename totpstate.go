@@ -228,6 +228,9 @@ type totpEnrollment struct {
 	secret []byte
 	hashes []string
 	replay *totpReplay
+	// gen is the generation: 1 for the enrollment read at start, then one more for every re-enrollment of this
+	// process. A ticket of a begun re-enrollment holds the generation it was issued against (enrollTicket.gen).
+	gen uint64
 }
 
 // remaining is the number of recovery codes not yet used.
@@ -292,7 +295,7 @@ func openTOTPStore(dir string, now time.Time) (*totpStore, totpOpenReport, error
 	if mode&0o077 != 0 {
 		rep.Notice = fmt.Sprintf("the TOTP state file %s has mode %04o, expected 0600: it holds the secret in the clear", s.path, mode)
 	}
-	enr := &totpEnrollment{secret: d.secret, hashes: d.hashes}
+	enr := &totpEnrollment{secret: d.secret, hashes: d.hashes, gen: 1}
 	enr.replay = newTOTPReplay(d.step, now, s.persistFor(enr))
 	enr.replay.loadUsed(d.used)
 	s.cur.Store(enr)
@@ -301,13 +304,14 @@ func openTOTPStore(dir string, now time.Time) (*totpStore, totpOpenReport, error
 
 // persistFor is the persist function of one enrollment's replay rule. It writes the whole file: the secret
 // and the hashes of that enrollment, and the snapshot it is given. A write for an enrollment that has been
-// replaced is refused, so a login in flight cannot put an old secret back.
+// replaced is refused (errEnrollmentReplaced, which totpReplay.accept turns into a refusal of the code), so a
+// login in flight cannot put an old secret back and cannot succeed on it.
 func (s *totpStore) persistFor(enr *totpEnrollment) func(totpReplaySnapshot) error {
 	return func(snap totpReplaySnapshot) error {
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
 		if s.cur.Load() != enr {
-			return errors.New("the enrollment was replaced")
+			return errEnrollmentReplaced
 		}
 		return s.writeLocked(enr.secret, enr.hashes, snap.Used, snap.Step)
 	}
@@ -327,14 +331,47 @@ func (s *totpStore) writeLocked(secret []byte, hashes, used []string, step int64
 // Enrolled says whether a second factor is set. When it is false the panel is in bootstrap.
 func (s *totpStore) Enrolled() bool { return s.cur.Load() != nil }
 
-// check tests a six-digit code. A store that is not enrolled refuses every code: an empty secret would
-// otherwise be a key like any other, and anyone could compute its codes.
-func (s *totpStore) check(code string, now time.Time) totpResult {
+// generation is the generation of the current enrollment, 0 when none is enrolled.
+func (s *totpStore) generation() uint64 {
+	if enr := s.cur.Load(); enr != nil {
+		return enr.gen
+	}
+	return 0
+}
+
+// verify compares a six-digit code with the current secret and changes NOTHING: a match is not yet spent. The
+// result remembers the enrollment it was compared with. A store that is not enrolled refuses every code: an
+// empty secret would otherwise be a key like any other, and anyone could compute its codes.
+func (s *totpStore) verify(code string, now time.Time) totpResult {
 	enr := s.cur.Load()
 	if enr == nil {
 		return totpResult{Reason: totpReasonWrong}
 	}
-	return totpCheck(enr.secret, code, now, enr.replay)
+	res := totpMatch(enr.secret, code, now, enr.replay)
+	res.enr = enr
+	return res
+}
+
+// commit spends the code of a verify that matched. The login calls it only when the password is right and
+// before the session is issued. The replay rule is applied again under its own lock (accept), so of two
+// requests that matched one code exactly one wins; and a result of an enrollment that has been replaced
+// since is refused (stale), not accepted.
+func (s *totpStore) commit(res totpResult) totpResult {
+	if !res.OK {
+		return res
+	}
+	if res.enr == nil || s.cur.Load() != res.enr {
+		return totpResult{Reason: totpReasonStale, enr: res.enr}
+	}
+	return totpSpend(res.enr.replay, res)
+}
+
+// current says whether res was made against the enrollment that is current now.
+func (s *totpStore) current(res totpResult) bool { return res.enr != nil && s.cur.Load() == res.enr }
+
+// check is verify and commit in one step, for callers whose proof of identity is the code alone.
+func (s *totpStore) check(code string, now time.Time) totpResult {
+	return s.commit(s.verify(code, now))
 }
 
 // replayValue is the highest accepted step (or the start floor), for tests and for the log.
@@ -397,6 +434,10 @@ func (s *totpStore) enroll(secret []byte, hashes []string, now time.Time) error 
 	defer s.writeMu.Unlock()
 	if err := s.writeLocked(enr.secret, enr.hashes, nil, enr.replay.value()); err != nil {
 		return err
+	}
+	enr.gen = 1
+	if old := s.cur.Load(); old != nil {
+		enr.gen = old.gen + 1
 	}
 	s.cur.Store(enr)
 	return nil
