@@ -7,6 +7,11 @@
 #                                DROP rule and the row (expires_at=0) of every permanent entry of the ban history, and of every temporary ban
 #                                that has not run out (original end), and reconcile rules and ban list;
 #                                exit 3 when IPv6 is enabled, the IPv6 chain cannot be created and OVPN_BAN_IPV6_REQUIRED is not false
+#   ovpn-ban.sh action-start     the jail start action (fail2ban actionstart): NON-DESTRUCTIVE. Creates only the chains and INPUT jumps that are
+#                                missing, restores only the DROP rules and rows that are missing (a present rule stays, a correct row is not
+#                                written), and removes the INPUT jumps of an earlier port or transport only after the jumps of this
+#                                configuration exist. A healthy chain is never torn down, so no ban is unenforced while it runs. Same exit
+#                                statuses as setup. Run once per jail start, not a repair loop (the sweep of "expire" repairs drift)
 #   ovpn-ban.sh check            verify the chains and jumps of every enforced family; exit 3 = required IPv6 enforcement missing
 #   ovpn-ban.sh ban IP FAILURES  DROP the address (IPv6: its prefix, default /64) in OVPN_BAN (IPv4) or OVPN_BAN6 (IPv6) and add (or replace)
 #                                its row in the ban list. The offence is counted per address (IPv6: per prefix) and the ban lasts the step
@@ -112,7 +117,7 @@
 # failed login: it is not verified. The audit directory is writable only by the VPN hook user; the name is validated again before the queue
 # file, the event log and the notifier argument, so the audit file cannot inject a line.
 #
-# Locking: every command that changes the firewall chains or the ban list/history (init, setup, check, ban, ban-manual, unban, flush,
+# Locking: every command that changes the firewall chains or the ban list/history (init, setup, action-start, check, ban, ban-manual, unban, flush,
 # teardown) does so inside ONE exclusive flock (OVPN_BAN_STATE.lock, wait at most 30 s): the firewall check/add and the state decision of a
 # ban are one critical section, so an expiry unban can never run between "DROP rule exists" and "row/history say permanent". The Telegram
 # notification runs after the lock is released.
@@ -1080,6 +1085,37 @@ drop_jumps() {
     ipt "$fam" "${args[@]}" || return 1
   done
   return 0
+}
+
+# drop_stale_jumps FAMILY: remove the INPUT jumps to the ban chain that are NOT for the listener of this configuration (a port or transport
+# of an earlier configuration in a reused network namespace). A jump is kept when its "-p" is one of OVPN_BAN_PROTOS and its "--dport" is
+# OVPN_BAN_PORT, whatever else the rule says, so a jump that ensure_chain found with "-C" is never taken out here. The caller has run
+# ensure_chain (and checked jumps_ok) first: the new jump is in place BEFORE an old one goes. The rule text comes from the firewall ("-S").
+drop_stale_jumps() {
+  local fam="$1" chain listing rule want i keep p d rc=0
+  local -a args toks
+  chain="$(chain_of "$fam")"
+  listing="$(ipt "$fam" -S INPUT 2>/dev/null)" || return 1
+  while IFS= read -r rule; do
+    case "$rule" in *" -j ${chain}") ;; *) continue ;; esac
+    read -r -a toks <<< "$rule"
+    p=""; d=""
+    for ((i = 0; i < ${#toks[@]} - 1; i++)); do
+      case "${toks[i]}" in -p) p="${toks[i+1]}" ;; --dport) d="${toks[i+1]}" ;; esac
+    done
+    keep=0
+    for want in $PROTOS; do
+      if [ "$p" = "$want" ] && [ "$d" = "$PORT" ]; then keep=1; fi
+    done
+    [ "$keep" -eq 0 ] || continue
+    read -r -a args <<< "${rule/#-A /-D }"
+    if ipt "$fam" "${args[@]}"; then
+      echo "ovpn-ban: removed the stale INPUT jump to $chain ($rule): not the listener of this configuration" >&2
+    else
+      rc=1
+    fi
+  done <<< "$listing"
+  return "$rc"
 }
 
 # trust_state: fails closed (status 1, the path and the reason on stderr) when the directory of the ban list, of the history or of the lock, or
@@ -2092,7 +2128,7 @@ fail_status() {
 # stops the others, but any failure of an enforced family is returned (see fail_status). Skipped, not failed: IPv6 entries when IPv6 is off
 # or, with OVPN_BAN_IPV6_REQUIRED=false, when the IPv6 chain cannot be created (the intentional opt-outs).
 restore_permanent() {
-  local line entry fam t reason chain count=0 skipped=0 failed=0 req6=0 other=0 rc data jr jst=0 seen=0 want
+  local line entry fam t reason chain count=0 skipped=0 failed=0 req6=0 other=0 rc data jr jst=0 seen=0 want rk rrc
   # the whole history is read, and the journal checked, BEFORE anything is restored: an unreadable file is an error (status 1), not an empty history
   hist_gate || return 1
   data="$(pylib perm "$HISTORY")" || { echo "ovpn-ban: ERROR: cannot read the ban history $HISTORY: the permanent bans are unknown, nothing restored" >&2; return 1; }
@@ -2144,6 +2180,14 @@ restore_permanent() {
     if [ "$rc" -eq 2 ]; then
       echo "ovpn-ban: ERROR: cannot restore the DROP rule of $entry" >&2
       failed=$((failed + 1)); if [ "$fam" = "6" ] && [ "$V6_REQUIRED" = "true" ]; then req6=$((req6 + 1)); else other=$((other + 1)); fi
+      continue
+    fi
+    # a row that is already PERMANENT is the correct pair for the rule: no write (an action start of a healthy engine changes nothing;
+    # a missing, temporary or unreadable row is still written below, which is what the restore is for)
+    rk=""; rrc=0
+    rk="$(row_kind "$entry")" || rrc=$?
+    if [ "$rrc" -eq 0 ] && [ "$rk" = "perm" ]; then
+      count=$((count + 1))
       continue
     fi
     [[ "$t" =~ ^[1-9][0-9]{0,11}$ ]] || t="$(date +%s)"
@@ -2286,6 +2330,17 @@ txn_check_permanent() {
 # restored fails setup (exit 3 for a required IPv6 family, 1 otherwise): the jail start and the readiness check then fail.
 cmd_setup() {
   local rc=0
+  setup_chains
+  with_state_lock txn_restore || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "ovpn-ban: ERROR: the permanent bans of the history are not all enforced (setup failed, exit $rc)" >&2
+    exit "$rc"
+  fi
+  return 0
+}
+
+# setup_chains: the chains and the jumps of setup and of action-start: create only what is missing (ensure_chain), IPv6 rules as above.
+setup_chains() {
   need_listener
   ensure_chain 4 || die "cannot create chain $CHAIN4 with $IPT4"
   if [ "$V6" = "true" ]; then
@@ -2297,9 +2352,37 @@ cmd_setup() {
       echo "ovpn-ban: WARNING: ################ OVPN_BAN_IPV6_REQUIRED=false: IPv6 is enabled but chain $CHAIN6 cannot be created with $IPT6; IPv6 sources are NOT banned ################" >&2
     fi
   fi
-  with_state_lock txn_restore || rc=$?
+}
+
+# txn_action_start: the locked part of action-start. Stale jumps (an earlier port or transport) go AFTER the jumps of this configuration
+# exist (setup_chains ran, and jumps_ok is checked per family before anything is removed): add before remove. Then the same restore as setup,
+# which touches only what is missing (a present rule is left alone, a row that is already correct is not written).
+txn_action_start() {
+  local rc=0 srv=0
+  drop_stale_jumps 4 || rc=1
+  if [ "$V6" = "true" ]; then
+    # only when the IPv6 jumps of this configuration are there (with OVPN_BAN_IPV6_REQUIRED=false a chain that could not be created stays so)
+    if jumps_ok 6; then drop_stale_jumps 6 || rc=1; fi
+  else
+    # IPv6 is off in this configuration: its jumps of an earlier one go (nothing to add first, so this is a cut that cannot be staged)
+    drop_jumps 6 || rc=1
+  fi
+  txn_restore || srv=$?
+  [ "$srv" -eq 0 ] || return "$srv"
+  return "$rc"
+}
+
+# action-start: the jail start action (fail2ban actionstart, also run by an in-place action restart). Unlike teardown plus setup it keeps live
+# enforcement: the chains and the INPUT jumps are created only when missing, every DROP rule that is present stays where it is, only a rule
+# or row that is missing is restored (the restore and the sweep of "expire" are the same code), and no row is written for a pair that is
+# already correct. Nothing is removed that a row or a history entry of a ban in force covers. Exit status as setup. It is NOT a repair loop:
+# it runs once per jail start. teardown stays the destructive path, for the jail stop and a disabled engine only.
+cmd_action_start() {
+  local rc=0
+  setup_chains
+  with_state_lock txn_action_start || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "ovpn-ban: ERROR: the permanent bans of the history are not all enforced (setup failed, exit $rc)" >&2
+    echo "ovpn-ban: ERROR: the jail start action did not complete: the bans of the history are not all enforced, or a jump of an earlier configuration was not removed (exit $rc)" >&2
     exit "$rc"
   fi
   return 0
@@ -2488,6 +2571,7 @@ action="${1:-}"
 case "$action" in
   init) [ "$#" -eq 0 ] || die "usage: init"; cmd_init ;;
   setup) [ "$#" -eq 0 ] || die "usage: setup"; cmd_setup ;;
+  action-start) [ "$#" -eq 0 ] || die "usage: action-start"; cmd_action_start ;;
   check) [ "$#" -eq 0 ] || die "usage: check"; cmd_check ;;
   ban) cmd_ban "$@" ;;
   ban-manual) cmd_ban_manual "$@" ;;
@@ -2497,5 +2581,5 @@ case "$action" in
   escalation) [ "$#" -eq 0 ] || die "usage: escalation"; cmd_escalation ;;
   flush) [ "$#" -eq 0 ] || die "usage: flush"; cmd_flush ;;
   teardown) [ "$#" -eq 0 ] || die "usage: teardown"; cmd_teardown ;;
-  *) die "usage: $0 init | setup | check | ban IP FAILURES | ban-manual [--force] [--minutes N] IP [REASON] | unban IP [--force] | expire | jail-bantime | escalation | flush | teardown" ;;
+  *) die "usage: $0 init | setup | action-start | check | ban IP FAILURES | ban-manual [--force] [--minutes N] IP [REASON] | unban IP [--force] | expire | jail-bantime | escalation | flush | teardown" ;;
 esac

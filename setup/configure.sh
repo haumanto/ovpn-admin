@@ -633,12 +633,15 @@ ignoreregex =
 EOF
 
   # actionban/actionunban go through ovpn-ban.sh: DROP rule in the OVPN_BAN (IPv4) or OVPN_BAN6 (IPv6) chain plus the
-  # ban list for the UI. Chains and the INPUT jumps (tcp and udp, port ${BAN_PORT} only) are created at jail start and
-  # removed at jail stop. The iptables binary is the backend selector.
+  # ban list for the UI. Chains and the INPUT jumps (tcp and udp, port ${BAN_PORT} only) are created at jail start (only what
+  # is missing: action-start keeps the live rules) and removed at jail stop (teardown). The iptables binary is the backend selector.
+  # actionstart is NON-DESTRUCTIVE (action-start): a jail start or an in-place action restart must not unenforce the bans in force.
+  # actionstop is DESTRUCTIVE on purpose (teardown): a real stop or a disabled engine leaves no rule behind.
   cat > /etc/fail2ban/action.d/ovpn-admin.conf <<EOF || return 1
 [Definition]
-actionstart = ${BAN_TOOL} teardown || true
-              ${BAN_TOOL} setup
+# non-destructive: keeps every live DROP rule, adds only what is missing
+actionstart = ${BAN_TOOL} action-start
+# destructive: real shutdown only
 actionstop = ${BAN_TOOL} teardown
 actioncheck = ${BAN_TOOL} check
 actionban = ${BAN_TOOL} ban <ip> <failures>
@@ -689,8 +692,9 @@ EOF
 }
 
 # ban_check_wait: the readiness check of the ban engine, repeated for a bounded time. start_fail2ban returns as soon as the jail answers
-# "status", which is BEFORE the jail start action (actionstart: teardown, then setup) has finished, and "ovpn-ban.sh check" reads the chains
-# and the INPUT jumps once, without the state lock. Read between the teardown and the setup of that action it finds the jumps gone and a
+# "status", which is BEFORE the jail start action (actionstart: action-start, which keeps the live rules; an earlier release ran teardown,
+# then setup) has finished, and "ovpn-ban.sh check" reads the chains
+# and the INPUT jumps once, without the state lock. The old teardown-then-setup action, read between its two steps, left the jumps gone and a
 # healthy site refuses its own start (QA W1 item 5: 3 of 81 healthy starts). So a failed check is repeated every half second until
 # BAN_CHECK_WAIT seconds have passed since the first read, and only the answer of the LAST attempt counts: a site whose chains never come back
 # is refused exactly as before, with the exit status of the check (3 = required IPv6 enforcement missing), after at most BAN_CHECK_WAIT
