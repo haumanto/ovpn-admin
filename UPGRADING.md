@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [v0.3.0 → v0.3.1](#v030--v031)
 * [v0.2.1 → v0.3.0](#v021--v030)
 * [v0.2.0 → v0.2.1](#v020--v021)
 * [v0.1.13 → v0.2.0](#v0113--v020)
@@ -23,6 +24,41 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.3.0 → v0.3.1
+
+Status: base-image refresh, local release candidate. Details: [RELEASE-v0.3.1.md](RELEASE-v0.3.1.md). Nothing is deployed for you: these steps are yours to run.
+
+**This is a rebuild of both images and a restart, nothing else.** The code, the defaults, the flags, the login and the data formats are the same as in v0.3.0. Only the base-image layer changes: `busybox` is upgraded in both images (CVE-2026-140044), and the version string reads `0.3.1`. **Restarting the `openvpn` container drops every connected VPN tunnel.** Do it in a quiet window.
+
+**Nothing to change in your config.** No flag, no environment variable, no compose edit and no migration. A compose file that ran v0.3.0 runs v0.3.1 as it is. The way back is the same rebuild from the `v0.3.0` tag (step 7).
+
+1. **Nothing to check or migrate first.** No address plan change, no rewritten file. Your PKI, ccd files, audit trail and `state_master/` are not touched.
+2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
+3. **Update the checkout** once the `v0.3.1` tag exists: `git fetch --tags && git checkout v0.3.1`.
+4. **Back up before you upgrade**, as for every release. No data format changes here, so the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is. Use `pre-v0.3.1-` in the archive name.
+5. **Rebuild both images and restart them in order.** Both images change (the base layer):
+   ```bash
+   docker compose -p openvpn-master build --pull ovpn-admin openvpn
+   docker compose -p openvpn-master up -d --no-deps openvpn
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   for i in $(seq 1 30); do
+     curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080/ping && break
+     sleep 2
+   done
+   curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
+   ```
+   `up -d` returns before the panel is listening, so the loop waits for `/ping`; the wait is bounded as in step 5 of [v0.2.1 → v0.3.0](#v021--v030). **Restarting the `openvpn` container drops every connected VPN client.** Each client stays down until it reconnects. Start `ovpn-admin` after `openvpn`: the panel shares the network namespace of the `openvpn` container (`network_mode: service:openvpn`). `scripts/upgrade.sh` does the same ordered start.
+
+   **Check that the fix is in the running image, not only in your Dockerfile.** Read the package version from each container:
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin apk list -I busybox
+   docker compose -p openvpn-master exec openvpn apk list -I busybox
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --version
+   ```
+   The `ovpn-admin` image must show `busybox-1.37.0-r31` or newer, and the `openvpn` image `busybox-1.37.0-r32` or newer. `--version` prints `0.3.1`. If a service still shows the old version, its container was not recreated from the new image: check `docker compose -p openvpn-master ps`, rebuild that service and run `up -d --no-deps` for it again (for `openvpn` that drops tunnels again).
+6. **Verify.** Run the self-test: `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest; echo $?`. Exit 0 means no check failed; a WARN line is allowed. `rehash_drain` is WARN on the command line, as in v0.3.0.
+7. **Rollback.** Check out your previous tag and rebuild and start both images as in step 5. Rolling back restarts `openvpn` too, so it drops tunnels again. The rolled-back images carry the busybox advisory again. Nothing in `easyrsa_master`, `ccd_master`, `audit_master` or `state_master/` changes format in this release.
 
 ## v0.2.1 → v0.3.0
 

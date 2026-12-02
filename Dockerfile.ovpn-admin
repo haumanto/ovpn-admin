@@ -59,8 +59,10 @@ COPY --from=backend-builder /app/ovpn-admin /app
 # network namespace, network_mode: service:openvpn); the panel only ever runs -C and -S, it never changes a rule
 # "apk upgrade zlib": the base image snapshot can carry a zlib older than the branch (CVE-2026-4738, fixed in 1.4-r0) and
 # "apk add" does not upgrade a package that is already installed. Upgrading only the named package changes nothing else.
+# "apk upgrade busybox": same reason, for CVE-2026-140044 (fixed in 1.37.0-r31 on Alpine 3.23, 1.37.0-r32 on 3.24).
 RUN apk add --update bash easy-rsa openssl openvpn coreutils sqlite iptables && \
     apk upgrade zlib && \
+    apk upgrade busybox && \
     ln -s /usr/share/easy-rsa/easyrsa /usr/local/bin && \
     rm -rf /tmp/* /var/tmp/* /var/cache/apk/* /var/cache/distfiles/*
 COPY --from=openvpn-user-builder /out/openvpn-user /usr/local/bin/openvpn-user
