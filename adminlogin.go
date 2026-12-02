@@ -146,6 +146,7 @@ func newSessionAuth(app http.Handler, sc sessionAuthConfig) (*sessionAuth, error
 
 	basic := basicAuthMiddleware(app, sc.username, sc.password, pingPath)
 	if sc.guard != nil {
+		sc.guard.setKeySpace(sessionKeySpace) // a lock earned here does not hold in mode basic (the way back)
 		sa.passwordOnly = sc.guard.middleware(keepLockOnBasicSuccess(basic), sc.cfg.trustProxy, sc.cfg.allow, pingPath)
 	} else {
 		sa.passwordOnly = basic
@@ -300,7 +301,7 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 	src := sessionSource(r, sa.cfg.trustProxy)
 	var at *authAttempt
 	if sa.guard != nil && !sa.allowlisted(r) {
-		key := lockKey(src, user)
+		key := sa.guard.lockKey(src, user)
 		if locked, wait := sa.guard.check(key); locked {
 			sa.guard.refuseLocked(w, user, src, wait)
 			return

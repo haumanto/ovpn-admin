@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
@@ -49,20 +50,31 @@ func init() {
 func validateAdminAuthMode(mode, username, password string, insecureNoAuth bool, idle, max time.Duration, allowInsecureHTTP bool) error {
 	switch mode {
 	case adminAuthModeBasic:
-		var set []string
+		var set, setEnv []string
 		if idle != adminSessionIdleDefault {
 			set = append(set, "--admin.session-idle")
+			setEnv = append(setEnv, "--admin.session-idle (OVPN_ADMIN_SESSION_IDLE)")
 		}
 		if max != adminSessionMaxDefault {
 			set = append(set, "--admin.session-max")
+			setEnv = append(setEnv, "--admin.session-max (OVPN_ADMIN_SESSION_MAX)")
 		}
 		if allowInsecureHTTP {
 			set = append(set, "--admin.allow-insecure-http")
+			setEnv = append(setEnv, "--admin.allow-insecure-http (OVPN_ADMIN_ALLOW_INSECURE_HTTP)")
 		}
 		if len(set) > 0 {
-			return fmt.Errorf("%s set, but the mode is basic and the session settings only work with --admin.auth-mode=session-totp: "+
-				"remove the setting (OVPN_ADMIN_SESSION_IDLE, OVPN_ADMIN_SESSION_MAX, OVPN_ADMIN_ALLOW_INSECURE_HTTP), or set --admin.auth-mode=session-totp (OVPN_ADMIN_AUTH_MODE)",
-				joinFlagNames(set))
+			// One paragraph for an operator who is locked out and following the way back (README, UPGRADING). It must
+			// say that the mode change alone is not enough, which settings still stand in the way, and what is true of
+			// the lock afterwards. Do not shorten it back to a flag list.
+			return fmt.Errorf("the panel is in mode basic (--admin.auth-mode=basic) and %s still set, so it does not start: "+
+				"those settings belong to session-totp and do nothing in basic. Changing the mode is not enough on its own. "+
+				"To get back in with the panel password: remove %s from the command line or the environment, then start again "+
+				"(or set --admin.auth-mode=session-totp, OVPN_ADMIN_AUTH_MODE, to keep them). "+
+				"A login lock earned with wrong codes in session-totp does not carry over into mode basic; "+
+				"a lock earned by wrong HTTP Basic passwords still holds for the time the 429 answer names (Retry-After), "+
+				"and a source inside --admin.allow-cidr is never locked",
+				joinFlagNames(set), strings.Join(setEnv, ", "))
 		}
 		return nil
 	case adminAuthModeSessionTOTP:

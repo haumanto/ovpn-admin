@@ -374,7 +374,7 @@ func (sa *sessionAuth) attempt(w http.ResponseWriter, r *http.Request, user, src
 	if sa.guard == nil || sa.allowlisted(r) {
 		return nil, true
 	}
-	key := lockKey(src, user)
+	key := sa.guard.lockKey(src, user)
 	if locked, wait := sa.guard.check(key); locked {
 		sa.guard.refuseLocked(w, user, src, wait)
 		return nil, false

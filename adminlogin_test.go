@@ -264,7 +264,7 @@ func sxWithCookie(req *http.Request, c *http.Cookie) *http.Request {
 }
 
 func (r *sxRig) fails(remote string) int {
-	return r.guard.failureCount(lockKey(sxHost(remote), honestAdminUser))
+	return r.guard.failureCount(r.guard.lockKey(sxHost(remote), honestAdminUser))
 }
 
 func (r *sxRig) entries() int {

@@ -296,6 +296,8 @@ type authGuard struct {
 	ceilingAlert func(res ceilingResult, window time.Duration)
 
 	lockedSeen adminLoginThrottle // audit throttle of the 429 lines
+
+	keySpace string // "" = mode basic; sessionKeySpace = mode session-totp (see lockKeyIn)
 }
 
 func newAuthGuard(cfg authConfig, stateDir string) *authGuard {
@@ -409,10 +411,43 @@ func (l *limitedFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// lockKey is the key of one (source, account) pair: "<address>|<first 16 hex of sha256(user name)>".
+// lockKey is the key of one (source, account) pair: "<address>|<first 16 hex of sha256(user name)>". It is the
+// key of mode basic and has not changed: a lock written by an earlier version keeps holding.
 func lockKey(src, user string) string {
 	sum := sha256.Sum256([]byte(user))
 	return src + "|" + hex.EncodeToString(sum[:8])
+}
+
+// sessionKeySpace names the lock keys of mode session-totp. The login form, enrollment and the password-only
+// paths of that mode share one key space with each other (SPEC D8 rule 1) and none with mode basic.
+const sessionKeySpace = "session-totp"
+
+// lockKeyIn is lockKey inside a key space. The empty space is mode basic's, and is lockKey itself. Any other
+// space hashes the space and the user name together, so the same (source, account) pair has a different key.
+func lockKeyIn(space, src, user string) string {
+	if space == "" {
+		return lockKey(src, user)
+	}
+	return lockKey(src, space+"\x00"+user)
+}
+
+// setKeySpace makes the guard key its locks by space. The session chain calls it when it is built; a guard that
+// nobody calls it on is mode basic's.
+func (g *authGuard) setKeySpace(space string) {
+	g.mu.Lock()
+	g.keySpace = space
+	g.mu.Unlock()
+}
+
+// lockKey is the key of the (source, account) pair in this guard's key space. A lock earned through the
+// session-totp login (wrong codes) therefore does not hold in mode basic, which is the way back from a broken
+// session-totp (the owner who is locked out restarts with --admin.auth-mode=basic and gets in), while wrong
+// Basic passwords still lock under the key mode basic has always used.
+func (g *authGuard) lockKey(src, user string) string {
+	g.mu.Lock()
+	space := g.keySpace
+	g.mu.Unlock()
+	return lockKeyIn(space, src, user)
 }
 
 // keySource is the address part of a lock key.
@@ -871,7 +906,7 @@ func (g *authGuard) middleware(next http.Handler, trustProxy bool, allow []netip
 		}
 		src := g.sourceKey(r, trustProxy)
 		user, _, _ := r.BasicAuth()
-		key := lockKey(src, user)
+		key := g.lockKey(src, user)
 		if locked, wait := g.check(key); locked {
 			g.refuseLocked(w, user, src, wait)
 			return

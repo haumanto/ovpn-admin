@@ -120,8 +120,10 @@ func TestAdminAuthModeBasicRefusesTheSessionSettings(t *testing.T) {
 				t.Errorf("%s: %q does not name %s", c.name, err, want)
 			}
 		}
-		if strings.Count(err.Error(), "\n") != 0 || strings.Count(err.Error(), ". ") != 0 {
-			t.Errorf("%s: not one sentence: %q", c.name, err)
+		// one paragraph (QA F1, the second trap): it says that the mode change alone is not enough; see
+		// TestBasicRefusalIsOneActionableParagraph in authguard_mode_test.go
+		if strings.Count(err.Error(), "\n") != 0 {
+			t.Errorf("%s: not one paragraph: %q", c.name, err)
 		}
 	}
 	// a setting changed in basic mode is refused even without credentials, and --insecure-no-auth does not excuse it

@@ -339,7 +339,7 @@ func (r *enRig) enrollNow() (*http.Cookie, []string, []byte) {
 }
 
 func (r *enRig) failures(remote string) int {
-	return r.guard.failureCount(lockKey(sxHost(remote), honestAdminUser))
+	return r.guard.failureCount(r.guard.lockKey(sxHost(remote), honestAdminUser))
 }
 
 func sessionRequired(rec *httptest.ResponseRecorder) bool {
