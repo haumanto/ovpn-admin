@@ -50,14 +50,18 @@ What changed for you:
 3. **Update the checkout** once the `v0.3.0` tag exists: `git fetch --tags && git checkout v0.3.0`.
 4. **Back up before you upgrade**, as for every release. On a running stack the data is root-owned: the `openvpn` container gives `audit_master/` to `nobody` (mode 700), and the PKI `private` directory is not readable by your user. So the backup runs with `sudo`, and the exit status decides whether it is good. The checksum is printed only if `tar` exits 0 and the archive lists the CA key and `audit_master/`. Only names are printed, never contents.
    ```bash
-   mkdir -p -m 700 backups
+   mkdir -p backups && chmod 700 backups
    ARCHIVE="backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+   LIST="$(mktemp)"
    sudo tar -czf "$ARCHIVE" easyrsa_master ccd_master audit_master \
-     && sudo tar -tzf "$ARCHIVE" | grep -q '^easyrsa_master/pki/private/ca\.key$' \
-     && sudo tar -tzf "$ARCHIVE" | grep -q '^audit_master/' \
-     && sha256sum "$ARCHIVE"
+     && sudo chmod 600 "$ARCHIVE" \
+     && sudo tar -tzf "$ARCHIVE" > "$LIST" \
+     && grep -qx 'easyrsa_master/pki/private/ca.key' "$LIST" \
+     && grep -qx 'audit_master/' "$LIST" \
+     && sudo sha256sum "$ARCHIVE" \
+     && rm -f "$LIST"
    ```
-   If a line fails, the rest does not run and you get no checksum. A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive is root-owned; keep `backups/` at mode 700.
+   If a line fails, the rest does not run, you get no checksum, and the listing file stays in the temp directory (it holds names only). A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive holds the CA private key (`easyrsa_master/pki/private/ca.key`) and must stay owner-only: `backups/` at mode 700, the archive at mode 600, root-owned.
 
    `scripts/upgrade.sh` backs up the same three directories and **not** `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
 5. **Rebuild both images and restart them in order.** `openvpn` changes (the five fixes) and `ovpn-admin` changes (the login, the fixes):
@@ -66,12 +70,12 @@ What changed for you:
    docker compose -p openvpn-master up -d --no-deps openvpn
    docker compose -p openvpn-master up -d --no-deps ovpn-admin
    for i in $(seq 1 30); do
-     curl -fsS -o /dev/null http://127.0.0.1:8080/ping && break
+     curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080/ping && break
      sleep 2
    done
-   curl -fsS http://127.0.0.1:8080/ping
+   curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
    ```
-   `up -d` returns before the panel is listening. The loop waits up to about 60 seconds. QA measured the first `/ping` after `up -d` failing with exit 56, and the same URL answering `200` after 6.69 seconds. One failure in the first seconds after `up -d` is expected and is not a failed upgrade. Only the last `curl` failing means the panel did not come up: then read `docker compose -p openvpn-master logs ovpn-admin`.
+   `up -d` returns before the panel is listening. The loop makes at most 30 attempts. Each attempt is capped at 5 seconds, and each failed attempt is followed by a 2-second sleep, so the loop ends within 30 × (5 + 2) = 210 seconds; the final `curl` adds at most 5 more, 215 seconds in all. A port with nothing listening refuses at once, so there the loop takes 30 × 2 = 60 seconds. QA measured the first `/ping` after `up -d` failing with exit 56, and the same URL answering `200` after 6.69 seconds. One failure in the first seconds after `up -d` is expected and is not a failed upgrade. Only the last `curl` failing means the panel did not come up: then read `docker compose -p openvpn-master logs ovpn-admin`.
 
    **Restarting the `openvpn` container drops every connected VPN client.** Each client stays down until it reconnects. Do this in a quiet window. Start `ovpn-admin` after `openvpn`: the panel shares the network namespace of the `openvpn` container (`network_mode: service:openvpn`). `scripts/upgrade.sh` does the same ordered start, and it restarts `openvpn` too.
 
