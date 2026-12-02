@@ -2,7 +2,7 @@
 
 **Status: local release candidate, not tagged, not published.** Built on top of the `v0.3.0` tag. Nothing is deployed: publishing the release does not upgrade any server, and every upgrade step in [UPGRADING.md](UPGRADING.md#v030--v031) is yours to run.
 
-**This is a base-image refresh, not a feature release.** One HIGH advisory against `busybox`, affecting both images and published after v0.3.0 shipped, turned the `Security scan (SBOM, CVE, dependencies)` workflow red on every push to `master` and on the `v0.3.0` tag. The Go code was scanned in the same runs and is clean. The finding sits in the Alpine base layer of both images.
+**This is a base-image refresh, not a feature release.** In two verified runs of the `Security scan (SBOM, CVE, dependencies)` workflow, the `master` run `46855768545` and the `v0.3.0` tag run `46855883837` (both at the same commit), Trivy reported one HIGH advisory against `busybox` in both images, and the workflow went red. The Go code was scanned in the same runs and is clean. The finding sits in the Alpine base layer of both images.
 
 - **No behaviour change.** No default, flag, environment variable, config file, compose file, login, address plan or database format changed.
 - **No code change** apart from the version string: `main.go` `version` is `0.3.1` `[C]`.
