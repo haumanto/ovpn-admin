@@ -17,9 +17,22 @@
 #              db-init, db-migrate, create a user, give the row a cost 4 hash, a login as nobody (leaves the re-hash in the
 #              spool), rehash-apply, then READ BACK: the hash must be cost 12 and the spool empty. See the inner script.
 #   PAIRED     --security-opt seccomp=<moby v28.0.0 default.json, as committed>   same check, must pass too.
-#   NEGATIVE   the same file with exactly ONE line removed: "pwritev2" (what an old libseccomp amounts to). The check must FAIL,
-#              with EPERM, and the script says which syscall was denied. If it passes, or the container dies before the check
-#              runs, the control is invalid and the script exits 1: a check that passes on every profile proves nothing.
+#   NEGATIVE   the same file with exactly ONE line removed: "pwrite64" (EPERM for one syscall, the effect an old libseccomp has on
+#              a syscall it does not know). The check must FAIL, with EPERM, and the script says which syscall was denied. If it
+#              passes, or the container dies before the check runs, the control is invalid and the script exits 1: a check that
+#              passes on every profile proves nothing.
+#
+# Which syscall the control denies, and why it is pwrite64 and not pwritev2 (the call that broke in the field):
+#   The control only means something if the binary under test really makes the call it is denied. The builder is pinned to
+#   golang:1.26-alpine3.23 (musl 1.2.5), which never calls pwritev2 (musl 1.2.6 does, see Dockerfile.ovpn-admin). Denying a
+#   syscall nobody makes cannot break a write: the check passed with pwritev2 denied, "INVALID CONTROL". Observed instead of
+#   assumed: strace -f -y over the inner script in the pinned image, default profile, showed 91 pwrite64 and 19 fsync calls
+#   on /data/users.db and /data/users.db-journal (SQLite's page and journal writes), plus write/writev on other fds, and
+#   0 pwritev2 calls. pwrite64 is where the page writes land, so removing it makes db-init fail with
+#   "disk I/O error: operation not permitted" and the inner script ends in CHECK-FAIL.
+#   The claim is narrow: this control proves the check sees EPERM for pwrite64 on amd64 with the pinned musl. It does not
+#   prove the check would see pwritev2 (nothing in the pinned image calls it), and it does not replace running the check on
+#   an old-libseccomp host. If the pin or the SQLite path changes, re-observe (strace) and re-pick DENIED.
 #
 # No docker run/create in this file uses seccomp=unconfined, --privileged or --cap-add (a Go test greps for it), and none lowers the bcrypt
 # cost. seccomp=builtin needs Docker 25 or newer. The container is made, fed the inner script with `docker cp` and started
@@ -35,7 +48,7 @@ REPO=$(dirname "$HERE")
 INNER="$HERE/seccomp-write-check-inner.sh"
 PRISTINE="$HERE/seccomp/docker-default-v28.0.0.json"
 PLATFORM=${SECCOMP_CHECK_PLATFORM:-linux/amd64}
-DENIED=pwritev2
+DENIED=pwrite64
 
 skip() {
 	echo "SKIP: $*"
@@ -129,7 +142,7 @@ else
 	overall=1
 	echo "POSITIVE: FAIL (container exit $RC): a write to users.db did not work under this daemon's default seccomp profile"
 	if printf '%s\n' "$OUT" | grep -qi 'operation not permitted'; then
-		echo "POSITIVE: the failing write got EPERM, the same signature as the negative control below: the denied syscall is most likely $DENIED"
+		echo "POSITIVE: the failing write got EPERM, the same signature as the negative control below: a syscall the profile denies (the negative control denies $DENIED; the field case was pwritev2)"
 	fi
 fi
 

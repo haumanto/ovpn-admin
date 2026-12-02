@@ -38,7 +38,7 @@ fail() {
 	fi
 	case "$LAST" in
 	*"operation not permitted"* | *"Operation not permitted"* | *EPERM*)
-		echo "CHECK-FAIL: EPERM on a write is what a syscall denied by the seccomp profile looks like (known case: pwritev2)"
+		echo "CHECK-FAIL: EPERM on a write is what a syscall denied by the seccomp profile looks like (the control denies pwrite64; the field case was pwritev2 on old libseccomp)"
 		;;
 	esac
 	exit 1
