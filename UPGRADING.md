@@ -50,18 +50,18 @@ What changed for you:
 3. **Update the checkout** once the `v0.3.0` tag exists: `git fetch --tags && git checkout v0.3.0`.
 4. **Back up before you upgrade**, as for every release. On a running stack the data is root-owned: the `openvpn` container gives `audit_master/` to `nobody` (mode 700), and the PKI `private` directory is not readable by your user. So the backup runs with `sudo`, and the exit status decides whether it is good. The checksum is printed only if `tar` exits 0 and the archive lists the CA key and `audit_master/`. Only names are printed, never contents.
    ```bash
-   mkdir -p backups && chmod 700 backups
-   ARCHIVE="backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
-   LIST="$(mktemp)"
-   sudo tar -czf "$ARCHIVE" easyrsa_master ccd_master audit_master \
+   install -d -m 700 backups \
+     && ARCHIVE="backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" \
+     && LIST="$(mktemp)" \
+     && sudo tar -czf "$ARCHIVE" easyrsa_master ccd_master audit_master \
      && sudo chmod 600 "$ARCHIVE" \
      && sudo tar -tzf "$ARCHIVE" > "$LIST" \
-     && grep -qx 'easyrsa_master/pki/private/ca.key' "$LIST" \
-     && grep -qx 'audit_master/' "$LIST" \
+     && grep -Fqx 'easyrsa_master/pki/private/ca.key' "$LIST" \
+     && grep -Fqx 'audit_master/' "$LIST" \
      && sudo sha256sum "$ARCHIVE" \
      && rm -f "$LIST"
    ```
-   If a line fails, the rest does not run, you get no checksum, and the listing file stays in the temp directory (it holds names only). A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive holds the CA private key (`easyrsa_master/pki/private/ca.key`) and must stay owner-only: `backups/` at mode 700, the archive at mode 600, root-owned.
+   `install -d -m 700` creates `backups/` or tightens it to 700, and it fails if it cannot (for example a root-owned `backups/` that you do not own). It is the first link of the chain, so a directory that is not owner-only ends the block with no checksum. The two `grep -Fqx` checks match the whole line as a fixed string, so `caXkey` is not taken for `ca.key`. `tar --mode` sets the modes of the files inside the archive, not the archive itself, so the `chmod 600` stays in the chain. If a line fails, the rest does not run, you get no checksum, and the listing file stays in the temp directory (it holds names only). A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive holds the CA private key (`easyrsa_master/pki/private/ca.key`) and must stay owner-only: `backups/` at mode 700, the archive at mode 600, root-owned.
 
    `scripts/upgrade.sh` backs up the same three directories and **not** `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
 5. **Rebuild both images and restart them in order.** `openvpn` changes (the five fixes) and `ovpn-admin` changes (the login, the fixes):
@@ -75,7 +75,7 @@ What changed for you:
    done
    curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
    ```
-   `up -d` returns before the panel is listening. The loop makes at most 30 attempts. Each attempt is capped at 5 seconds, and each failed attempt is followed by a 2-second sleep, so the loop ends within 30 × (5 + 2) = 210 seconds; the final `curl` adds at most 5 more, 215 seconds in all. A port with nothing listening refuses at once, so there the loop takes 30 × 2 = 60 seconds. QA measured the first `/ping` after `up -d` failing with exit 56, and the same URL answering `200` after 6.69 seconds. One failure in the first seconds after `up -d` is expected and is not a failed upgrade. Only the last `curl` failing means the panel did not come up: then read `docker compose -p openvpn-master logs ovpn-admin`.
+   `up -d` returns before the panel is listening. The loop makes at most 30 attempts. Each attempt is capped at 5 seconds, and each failed attempt is followed by a 2-second sleep, so the loop ends in about 30 × (5 + 2) = 210 seconds; the final `curl` adds at most 5 more. That is about 215 seconds of waiting plus process and scheduling overhead, not a hard 215-second ceiling. A run against a peer that accepts the connection and never answers took 215.708 seconds (31 requests, each ending in `curl: (28)` after 5 seconds). A port with nothing listening refuses at once, so there the loop takes 30 × 2 = 60 seconds. QA measured the first `/ping` after `up -d` failing with exit 56, and the same URL answering `200` after 6.69 seconds. One failure in the first seconds after `up -d` is expected and is not a failed upgrade. Only the last `curl` failing means the panel did not come up: then read `docker compose -p openvpn-master logs ovpn-admin`.
 
    **Restarting the `openvpn` container drops every connected VPN client.** Each client stays down until it reconnects. Do this in a quiet window. Start `ovpn-admin` after `openvpn`: the panel shares the network namespace of the `openvpn` container (`network_mode: service:openvpn`). `scripts/upgrade.sh` does the same ordered start, and it restarts `openvpn` too.
 
