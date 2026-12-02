@@ -367,7 +367,14 @@ func (s *totpStore) commit(res totpResult) totpResult {
 }
 
 // current says whether res was made against the enrollment that is current now.
-func (s *totpStore) current(res totpResult) bool { return res.enr != nil && s.cur.Load() == res.enr }
+func (s *totpStore) current(res totpResult) bool { return s.currentEnrollment(res.enr) }
+
+// currentEnrollment says whether enr is the enrollment that is current now. nil never is. It is the one test of "the
+// second factor was replaced since" for BOTH proof kinds: a six-digit code carries the enrollment verify compared it
+// with, a recovery code the enrollment consumeRecoveryFor spent it in.
+func (s *totpStore) currentEnrollment(enr *totpEnrollment) bool {
+	return enr != nil && s.cur.Load() == enr
+}
 
 // check is verify and commit in one step, for callers whose proof of identity is the code alone.
 func (s *totpStore) check(code string, now time.Time) totpResult {
@@ -395,9 +402,18 @@ func (s *totpStore) recoveryRemaining() int {
 // code is not consumed. ok is true once, for a hash of this enrollment that is still unused; remaining is
 // the number of recovery codes left after the call.
 func (s *totpStore) consumeRecovery(hash string) (ok bool, remaining int, err error) {
-	enr := s.cur.Load()
+	_, ok, remaining, err = s.consumeRecoveryFor(hash)
+	return ok, remaining, err
+}
+
+// consumeRecoveryFor is consumeRecovery that also returns the enrollment the code was compared with and spent in
+// (nil when none is enrolled). A caller that goes on to issue something (a session) must check, just before it hands
+// it out, that this enrollment is still current (currentEnrollment): a rotation that committed after the spend has
+// ended every session it could see, and one made later than that is not among them.
+func (s *totpStore) consumeRecoveryFor(hash string) (enr *totpEnrollment, ok bool, remaining int, err error) {
+	enr = s.cur.Load()
 	if enr == nil {
-		return false, 0, nil
+		return nil, false, 0, nil
 	}
 	var match string
 	for _, h := range enr.hashes { // no early exit: the time does not tell which one matched
@@ -406,10 +422,10 @@ func (s *totpStore) consumeRecovery(hash string) (ok bool, remaining int, err er
 		}
 	}
 	if match == "" {
-		return false, enr.remaining(), nil
+		return enr, false, enr.remaining(), nil
 	}
 	ok, err = enr.replay.consume(match)
-	return ok, enr.remaining(), err
+	return enr, ok, enr.remaining(), err
 }
 
 // enroll replaces the second factor: a new secret and new recovery hashes, none used (D11, D12). The file is

@@ -371,9 +371,12 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
 		return
 	}
-	if !f.recovery && !sa.totp.current(f.res) {
+	if !sa.totp.currentEnrollment(f.enr) {
 		// The second factor was replaced after the code was spent and before the session existed (a re-enrollment
-		// ends every other session, and this one was made too late for that). It is not honoured.
+		// ends every other session, and this one was made too late for that). It is not honoured. This holds for BOTH
+		// proof kinds, against the enrollment the proof was compared with and spent in (f.enr): a recovery code is
+		// spent at compare time, so a rotation can commit between that and this line, and the revoke of that rotation
+		// never saw this session. A recovery login that nothing rotated is not affected: the identity is unchanged.
 		sa.sessions.revoke(token)
 		log.Warnf("session-totp: login refused remote=%s: the second factor was re-enrolled while it was in flight", r.RemoteAddr)
 		writeSessionText(w, http.StatusUnauthorized, adminLoginFailedBody)

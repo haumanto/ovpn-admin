@@ -426,6 +426,10 @@ type secondFactorResult struct {
 	remaining int  // recovery codes left, when recovery
 	res       totpResult
 	refused   error // a right recovery code whose use could not be stored: the request is refused
+	// enr is the enrollment the proof was checked against, whichever kind it was: the one verify compared a six-digit
+	// code with, the one consumeRecoveryFor spent a recovery code in. The login asks the store whether it is still
+	// current just before it hands a session out (Auditor residual 1), so both kinds are held to one rule.
+	enr *totpEnrollment
 }
 
 // checkSecondFactor tests a code, six digits or a recovery code, the way the login does. NEITHER kind is spent
@@ -438,14 +442,14 @@ type secondFactorResult struct {
 func (sa *sessionAuth) checkSecondFactor(code string, credsOK bool) secondFactorResult {
 	_, sixDigits := normalizeTOTPCode(code)
 	res := sa.totp.verify(code, sa.now())
-	f := secondFactorResult{ok: res.OK, res: res}
+	f := secondFactorResult{ok: res.OK, res: res, enr: res.enr}
 	if !sixDigits && credsOK {
-		ok, remaining, err := sa.totp.consumeRecovery(totpRecoveryHash(normalizeRecoveryCode(code)))
+		enr, ok, remaining, err := sa.totp.consumeRecoveryFor(totpRecoveryHash(normalizeRecoveryCode(code)))
 		if err != nil {
 			log.Errorf("session-totp: a recovery code was refused because its use could not be stored: %v", err)
 			f.refused = err
 		}
-		f.ok, f.recovery, f.remaining = ok, ok, remaining
+		f.ok, f.recovery, f.remaining, f.enr = ok, ok, remaining, enr
 	}
 	return f
 }

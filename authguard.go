@@ -411,8 +411,9 @@ func (l *limitedFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// lockKey is the key of one (source, account) pair: "<address>|<first 16 hex of sha256(user name)>". It is the
-// key of mode basic and has not changed: a lock written by an earlier version keeps holding.
+// lockKey is the key of one (source, account) pair in mode basic: "<address>|<first 16 hex of sha256(user name)>".
+// It is the key v0.2.1 wrote and it has not changed: a lock written by an earlier version keeps holding, and an
+// earlier version reads what this one writes for mode basic.
 func lockKey(src, user string) string {
 	sum := sha256.Sum256([]byte(user))
 	return src + "|" + hex.EncodeToString(sum[:8])
@@ -422,13 +423,23 @@ func lockKey(src, user string) string {
 // paths of that mode share one key space with each other (SPEC D8 rule 1) and none with mode basic.
 const sessionKeySpace = "session-totp"
 
-// lockKeyIn is lockKey inside a key space. The empty space is mode basic's, and is lockKey itself. Any other
-// space hashes the space and the user name together, so the same (source, account) pair has a different key.
+// lockKeyIn is lockKey inside a key space. The empty space is mode basic's, and is lockKey itself.
+//
+// The two spaces are disjoint BY SHAPE, not by a hash: a basic key has exactly one "|" ("<address>|<16 hex>"), a
+// session-totp key has two and names its space in the middle ("<address>|session-totp|<16 hex>"). The user name is
+// only ever hashed into the last part, so nothing an attacker types as a user name (the Basic user name of mode
+// basic is whatever the client claims) can turn a key of one space into a key of the other. Before, the space was
+// hashed in together with the user name, and "session-totp\x00alice" as a Basic user name was the preimage of the
+// session key of "alice" (Auditor residual 2).
+//
+// Basic keeps the v0.2.1 form on purpose, and its discriminator is the absence of a tag, which is what v0.2.1 wrote:
+// the file stays readable by the version before in both directions, and no old lock needs rewriting.
 func lockKeyIn(space, src, user string) string {
 	if space == "" {
 		return lockKey(src, user)
 	}
-	return lockKey(src, space+"\x00"+user)
+	sum := sha256.Sum256([]byte(user))
+	return src + "|" + space + "|" + hex.EncodeToString(sum[:8])
 }
 
 // setKeySpace makes the guard key its locks by space. The session chain calls it when it is built; a guard that
@@ -456,21 +467,43 @@ func keySource(key string) string {
 	return src
 }
 
-// validSourceKey accepts the keys lockKey makes. An entry of the earlier format (the bare address) is not
-// valid: it belonged to the lock that covered everybody behind one address, and is dropped at load.
+// validSourceKey accepts the keys lockKeyIn makes, of either space, and nothing else. An entry of the earlier format
+// (the bare address) is not valid: it belonged to the lock that covered everybody behind one address, and is dropped
+// at load.
 func validSourceKey(s string) bool {
-	src, h, ok := strings.Cut(s, "|")
-	if !ok || len(h) != 16 {
-		return false
+	_, _, ok := parseLockKey(s)
+	return ok
+}
+
+// parseLockKey takes a key apart: the address, the key space it belongs to ("" = mode basic, sessionKeySpace =
+// mode session-totp) and whether it is a key at all. It is the inverse of lockKeyIn and the one place the two shapes
+// are told apart. A key whose space is not one this program knows is not valid: it is dropped at load, never read as
+// basic.
+func parseLockKey(s string) (src, space string, ok bool) {
+	src, rest, found := strings.Cut(s, "|")
+	if !found {
+		return "", "", false
+	}
+	h := rest
+	if sp, hash, tagged := strings.Cut(rest, "|"); tagged {
+		if sp != sessionKeySpace {
+			return "", "", false
+		}
+		space, h = sp, hash
+	}
+	if len(h) != 16 {
+		return "", "", false
 	}
 	if _, err := hex.DecodeString(h); err != nil {
-		return false
+		return "", "", false
 	}
 	if src == "unknown" {
-		return true
+		return src, space, true
 	}
-	_, err := netip.ParseAddr(src)
-	return err == nil
+	if _, err := netip.ParseAddr(src); err != nil {
+		return "", "", false
+	}
+	return src, space, true
 }
 
 // expiredLocked: nothing in e matters any more.
