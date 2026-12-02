@@ -2,7 +2,7 @@
 
 **Status: local release candidate, not tagged, not published.** Built on top of the `v0.3.0` tag. Nothing is deployed: publishing the release does not upgrade any server, and every upgrade step in [UPGRADING.md](UPGRADING.md#v030--v031) is yours to run.
 
-**This is a base-image refresh, not a feature release.** Two HIGH advisories against `busybox`, published after v0.3.0 shipped, turned the `Security scan (SBOM, CVE, dependencies)` workflow red on every push to `master` and on the `v0.3.0` tag. The Go code was scanned in the same runs and is clean. Both findings sit in the Alpine base layer of the two images.
+**This is a base-image refresh, not a feature release.** One HIGH advisory against `busybox`, affecting both images and published after v0.3.0 shipped, turned the `Security scan (SBOM, CVE, dependencies)` workflow red on every push to `master` and on the `v0.3.0` tag. The Go code was scanned in the same runs and is clean. The finding sits in the Alpine base layer of both images.
 
 - **No behaviour change.** No default, flag, environment variable, config file, compose file, login, address plan or database format changed.
 - **No code change** apart from the version string: `main.go` `version` is `0.3.1` `[C]`.
@@ -53,7 +53,7 @@ Full steps: [UPGRADING.md](UPGRADING.md#v030--v031).
 - **The images already published for v0.3.0 keep the advisory.** Rebuilding is the fix. A running v0.3.0 stack is not made safer by anything in this release until its images are rebuilt and restarted.
 - **The scan result is a measurement of one day.** It was taken against the vulnerability database of the day of the run. A new advisory against the base image can turn the gate red again without any change here.
 - **The revision is read at build time.** The images get whatever `busybox` revision the Alpine branch holds on the day of the build, and that is the point of the upgrade line. A later build may carry a newer revision than the one measured below.
-- **Whether anyone was exposed was not assessed.** The advisory concerns the busybox HTTP daemon (`httpd`). The word `httpd` does not appear anywhere in this repository, so the product does not start it by design; that was a search of the tree, not a check of a running container. This release does not claim that any server was reachable through it. It removes a finding from the scan and puts the fixed package in the shipped bytes.
+- **Whether anyone was exposed was not assessed.** The advisory concerns the busybox HTTP daemon (`httpd`). Outside this note, the word `httpd` does not appear in the code, configuration or compose files of this repository, so the product does not start it by design; that was a search of tracked files, not a check of a running container. This release does not claim that any server was reachable through it. It removes a finding from the scan and puts the fixed package in the shipped bytes.
 - **arm64 was not built or scanned.** The measurements below are `linux/amd64`, the platform the scan workflow builds.
 - **The suite has two known slow or flaky tests, unchanged from v0.3.0:** `TestBanScriptUserNameEdges` can hang under heavy load (named-pipe test, needs `bash` and `python3`), and `TestBanGateWatcherSweepsAtStart` is a known teardown flake. This release causes neither and fixes neither.
 - **Everything else in the v0.3.0 known limitations list is unchanged.**
