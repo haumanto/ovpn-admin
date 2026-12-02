@@ -73,6 +73,19 @@ func logAlways(format string, args ...interface{}) {
 	l.Warnf(format, args...)
 }
 
+// report writes the Notice of an open to the process log, once. An ordinary notice is a warning and follows
+// --log.level; an Unsafe one is written whatever the level is, because a quiet level must not be able to hide
+// that the secret is world-readable (the same rule as the setup code and the bootstrap notice).
+func (rep totpOpenReport) report() {
+	switch {
+	case rep.Notice == "":
+	case rep.Unsafe:
+		logAlways("%s", rep.Notice)
+	default:
+		log.Warn(rep.Notice)
+	}
+}
+
 // refuseLogSettings prints the refusal of a bad --log.level / --log.format to stderr as a fatal line and exits 1. It is
 // independent of the settings it refuses.
 func refuseLogSettings(err error) {

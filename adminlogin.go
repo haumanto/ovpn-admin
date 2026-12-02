@@ -53,7 +53,9 @@ import (
 // adminLoginFailedBody is the one answer to every wrong combination of user name, password and code (D3). It
 // says nothing about which of them was wrong, and a wrong user name, a wrong password, a wrong code, a
 // replayed code and a code that is not six digits all get exactly these bytes. The only addition is the
-// clock hint of D6, and that depends on the code alone.
+// clock hint of D6, and that is given only to a request whose user name and password were right: before the
+// password is known the caller gets the generic text, so a wrong password cannot be used to learn that a code was
+// close to a time step. The drift itself is always in the audit line (auditLoginFailure), whatever the password was.
 const (
 	adminLoginFailedBody = "Login failed. Check the user name, the password and the code.\n"
 	adminClockHintLine   = "If the code looks right, check the clock of your phone.\n"
@@ -358,7 +360,7 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		h.Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		body := adminLoginFailedBody
-		if res.ClockHint() {
+		if credsOK && res.ClockHint() { // the hint is for the owner: never before the password is right
 			body += adminClockHintLine
 		}
 		_, _ = w.Write([]byte(body))

@@ -658,9 +658,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if rep.Notice != "" {
-			log.Warn(rep.Notice)
-		}
+		rep.report() // an exposed-secret notice is written at every --log.level (totpOpenReport.report)
 		if !store.Enrolled() {
 			// D11: bootstrap. The panel is closed (only the login page, the enrollment and its password-only paths
 			// answer). A one-time setup code is printed once in this log and sent nowhere else; a first run and a

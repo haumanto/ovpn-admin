@@ -126,7 +126,7 @@ The two session settings and the insecure flag are refused at start when the mod
 
 The shipped `docker-compose.yaml` does not pass these variables. To use `session-totp` under compose, add `OVPN_ADMIN_AUTH_MODE: "session-totp"` to the `environment` of the `ovpn-admin` service and recreate that container.
 
-**What the operator sees.** A login page with user name, password and code, sent in one request. A wrong user name, password or code gets the same message. A session lasts until it is idle or past its maximum, or until Log out. The panel keeps sessions in memory: a restart ends every session, and the operator logs in again. At most eight sessions are live at once.
+**What the operator sees.** A login page with user name, password and code, sent in one request. A wrong user name, password or code gets the same message. The one addition: when the user name and the password are right and the code fits a time step close to now, the message adds a line to check the clock of the phone. A wrong password or user name never gets that line, so it cannot be used to learn that a code was close. The audit line of a refused login records the time-step distance whether or not the password was right. A session lasts until it is idle or past its maximum, or until Log out. The panel keeps sessions in memory: a restart ends every session, and the operator logs in again. At most eight sessions are live at once.
 
 **First start and enrolment.**
 

@@ -626,7 +626,7 @@ func (sa *sessionAuth) reenrollBegin(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = recordTOTPLine(sessionActor(sess.user), auditActTOTPEnroll, sess.user, src, false, detail, auditSecrets(pass, code))
 		body := adminReenrollFailedBody
-		if f.res.ClockHint() {
+		if credsOK && f.res.ClockHint() { // as at the login: the hint is given only after the password is right
 			body += adminClockHintLine
 		}
 		writeSessionText(w, http.StatusUnauthorized, body)

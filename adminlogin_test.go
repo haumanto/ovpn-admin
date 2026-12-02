@@ -678,12 +678,15 @@ func TestLoginTheAnswerNamesNoFactor(t *testing.T) {
 func TestLoginClockHint(t *testing.T) {
 	r := newSxRig(t, sxOpts{})
 	step := r.codeAt
-	// two steps off: refused, with the hint of D6, and the hint depends on the code only (the password may be wrong too)
-	for _, pass := range []string{honestAdminPass, "wrong"} {
-		rec := r.postLogin(loopback, honestAdminUser, pass, step(2))
-		if rec.Code != http.StatusUnauthorized || rec.Body.String() != adminLoginFailedBody+adminClockHintLine {
-			t.Errorf("password %q, code two steps off: %d %q", pass, rec.Code, rec.Body.String())
-		}
+	// two steps off: refused. The hint of D6 is given only when the user name and the password are right; a wrong
+	// password gets the generic text, byte for byte (Auditor residual 4: the hint must not answer before the password is known).
+	rec := r.postLogin(loopback, honestAdminUser, honestAdminPass, step(2))
+	if rec.Code != http.StatusUnauthorized || rec.Body.String() != adminLoginFailedBody+adminClockHintLine {
+		t.Errorf("right password, code two steps off: %d %q", rec.Code, rec.Body.String())
+	}
+	rec = r.postLogin(loopback, honestAdminUser, "wrong", step(2))
+	if rec.Code != http.StatusUnauthorized || rec.Body.String() != adminLoginFailedBody {
+		t.Errorf("wrong password, code two steps off: %d %q, want the generic text with no hint", rec.Code, rec.Body.String())
 	}
 	// a drifted code is not accepted, and not remembered either
 	if rec := r.postLogin(loopback, honestAdminUser, honestAdminPass, step(-2)); rec.Code != http.StatusUnauthorized {

@@ -146,7 +146,13 @@ func (sa *sessionAuth) auditLoginFailure(user, pass, code, src string, credsOK, 
 	secrets := auditSecrets(code, pass)
 	switch {
 	case !credsOK:
-		recordTOTPLineThrottled(claimedActor(user), auditActSessionLoginFail, user, src, "user name or password rejected", secrets)
+		detail := "user name or password rejected"
+		if f.res.ClockHint() {
+			// the answer to the caller is the generic text (the hint is only for a request whose password was right);
+			// the operator still sees that the code was a near miss in time
+			detail += "; the code also failed: " + f.res.Detail()
+		}
+		recordTOTPLineThrottled(claimedActor(user), auditActSessionLoginFail, user, src, detail, secrets)
 	case !enrolled:
 		// there is no code to guess before an enrollment, so this is a password-only event and not a code failure
 		recordTOTPLineThrottled(claimedActor(user), auditActSessionLoginFail, user, src,

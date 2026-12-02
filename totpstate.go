@@ -220,6 +220,9 @@ type totpOpenReport struct {
 	Outcome   totpOutcome
 	AsidePath string // totpStateDamaged: where the damaged file went
 	Notice    string // one line for the log; empty when there is nothing to say
+	// Unsafe marks a Notice that tells the operator the second-factor seed is exposed (a state file readable beyond its
+	// owner). That line must reach the operator at every --log.level, so report() prints it with logAlways.
+	Unsafe bool
 }
 
 // totpEnrollment is one secret with its recovery hashes and its replay rule. It is never changed after it
@@ -293,7 +296,8 @@ func openTOTPStore(dir string, now time.Time) (*totpStore, totpOpenReport, error
 
 	rep.Outcome = totpStateLoaded
 	if mode&0o077 != 0 {
-		rep.Notice = fmt.Sprintf("the TOTP state file %s has mode %04o, expected 0600: it holds the secret in the clear", s.path, mode)
+		rep.Notice = fmt.Sprintf("the TOTP state file %s has mode %04o, expected 0600: it holds the secret in the clear; fix it with: chmod 600 %q", s.path, mode, s.path)
+		rep.Unsafe = true
 	}
 	enr := &totpEnrollment{secret: d.secret, hashes: d.hashes, gen: 1}
 	enr.replay = newTOTPReplay(d.step, now, s.persistFor(enr))
