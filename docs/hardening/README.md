@@ -34,6 +34,7 @@ What an attacker can try:
 ### What the application does itself
 
 * Refuses to start without `BASIC_USERNAME` and `BASIC_PASSWORD` (compose). `OVPN_MASTER_TOKEN` is optional: without it the sync is off and the PKI and CCD download endpoints answer 403 (`docker-compose.yaml`, `main.go`: `validateSyncTokenConfig`, `syncTokenMatches`). It compares credentials in constant time (`main.go:786-787`).
+* With `--admin.auth-mode=session-totp` the web UI and the API use a login page with a password and a six-digit code, and a session cookie, instead of Basic Auth. Basic Auth then covers `/metrics` and the sync downloads only. Details and the way back: [README, Panel login with TOTP](../../README.md#panel-login-with-totp).
 * Listens on port 8080 on all interfaces of the `openvpn` container's network namespace, because `--listen.host` is empty by default (`main.go:73`, `main.go:684`). Compose publishes it on the host only as `127.0.0.1:8080` (`docker-compose.yaml:85`). It is not bound to loopback inside the container, so the tunnel fence (see the threat model) is what keeps VPN clients off the panel.
 * Writes `auth failed remote=<address> path=<path>` (warn level) when a request carries wrong credentials (`main.go:794`). Behind a proxy `remote` is the proxy address, so this line is for detection, not for banning.
 * Sets `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `Cache-Control: no-store` on `/api/` answers (`main.go:811-816`).
@@ -96,6 +97,15 @@ Notes on the nginx file:
 * The rate limit is 10 requests per second per address with a burst of 30. The web UI loads a handful of files per page, so normal use stays far below it; lower `rate` if you want it tighter.
 * If nginx itself is behind another proxy or CDN, `$remote_addr` is that proxy. Restore the client address first (`set_real_ip_from` plus `real_ip_header`) or fail2ban will ban your proxy.
 * The upstream is `127.0.0.1:8080`. If nginx runs in a container, point it at an address that container can reach and keep 8080 closed to everything else.
+
+### Session-totp and the reverse proxy
+
+Only needed with `--admin.auth-mode=session-totp`. The proxy still terminates TLS, and nothing about that changes. Four things must stay true:
+
+* **Forward the two headers the panel reads.** With `--admin.trust-proxy` (compose sets it to `true`) the panel takes the client address from the last `X-Forwarded-For` and decides whether a request is secure from the last `X-Forwarded-Proto`. The example sets both: `proxy_set_header X-Forwarded-For $remote_addr;` and `proxy_set_header X-Forwarded-Proto $scheme;`. Keep them.
+* **Do not strip or rewrite the session cookie.** On login the panel sends `Set-Cookie`, and the browser sends the cookie back in `Cookie`. The example does not hide `Set-Cookie`, does not rewrite it (`proxy_cookie_path`, `proxy_cookie_domain`) and does not change `Cookie`. Keep it that way. If you add such a line, test a login in a browser after the change.
+* **Know the cookie.** It is `HttpOnly` and `SameSite=Strict`, its `Path` is the panel's base URL, and it has no `Domain`. While `--admin.allow-insecure-http` is off it is also `Secure` and named `__Secure-ovpn-admin-session`. With the flag on, it is neither, and it is named `ovpn-admin-session`.
+* **Do not use `--admin.allow-insecure-http` behind a proxy that already does TLS.** The flag turns off two things together: the transport rule (the panel accepts the login and the session over plain HTTP from any address) and the cookie's `Secure` attribute and `__Secure-` name. It exists for a lab only.
 
 ### 3. Install the fail2ban filters and jails
 

@@ -4,7 +4,8 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
-* [v0.2.0 → v0.2.1](#v020--v021) (this release)
+* [v0.2.1 → v0.3.0](#v021--v030) (next release, not tagged yet)
+* [v0.2.0 → v0.2.1](#v020--v021)
 * [v0.1.13 → v0.2.0](#v0113--v020)
 * [v0.1.12 → v0.1.13](#v0112--v0113)
 * [v0.1.0 → v0.1.1](#v010--v011)
@@ -22,6 +23,43 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.2.1 → v0.3.0
+
+Status: release candidate, not tagged yet. **Nothing changes unless you ask for it.** The new login with a six-digit code is off by default. No flag is required, no config file is rewritten, and a compose file you do not edit behaves as before. See [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md).
+
+**The way back, first.** If you turn the new login on and want the old one back, set `OVPN_ADMIN_AUTH_MODE=basic` (or `--admin.auth-mode=basic`) in your compose file, then run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`. A plain `restart` does not read a changed environment. That is all it takes. It is also the way back for a lost phone (step 7).
+
+What changed for you:
+
+- A new option, `--admin.auth-mode=session-totp`, for a login with the password and a six-digit code from an authenticator app. The default is `basic`, the login of v0.2.1.
+- In `session-totp` only: the enrolment page shows a QR code for the panel operator's own authenticator app, next to the secret text and the link.
+
+1. **Nothing to check or migrate first.** No address plan change, no rewritten file. Your ccd files, PKI and `openvpn.conf` are not touched.
+2. **Note your current version** (`git describe --tags --always`, or the image tags). You need it for a rollback.
+3. **Update the checkout** once the `v0.3.0` tag exists: `git fetch --tags && git checkout v0.3.0`.
+4. **Back up before you upgrade**, as for every release:
+   ```bash
+   mkdir -p -m 700 backups
+   tar -czf backups/pre-v0.3.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz easyrsa_master ccd_master audit_master
+   sha256sum backups/pre-v0.3.0-*.tar.gz
+   ```
+   `scripts/upgrade.sh` backs up the same three directories and not `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
+5. **Rebuild and restart `ovpn-admin`.** This release changes the panel only. The `openvpn` image and its files are the same as in v0.2.1, so you do not need to restart `openvpn`, and restarting it drops connected clients.
+   ```bash
+   docker compose -p openvpn-master build --pull ovpn-admin
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   curl -fsS http://127.0.0.1:8080/ping
+   ```
+   With the default `basic` mode the panel behaves as before. Check it with your usual Basic Auth login.
+6. **Turn `session-totp` on (optional).** Add `OVPN_ADMIN_AUTH_MODE: "session-totp"` to the `environment` of the `ovpn-admin` service in your compose file, then run the command of step 5 again.
+   - Read the one-time setup code in the panel's log: `docker compose -p openvpn-master logs ovpn-admin`. Look for the line `SETUP CODE`. It lasts 15 minutes; a restart makes a new one.
+   - While no secret is enrolled the panel is closed. Enrol on the login page with the user name, password and setup code. Scan the QR code, or enter the secret, and confirm with one code from the app.
+   - Save the ten recovery codes that the panel shows once.
+   - Full description and limits: [README, Panel login with TOTP](README.md#panel-login-with-totp).
+7. **If you are locked out** (the phone is lost and you have no recovery code): set `OVPN_ADMIN_AUTH_MODE=basic` in the compose file, run the command of step 5, and log in with Basic Auth. The second factor stays enrolled. To enrol a new phone later, stop the panel, delete `state_master/admin-totp.json` on the host (the directory is root-owned: use `sudo`), set `session-totp` again and start. The panel comes back closed and prints a new setup code. Deleting the file discards the old second factor.
+8. **Verify.** In `session-totp`, `curl -s http://127.0.0.1:8080/api/session` answers the three fields `mode`, `enrolled` and `authenticated`. In `basic`, the Basic Auth login works as before.
+9. **Rollback.** Before you roll back, set `OVPN_ADMIN_AUTH_MODE` back to `basic` or remove it, so the panel is not left in `session-totp` by accident. Then check out your previous tag and rebuild and start `ovpn-admin` as in step 5. Nothing in `easyrsa_master`, `ccd_master` or `audit_master` changes format in this release.
 
 ## v0.2.0 → v0.2.1
 

@@ -33,7 +33,7 @@ An example of dashboard made using ovpn-admin metrics:
 
 ## Installation
 
-Release notes for this version: [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md) (v0.2.1). Previous release: [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md), then [RELEASE-v0.1.13.md](RELEASE-v0.1.13.md), then [RELEASE-v0.1.12.md](RELEASE-v0.1.12.md), then [RELEASE-v0.1.11.md](RELEASE-v0.1.11.md), then [RELEASE-v0.1.10.md](RELEASE-v0.1.10.md), then [RELEASE-v0.1.9.md](RELEASE-v0.1.9.md). Earlier releases: [RELEASE-v0.1.8.md](RELEASE-v0.1.8.md) (published with the v0.1.8 release), [RELEASE-v0.1.7.md](RELEASE-v0.1.7.md) (published with the v0.1.7 release), [RELEASE-v0.1.6.md](RELEASE-v0.1.6.md) (published with the v0.1.6 release), [RELEASE-v0.1.5.md](RELEASE-v0.1.5.md), [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md), [RELEASE-v0.1.3.md](RELEASE-v0.1.3.md), [RELEASE-v0.1.2.md](RELEASE-v0.1.2.md), [RELEASE-v0.1.1.md](RELEASE-v0.1.1.md), [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md). Upgrading from v0.1.0 to v0.1.4: [UPGRADING.md](UPGRADING.md). Upgrading from v0.1.4 to v0.1.5: [UPGRADING.md](UPGRADING.md#v014--v015). Upgrading from v0.1.5 to v0.1.6: [UPGRADING.md](UPGRADING.md#v015--v016). Upgrading from v0.1.6 to v0.1.7: [UPGRADING.md](UPGRADING.md#v016--v017). Upgrading from v0.1.7 to v0.1.8: [UPGRADING.md](UPGRADING.md#v017--v018). Upgrading from v0.1.8 to v0.1.9: [UPGRADING.md](UPGRADING.md#v018--v019). Upgrading from v0.1.9 to v0.1.10: [UPGRADING.md](UPGRADING.md#v019--v0110). Upgrading from v0.1.10 to v0.1.11: [UPGRADING.md](UPGRADING.md#v0110--v0111). Upgrading from v0.1.11 to v0.1.12: [UPGRADING.md](UPGRADING.md#v0111--v0112). Upgrading from v0.1.12 to v0.1.13: [UPGRADING.md](UPGRADING.md#v0112--v0113). Upgrading from v0.1.13 to v0.2.0: [UPGRADING.md](UPGRADING.md#v0113--v020). Upgrading from v0.2.0 to v0.2.1: [UPGRADING.md](UPGRADING.md#v020--v021).
+Release notes for the next version, v0.3.0 (not tagged yet): [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md). Current tagged release: [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md). Previous release: [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md), then [RELEASE-v0.1.13.md](RELEASE-v0.1.13.md), then [RELEASE-v0.1.12.md](RELEASE-v0.1.12.md), then [RELEASE-v0.1.11.md](RELEASE-v0.1.11.md), then [RELEASE-v0.1.10.md](RELEASE-v0.1.10.md), then [RELEASE-v0.1.9.md](RELEASE-v0.1.9.md). Earlier releases: [RELEASE-v0.1.8.md](RELEASE-v0.1.8.md) (published with the v0.1.8 release), [RELEASE-v0.1.7.md](RELEASE-v0.1.7.md) (published with the v0.1.7 release), [RELEASE-v0.1.6.md](RELEASE-v0.1.6.md) (published with the v0.1.6 release), [RELEASE-v0.1.5.md](RELEASE-v0.1.5.md), [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md), [RELEASE-v0.1.3.md](RELEASE-v0.1.3.md), [RELEASE-v0.1.2.md](RELEASE-v0.1.2.md), [RELEASE-v0.1.1.md](RELEASE-v0.1.1.md), [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md). Upgrading from v0.1.0 to v0.1.4: [UPGRADING.md](UPGRADING.md). Upgrading from v0.1.4 to v0.1.5: [UPGRADING.md](UPGRADING.md#v014--v015). Upgrading from v0.1.5 to v0.1.6: [UPGRADING.md](UPGRADING.md#v015--v016). Upgrading from v0.1.6 to v0.1.7: [UPGRADING.md](UPGRADING.md#v016--v017). Upgrading from v0.1.7 to v0.1.8: [UPGRADING.md](UPGRADING.md#v017--v018). Upgrading from v0.1.8 to v0.1.9: [UPGRADING.md](UPGRADING.md#v018--v019). Upgrading from v0.1.9 to v0.1.10: [UPGRADING.md](UPGRADING.md#v019--v0110). Upgrading from v0.1.10 to v0.1.11: [UPGRADING.md](UPGRADING.md#v0110--v0111). Upgrading from v0.1.11 to v0.1.12: [UPGRADING.md](UPGRADING.md#v0111--v0112). Upgrading from v0.1.12 to v0.1.13: [UPGRADING.md](UPGRADING.md#v0112--v0113). Upgrading from v0.1.13 to v0.2.0: [UPGRADING.md](UPGRADING.md#v0113--v020). Upgrading from v0.2.0 to v0.2.1: [UPGRADING.md](UPGRADING.md#v020--v021). Upgrading from v0.2.1 to v0.3.0: [UPGRADING.md](UPGRADING.md#v021--v030).
 
 ### 1. Docker
 
@@ -89,7 +89,7 @@ You can also download and use prebuilt binaries from the [releases](https://gith
 Step-by-step guide with a ready nginx config and fail2ban jails: [docs/hardening/README.md](docs/hardening/README.md). fail2ban can watch both the OpenVPN audit log (`audit_master/audit.tsv`) and the reverse proxy's access log.
 
 * **Basic Auth is mandatory.** `docker-compose.yaml` refuses to start without credentials: it needs `BASIC_USERNAME` and `BASIC_PASSWORD`, `start.sh` passes your environment through (the old `admin`/`changeme` defaults are rejected).
-* **Scope of Basic Auth.** It covers the web UI, the API and `/metrics`. `/ping` stays open without credentials, so a health probe can use it.
+* **Scope of Basic Auth.** In the default mode (`--admin.auth-mode=basic`) it covers the web UI, the API and `/metrics`. In `session-totp` the web UI and the API use the login page and a session instead; Basic Auth then covers `/metrics` and the sync downloads only (see [Panel login with TOTP](#panel-login-with-totp)). `/ping` stays open without credentials, so a health probe can use it.
 * **Failed logins are logged.** A request with wrong credentials writes one warn line, `auth failed remote=<address> path=<path>` (no credentials, no `X-Forwarded-For`); a request without an `Authorization` header writes nothing. Behind a reverse proxy `remote` is the proxy address: use the line for detection, not for banning.
 * **Terminate TLS in a reverse proxy** in front of the admin UI. Basic Auth over plain HTTP exposes the credentials.
 * **Block direct access to the backend** (port 8080 / 8000) with a firewall or NetworkPolicy, only the proxy may reach it.
@@ -109,6 +109,57 @@ Five wrong secrets for one account from one source address within 15 minutes loc
 * **`OVPN_AUTH_MAX_FAILURES`** (default 5) and **`OVPN_AUTH_FAIL_WINDOW`** (default 15m) tune the count. The compose files pass the four settings through (`ovpnAdmin.trustProxy`, `ovpnAdmin.allowCidr`, `ovpnAdmin.authMaxFailures`, `ovpnAdmin.authFailWindow`); set `trustProxy` to `true` when a reverse proxy overwrites `X-Forwarded-For`.
 * **Lift a lock by hand.** The lock is held in memory and written to `auth-throttle.json` (compose: `state_master/auth-throttle.json` on the host, `/var/lib/ovpn-admin/auth-throttle.json` in the container; slave: `state_slave/`). Stop the panel first, otherwise it writes its memory back: `docker compose -p openvpn-master stop ovpn-admin`. Then, in the file, delete the entries under `"sources"` whose key starts with the locked address (`"<address>|<hash>"`; one entry per account) or delete the whole file to lift every lock. Start the panel again: `docker compose -p openvpn-master start ovpn-admin`. A panel restart alone does not lift a lock.
 
+### Panel login with TOTP
+
+Optional. The panel operator can log in with a six-digit authenticator code as well as the password. This is the **panel's** login. The VPN user's own one-time code in `openvpn-user` is still not supported (see Notes).
+
+**`basic` is still the default, so an existing install behaves exactly as before after upgrading.** Nothing changes until you set `session-totp`.
+
+| Flag (env) | Default | Meaning |
+|---|---|---|
+| `--admin.auth-mode` (`OVPN_ADMIN_AUTH_MODE`) | `basic` | `basic` (HTTP Basic Auth, as before) or `session-totp` (password and code, then a login session) |
+| `--admin.session-idle` (`OVPN_ADMIN_SESSION_IDLE`) | `30m` | a session with no request for this long ends |
+| `--admin.session-max` (`OVPN_ADMIN_SESSION_MAX`) | `12h` | a session ends this long after the login, however busy it is |
+| `--admin.allow-insecure-http` (`OVPN_ADMIN_ALLOW_INSECURE_HTTP`) | `false` | lab only, see Limits |
+
+The two session settings and the insecure flag are refused at start when the mode is `basic` and they were changed.
+
+The shipped `docker-compose.yaml` does not pass these variables. To use `session-totp` under compose, add `OVPN_ADMIN_AUTH_MODE: "session-totp"` to the `environment` of the `ovpn-admin` service and recreate that container.
+
+**What the operator sees.** A login page with user name, password and code, sent in one request. A wrong user name, password or code gets the same message. A session lasts until it is idle or past its maximum, or until Log out. The panel keeps sessions in memory: a restart ends every session, and the operator logs in again. At most eight sessions are live at once.
+
+**First start and enrolment.**
+
+1. Start in `session-totp` with no secret enrolled. The panel is **closed** until enrolment succeeds: only the login page, the enrolment and the password-only paths (`/ping`, `/metrics`, the sync downloads) answer. The log says so: `session-totp: no TOTP secret is enrolled, so the panel is closed`.
+2. The panel prints a **setup code** once in its log (`docker compose logs ovpn-admin`). It is one-time, lasts 15 minutes or until an enrolment is written, and a restart makes a new one. If Telegram is on, the message says the panel started closed; it never contains the code.
+3. On the login page, use the enrolment form with user name, password and setup code. The page then shows a **QR code**, the **secret as text**, and an **"Open in the authenticator app" link**. The QR code and the link hold the same `otpauth://` string, which contains the same secret as the text.
+4. Add the account to your app, then type one code from the app. Nothing is written until that code is right.
+5. The panel shows **ten recovery codes, once**. Save them then. The session starts after this.
+
+Once logged in, a new phone is enrolled from the page with the password and a current code or a recovery code. That ends every other session.
+
+**What the QR code is, and is not.**
+
+* It is the operator's own enrolment for the panel login. It is not a VPN user's code.
+* It is drawn from the same string as the text and the link. A phone camera is a convenience. It is never the only copy: keep the recovery codes.
+* It is not a protection against a compromised browser or computer.
+
+**Recovery codes.** Ten codes, each works once in place of the six-digit code. The panel stores only their hashes. A code is marked as used on disk before the login is granted. They exist because phones get lost.
+
+**Lost phone and no recovery code: the way back.**
+
+* Set `--admin.auth-mode=basic` (or `OVPN_ADMIN_AUTH_MODE=basic`) and restart the panel. Under compose, change the value in the compose file and run `docker compose -p openvpn-master up -d --no-deps ovpn-admin`: a plain restart does not read a changed environment. It then serves the login exactly as before v0.3.0, with Basic Auth. The second factor is kept on disk, but the panel does not use it in `basic` mode.
+* To enrol a new authenticator later, stop the panel, delete `admin-totp.json` in the state directory (`state_master/` under compose, root-owned: use `sudo`), and start it in `session-totp` again. It comes back closed and prints a new setup code. Deleting that file discards the old second factor. It needs access to the host, and that is the only reset without the phone.
+
+**Limits, stated plainly.**
+
+* **TLS is still the reverse proxy's job.** The panel has no TLS listener. Under compose it is published on `127.0.0.1:8080`, and it must be reached through the proxy. See [docs/hardening](docs/hardening/README.md).
+* **TOTP does not make a panel published on all interfaces safe.** Keep it on loopback behind the proxy.
+* **Plain HTTP is refused** (`426`) for the login and the session. `--admin.allow-insecure-http` turns that rule off, and also the cookie's `Secure` attribute and `__Secure-` name. Use it only for a lab, never behind a proxy that already does TLS.
+* **A ceiling stops code checking.** On the tenth login with the right password and a wrong code, code checking stops for everyone: 15 minutes, then 1 hour, 4 hours and 24 hours for repeats. Recovery codes still work during a stop. The login lock (above) applies to the login too.
+* **The state file holds the secret in clear, on purpose.** The panel must compute the code from it. Anyone who can read `admin-totp.json`, including a backup of the state directory, holds the second factor. Under compose the `openvpn` container mounts the same state directory. The slave sync does not carry it.
+* **`scripts/upgrade.sh` does not back up `state_master/`.** Back up `admin-totp.json` yourself, and protect it like the CA key.
+
 ## Keeping dependencies current
 
 [COMPONENTS.md](COMPONENTS.md) lists every component that ships in the `ovpn-admin` and `openvpn` images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages), where each one comes from and how to bump it. How to read a scan finding and what to change: [docs/components.md](docs/components.md).
@@ -121,7 +172,7 @@ The `Security scan` workflow (`.github/workflows/security-scan.yaml`) builds bot
 
 ## Notes
 * This tool uses external calls for `bash`, `coreutils` and `easy-rsa`, thus **Linux systems only are supported** at the moment.
-* To enable additional password authentication, provide `--auth.password` and `--auth.db="/etc/easyrsa/pki/users.db"` flags and install [openvpn-user](https://github.com/pashcovich/openvpn-user/releases/tag/v1.0.9) v1.0.9 and `sqlite3` (needed to upgrade a `users.db` created by openvpn-user v1.0.4 or older, see [Upgrade notes](#upgrade-notes)). Both should be available in your `$PATH` and be executable (`+x`). Two-factor authentication (TOTP) of openvpn-user is not supported by ovpn-admin.
+* To enable additional password authentication, provide `--auth.password` and `--auth.db="/etc/easyrsa/pki/users.db"` flags and install [openvpn-user](https://github.com/pashcovich/openvpn-user/releases/tag/v1.0.9) v1.0.9 and `sqlite3` (needed to upgrade a `users.db` created by openvpn-user v1.0.4 or older, see [Upgrade notes](#upgrade-notes)). Both should be available in your `$PATH` and be executable (`+x`). Two-factor authentication (TOTP) of openvpn-user is not supported by ovpn-admin. That is about the VPN user's one-time code. The panel operator's own login can use TOTP since v0.3.0 (`--admin.auth-mode=session-totp`, see [Panel login with TOTP](#panel-login-with-totp)); that is a different feature.
 * OpenVPN server certificates are not listed and cannot be managed (revoked, deleted, rotated, downloaded) as users: a certificate with the extended key usage `serverAuth` and without `clientAuth`, as `easyrsa build-server-full` issues it, whatever its common name is (e.g. the host name), and the CN `server`. A new user cannot take the CN of a server certificate either.
 * If you use `--ccd` and `--ccd.path="/etc/openvpn/ccd"` and plan to use static address setup for users, do not forget to provide `--ovpn.network="172.16.100.0/24"` (and `--ovpn.network.ipv6="fd00:16:100::/64"` for IPv6) with valid openvpn-server network.
 * The Docker images ship [openvpn-user](https://github.com/pashcovich/openvpn-user) v1.0.9 and `sqlite3`. openvpn-user is compiled from the vendored upstream source in `third_party/openvpn-user` (upstream commit `5eefd1b`, one local 72-byte guard in `src/commands.go` since v0.1.10, see its README) by the stage `openvpn-user-builder` of `Dockerfile.ovpn-admin` and `Dockerfile.openvpn`; no prebuilt binary is downloaded. An existing `users.db` of openvpn-user v1.0.4 is migrated automatically on start, see [Upgrade notes](#upgrade-notes).
