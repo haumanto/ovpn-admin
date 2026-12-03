@@ -900,3 +900,62 @@ func TestWitnessT102_TheRealSessionListCodeParsesTheUsernameColumn(t *testing.T)
 		}
 	}
 }
+
+// QA F2: two --mgmt values with one alias are one interface. The panel keys its interfaces on the alias and answers once per alias,
+// so the witness has to expect one answer, not one per configured value. The count here is the production seam, not wf.mgmt.
+func TestWitnessF2_ADuplicateMgmtAliasIsOneInterface(t *testing.T) {
+	const noAnswer = "OpenVPN's management interface has not answered the panel for 5 minutes"
+	const window = 5*time.Minute + 30*time.Second
+	prod := func(t *testing.T, wf *wFix, values ...string) {
+		t.Helper()
+		setFlag(t, mgmtAddress, values)
+		wf.w.mgmtCount = newRehashWitness().mgmtCount
+	}
+	t.Run("one alias twice, the interface answers: complete, no blind FAIL", func(t *testing.T) {
+		wf := newWFix(t)
+		prod(t, wf, "main=127.0.0.1:8989", "main=127.0.0.1:8990")
+		wf.rows("alice", hcHash(4, 0), "bob", hcHash(4, 1))
+		wf.rounds(window)
+		if wf.w.answeredAt.IsZero() {
+			t.Fatal("the answer of the one alias never completed a round")
+		}
+		c := expectStatus(t, wf.check(), "hash_cost", selfTestWarn)
+		if strings.Contains(c.Detail, noAnswer) {
+			t.Fatalf("a blind verdict for an interface that answers every round: %s", c.Detail)
+		}
+	})
+	t.Run("one alias twice, the answer is graded on its own: a login with no re-hash is still found", func(t *testing.T) {
+		wf := newWFix(t)
+		prod(t, wf, "main=127.0.0.1:8989", "main=127.0.0.1:8990")
+		wf.rows("alice", hcHash(4, 0))
+		wf.login("alice", 5)
+		wf.at(10 * time.Second)
+		wf.round()
+		wf.at(6 * time.Minute)
+		wf.round()
+		expectStatus(t, wf.check(), "hash_cost", selfTestFail, "show no re-hash", "alice (cost 4)")
+	})
+	t.Run("one alias twice, the interface does not answer: still the blind FAIL after the window", func(t *testing.T) {
+		wf := newWFix(t)
+		prod(t, wf, "main=127.0.0.1:8989", "main=127.0.0.1:8990")
+		wf.answers = []mgmtAnswer{{server: "main", complete: false}}
+		wf.rows("alice", hcHash(4, 0))
+		wf.rounds(window)
+		expectStatus(t, wf.check(), "hash_cost", selfTestFail, noAnswer)
+	})
+	t.Run("two aliases, only one answers: still blind (a missing answer is not complete)", func(t *testing.T) {
+		wf := newWFix(t)
+		prod(t, wf, "main=127.0.0.1:8989", "second=127.0.0.1:8990")
+		wf.rows("alice", hcHash(4, 0))
+		wf.rounds(window)
+		expectStatus(t, wf.check(), "hash_cost", selfTestFail, noAnswer)
+	})
+	t.Run("two aliases, both answer: complete", func(t *testing.T) {
+		wf := newWFix(t)
+		prod(t, wf, "main=127.0.0.1:8989", "second=127.0.0.1:8990")
+		wf.answers = []mgmtAnswer{{server: "main", complete: true}, {server: "second", complete: true}}
+		wf.rows("alice", hcHash(4, 0))
+		wf.rounds(window)
+		expectStatus(t, wf.check(), "hash_cost", selfTestWarn)
+	})
+}

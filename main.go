@@ -759,12 +759,7 @@ func main() {
 	ovpnAdmin.promRegistry = prometheus.NewRegistry()
 	ovpnAdmin.modules = []string{}
 	ovpnAdmin.createUserMutex = &sync.Mutex{}
-	ovpnAdmin.mgmtInterfaces = make(map[string]string)
-
-	for _, mgmtInterface := range *mgmtAddress {
-		parts := strings.SplitN(mgmtInterface, "=", 2)
-		ovpnAdmin.mgmtInterfaces[parts[0]] = parts[len(parts)-1]
-	}
+	ovpnAdmin.mgmtInterfaces = mgmtInterfacesFromFlag(*mgmtAddress)
 
 	// a slave needs the PKI and CCD from the master before anything reads them
 	// (management check, state, metrics); sync needs the master's basic-auth flag

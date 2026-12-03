@@ -427,6 +427,18 @@ func (oAdmin *OvpnAdmin) mgmtGetActiveClients() []clientStatus {
 	return oAdmin.mgmtGetSessionList().clients
 }
 
+// mgmtInterfacesFromFlag is the panel's map of management interfaces, alias to address, from the --mgmt values. The alias is the
+// key, so two values with one alias are one interface (the last wins). The panel asks, and answers, once per key of this map:
+// everything that has to know how many interfaces the panel asks (the session witness of the re-hash) takes the count from here.
+func mgmtInterfacesFromFlag(values []string) map[string]string {
+	interfaces := make(map[string]string, len(values))
+	for _, value := range values {
+		parts := strings.SplitN(value, "=", 2)
+		interfaces[parts[0]] = parts[len(parts)-1]
+	}
+	return interfaces
+}
+
 // mgmtGetSessionList is mgmtGetActiveClients that also hands over, per interface, whether it gave a complete answer (the session
 // witness of the re-hash needs to know: an interface that did not answer is not "no session").
 func (oAdmin *OvpnAdmin) mgmtGetSessionList() mgmtSessionList {

@@ -417,7 +417,7 @@ func newRehashWitness() *rehashWitness {
 		now:       time.Now,
 		slave:     func() bool { return *serverRole == "slave" },
 		active:    func() bool { return *authByPassword && !selfTestKubernetes() },
-		mgmtCount: func() int { return len(*mgmtAddress) },
+		mgmtCount: func() int { return len(mgmtInterfacesFromFlag(*mgmtAddress)) }, // distinct aliases: what mgmtGetSessionList answers once each
 		spoolDir:  rehashSpoolDir,
 		reportDir: rehashReportDir,
 		stateDir:  authStateDirFromFlags,
