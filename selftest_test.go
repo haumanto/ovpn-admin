@@ -50,18 +50,22 @@ const (
 
 // stTools stands in for iptables, ip6tables, sqlite3, openvpn, easyrsa and apk. It remembers every command line.
 type stTools struct {
-	mu      sync.Mutex
-	calls   []string
-	fence4  bool
-	fence6  bool
-	chain4  bool
-	jump4   bool
-	chain6  bool
-	jump6   bool
-	drop4   []string        // sources of the "-A OVPN_BAN -s SRC -j DROP" rules the stub lists (as iptables -S prints them)
-	drop6   []string        // the same for OVPN_BAN6
-	denied  bool            // "Permission denied (you must be root)", exit 4, like iptables without CAP_NET_ADMIN
-	missing map[string]bool // binaries that are not installed
+	mu     sync.Mutex
+	calls  []string
+	fence4 bool
+	fence6 bool
+	chain4 bool
+	jump4  bool
+	chain6 bool
+	jump6  bool
+	drop4  []string // sources of the "-A OVPN_BAN -s SRC -j DROP" rules the stub lists (as iptables -S prints them)
+	drop6  []string // the same for OVPN_BAN6
+	// beforeList and afterList run inside "iptables -S" of the chain family (v6): before the listing is built (a change they make is in it)
+	// and after it (a change they make is not): where a concurrent unban or ban lands relative to the listing
+	beforeList func(v6 bool)
+	afterList  func(v6 bool)
+	denied     bool            // "Permission denied (you must be root)", exit 4, like iptables without CAP_NET_ADMIN
+	missing    map[string]bool // binaries that are not installed
 	// sqlite3
 	sqliteCode int
 	sqliteOut  string
@@ -110,6 +114,9 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 	switch name {
 	case "iptables", "ip6tables":
 		v6 := name == "ip6tables"
+		if len(args) > 0 && args[0] == "-S" && f.beforeList != nil {
+			f.beforeList(v6)
+		}
 		if f.denied {
 			return name + ": Could not fetch rule set generation id: Permission denied (you must be root)\n", 4, nil
 		}
@@ -141,6 +148,9 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 			}
 			if fence {
 				b.WriteString("-A INPUT -i tun+ -p tcp -m tcp --dport 8080 -j DROP\n")
+			}
+			if f.afterList != nil {
+				f.afterList(v6)
 			}
 			return b.String(), 0, nil
 		}
@@ -888,6 +898,296 @@ func TestSelfTestBanRules(t *testing.T) {
 		f.tools.denied = true
 		c := expectStatus(t, f.report(), "ban_jail", selfTestWarn, "CAP_NET_ADMIN")
 		notIn(t, c, "no DROP rule")
+	})
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ban_jail: an unban that lands while the check runs is not a missing rule; a lost rule still is
+
+// rowsOnly rewrites bans.tsv with one permanent row per source and leaves the stub firewall alone: the ban list moving on by itself,
+// the way the ban engine's publish does.
+func (f *stFixture) rowsOnly(sources ...string) {
+	f.t.Helper()
+	var rows strings.Builder
+	for _, src := range sources {
+		fmt.Fprintf(&rows, "%s\t%d\t0\t3\tauth-failed\n", src, stNow.Unix())
+	}
+	p := filepath.Join(f.state, "bans.tsv")
+	stMust(f.t, os.WriteFile(p, []byte(rows.String()), 0o600))
+	stMust(f.t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+}
+
+// without returns list minus one source.
+func stWithout(list []string, drop string) []string {
+	var out []string
+	for _, s := range list {
+		if s != drop && s != stRuleSource(drop) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
+	const gone = "203.0.113.5"
+
+	// the ban engine removes the rule, then the row. One unban landing just before the listing: both are gone when bans.tsv is read.
+	// (b671b80 read bans.tsv before the listing: the row was in its snapshot, the rule not in the listing: a false FAIL.)
+	t.Run("unban lands right before the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = stWithout(f.tools.drop4, gone)
+			f.rowsOnly(stWithout(stTenSources(), gone)...)
+			f.tools.beforeList = nil
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass, "9 active ban")
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// an unban landing just after the listing: the rule is in the listing, the row is gone when bans.tsv is read
+	t.Run("unban lands right after the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(stWithout(stTenSources(), gone)...)
+			f.tools.afterList = nil
+		}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "9 active ban")
+	})
+
+	// the instant between the two steps of the engine: the rule is gone from the listing, the row is still in bans.tsv at the first
+	// reading and gone at the second (after the pause)
+	t.Run("rule gone, row removed a moment later", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if !v6 {
+				f.tools.drop4 = stWithout(f.tools.drop4, gone) // the row stays: the engine has not published yet
+			}
+		}
+		st := f.st()
+		var slept []time.Duration
+		st.sleep = func(d time.Duration) {
+			slept = append(slept, d)
+			f.rowsOnly(stWithout(stTenSources(), gone)...) // the publish finished
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestPass, "9 active ban")
+		if len(slept) != 1 || slept[0] != selfTestUnbanSettle {
+			t.Fatalf("the confirming reading waits once, %v: %v", selfTestUnbanSettle, slept)
+		}
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// the same instant, but the row never goes: the rule is lost, and it is named
+	t.Run("rule gone, row stays", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, gone)
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) { slept++ }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, gone, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times", slept)
+		}
+		if strings.Contains(c.Detail, "203.0.113.4") {
+			t.Fatalf("only the lost source is named: %s", c.Detail)
+		}
+	})
+
+	// two rules lost, one of the two sources unbanned during the pause: only the other is named, of the rows that are left
+	t.Run("two missing, one unbanned meanwhile", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(stWithout(f.tools.drop4, "203.0.113.5"), "203.0.113.6")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(stWithout(stTenSources(), "203.0.113.5")...) }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.6", "1 of 9")
+		if strings.Contains(c.Detail, "203.0.113.5") {
+			t.Fatalf("the unbanned source is named: %s", c.Detail)
+		}
+	})
+
+	// a ban added after the first reading is not named by this check (the next one sees it); the lost rule found first still is
+	t.Run("a ban added meanwhile is not named", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(append(stTenSources(), "203.0.113.77")...) }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.10")
+		if strings.Contains(c.Detail, "203.0.113.77") {
+			t.Fatalf("a source added after the first reading is named: %s", c.Detail)
+		}
+	})
+
+	// bans.tsv unreadable at the second reading: the source is not confirmed gone, so it stays reported (fail closed)
+	t.Run("the list cannot be read again", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		st := f.st()
+		st.sleep = func(time.Duration) { stMust(t, os.Remove(filepath.Join(f.state, "bans.tsv"))) }
+		expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.10")
+	})
+
+	// a healthy box never waits
+	t.Run("no pause when nothing is missing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		st := f.st()
+		st.sleep = func(time.Duration) { t.Fatal("a healthy check must not wait") }
+		expectStatus(t, st.Run(), "ban_jail", selfTestPass, "10 active ban")
+	})
+
+	// each family reads bans.tsv after ITS listing: an IPv6 unban landing between the two listings is not a missing rule either
+	t.Run("IPv6 unban between the two listings", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7", "2001:db8::8")
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				f.tools.drop6 = stWithout(f.tools.drop6, "2001:db8::8")
+				f.rowsOnly("203.0.113.9", "2001:db8::7")
+				f.tools.beforeList = nil
+			}
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass)
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+}
+
+// the detail of a dual-family FAIL is cut between whole sources, never inside an address, and keeps the count of the rest of both
+func TestSelfTestBanJailDetailFitsWholeItems(t *testing.T) {
+	long4 := func(i int) string { return fmt.Sprintf("255.255.255.%d", 100+i) }                         // 15 runes
+	long6 := func(i int) string { return fmt.Sprintf("2001:db8:85a3:1234:5678:9abc:8a2e:%x", 0x370+i) } // 36 runes
+	build := func(n4, n6 int) (v4, v6 []string) {
+		for i := 0; i < n4; i++ {
+			v4 = append(v4, long4(i))
+		}
+		for i := 0; i < n6; i++ {
+			v6 = append(v6, long6(i))
+		}
+		return
+	}
+	whole := func(t *testing.T, detail string, v4, v6 []string) {
+		t.Helper()
+		ok := map[string]bool{}
+		for _, a := range append(append([]string{}, v4...), v6...) {
+			ok[a] = true
+		}
+		for _, tok := range strings.FieldsFunc(detail, func(r rune) bool { return r == ' ' || r == ',' || r == ';' }) {
+			if (strings.Contains(tok, ":") || strings.Count(tok, ".") == 3) && !strings.HasSuffix(tok, ":") && !ok[tok] && !strings.HasPrefix(tok, "bans") {
+				t.Fatalf("token %q is not a whole source: %s", tok, detail)
+			}
+		}
+	}
+
+	t.Run("worst case: both families far over the limit", func(t *testing.T) {
+		f := newStFixture(t)
+		v4, v6 := build(20, 20)
+		f.setBans(append(append([]string{}, v4...), v6...)...)
+		f.tools.drop4, f.tools.drop6 = nil, nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN:", "OVPN_BAN6:", "20 of 20")
+		n := len([]rune(c.Detail))
+		t.Logf("dual-family detail, %d runes: %s", n, c.Detail)
+		if n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+			t.Fatalf("the detail is cut (%d runes): %s", n, c.Detail)
+		}
+		if strings.Count(c.Detail, " more") != 2 {
+			t.Fatalf("each family keeps the count of the rest: %s", c.Detail)
+		}
+		if !strings.Contains(c.Detail, "bans.tsv readable") {
+			t.Fatalf("the sentence of bans.tsv was cut: %s", c.Detail)
+		}
+		whole(t, c.Detail, v4, v6)
+	})
+
+	t.Run("every size on each side stays whole and under the limit", func(t *testing.T) {
+		for n4 := 0; n4 <= 8; n4++ {
+			for n6 := 0; n6 <= 8; n6++ {
+				if n4+n6 == 0 {
+					continue
+				}
+				f := newStFixture(t)
+				v4, v6 := build(n4, n6)
+				// a permanent ban that has its rule keeps the rest of the fixture healthy
+				f.setBans(append(append([]string{}, v4...), v6...)...)
+				f.tools.drop4, f.tools.drop6 = nil, nil
+				c := f.report().get(t, "ban_jail")
+				if n := len([]rune(c.Detail)); n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+					t.Fatalf("%d+%d missing: %d runes: %s", n4, n6, n, c.Detail)
+				}
+				whole(t, c.Detail, v4, v6)
+			}
+		}
+	})
+
+	// the longest sentence bans.tsv adds (a list nobody wrote for years) and the longest binary names in use: still under the limit
+	t.Run("longest bans.tsv sentence and long binary names", func(t *testing.T) {
+		f := newStFixture(t)
+		v4, v6 := build(20, 20)
+		f.setBans(append(append([]string{}, v4...), v6...)...)
+		f.tools.drop4, f.tools.drop6 = nil, nil
+		old := stNow.Add(-40000 * 24 * time.Hour)
+		stMust(t, os.Chtimes(filepath.Join(f.state, "bans.tsv"), old, old))
+		setFlag(t, selfTestIptablesBin, "iptables-legacy-extra-12")
+		setFlag(t, selfTestIp6tablesBin, "ip6tables-legacy-extra-1")
+		st := f.st()
+		stub := st.run
+		st.run = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			return stub(ctx, strings.TrimSuffix(strings.TrimSuffix(name, "-legacy-extra-12"), "-legacy-extra-1"), args...)
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "20 of 20", "40000 days ago")
+		n := len([]rune(c.Detail))
+		t.Logf("longest case, %d runes: %s", n, c.Detail)
+		if n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+			t.Fatalf("the detail is cut (%d runes): %s", n, c.Detail)
+		}
+		whole(t, c.Detail, v4, v6)
+	})
+
+	t.Run("one family only has the room of both", func(t *testing.T) {
+		f := newStFixture(t)
+		setNetworks(t, "192.168.100.0/24", "")
+		v4, _ := build(9, 0)
+		f.setBans(v4...)
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "9 of 9", "and 4 more")
+		if strings.Count(c.Detail, "255.255.255.") != 5 {
+			t.Fatalf("five named: %s", c.Detail)
+		}
+	})
+
+	t.Run("selfTestFitList", func(t *testing.T) {
+		items := []string{"aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee", "ffffffffff", "gggggggggg"}
+		for _, c := range []struct {
+			items  []string
+			budget int
+			want   string
+		}{
+			{items, 200, "aaaaaaaaaa, bbbbbbbbbb, cccccccccc, dddddddddd, eeeeeeeeee and 2 more"},
+			{items, 44, "aaaaaaaaaa, bbbbbbbbbb and 5 more"}, // three named and "and 4 more" are 45 runes
+			{items, 21, "aaaaaaaaaa and 6 more"},
+			{items, 1, "aaaaaaaaaa and 6 more"}, // the first source is always named, whole
+			{items[:3], 40, "aaaaaaaaaa, bbbbbbbbbb, cccccccccc"},
+		} {
+			if got := selfTestFitList(c.items, c.budget); got != c.want {
+				t.Errorf("budget %d: %q, want %q", c.budget, got, c.want)
+			}
+		}
 	})
 }
 
