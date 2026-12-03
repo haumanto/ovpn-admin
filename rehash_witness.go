@@ -46,7 +46,13 @@ const (
 	witnessMaxSeen       = 50000
 	witnessLogRoundBytes = 4 << 20
 	witnessLogLineMax    = 4096
-	witnessSaveEvery     = time.Minute
+	// witnessNoBound is the t of a log line that nothing dates: the line is in the oldest file read, which has no older copy whose
+	// time it could take (7.9). It is the one lower bound that is true of every line, 1970-01-01T00:00:01Z, and it is above zero because
+	// the record refuses a finding whose t is not. It is before every process start, so a slave gives the line up (7.2, `before the
+	// apply record`) and a master judges it; it is never taken from the line, the clock or a file time.
+	witnessNoBound = int64(1)
+
+	witnessSaveEvery = time.Minute
 	// 10,000 findings of about 170 bytes
 	witnessRecordMaxBytes = 4 << 20
 
@@ -947,7 +953,8 @@ func (w *rehashWitness) readLog(now time.Time) (hits []witnessLogHit, newRead in
 		}
 	}
 	// the full read: the copies .9 to .1 and the current file, oldest first, newest 4 MiB at most; the line of a file has the time of
-	// the next older copy (cp -p keeps it), and a line in the oldest file has no bound and is not judged
+	// the next older copy (cp -p keeps it), and a line in the oldest file has no bound (witnessNoBound): a master judges it, a slave
+	// gives it up as older than its start
 	fullRead := func() bool {
 		var files []string
 		for n := 9; n >= 1; n-- {
@@ -980,10 +987,13 @@ func (w *rehashWitness) readLog(now time.Time) (hits []witnessLogHit, newRead in
 				continue
 			}
 			left -= int64(len(data))
-			if i == 0 {
-				continue // the oldest file: no older copy, no bound
+			// the oldest file has no older copy to date its lines: they get no bound (witnessNoBound), they are not dropped. When the
+			// log was never rotated the oldest file is the current file, and dropping it lost every line written before the first read
+			bound := witnessNoBound
+			if i > 0 {
+				bound = times[i-1]
 			}
-			chunks = append(chunks, chunk{data: data, t: times[i-1], base: base, current: i == len(files)-1})
+			chunks = append(chunks, chunk{data: data, t: bound, base: base, current: i == len(files)-1})
 		}
 		for i := len(chunks) - 1; i >= 0; i-- {
 			scanBytes(chunks[i].data, chunks[i].t, chunks[i].base, chunks[i].current)

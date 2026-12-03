@@ -1,0 +1,2 @@
+openvpn-user: warning: the password hash of "alice" was not re-made at cost 12: attempt to write a readonly database; it could not be spooled either: open /etc/openvpn/easyrsa/pki/users.db.rehash/.tmp-2748116997: read-only file system
+openvpn-user: warning: the failed re-hash of "alice" could not be reported: open /etc/openvpn/audit/rehash-failed/.tmp-3534209609: read-only file system; an empty report could not be made either: open /etc/openvpn/audit/rehash-failed/2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90.json: read-only file system
