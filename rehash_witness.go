@@ -909,6 +909,10 @@ func witnessLogEvent(line string) (name string, ok bool) {
 	return name, true
 }
 
+// witnessDateStat is the stat that dates the files of the full read; a test replaces it to make one fail between the listing and the
+// dating, which a rotation can do.
+var witnessDateStat = os.Stat
+
 // readLog reads what is new in OpenVPN's log. It returns the hook's warning lines found, the position and time to save when the
 // round ends well, and whether the read succeeded. Only the hook's own line is read; no line of OpenVPN and no time stamp.
 func (w *rehashWitness) readLog(now time.Time) (hits []witnessLogHit, newRead int64, newAt time.Time, ok bool) {
@@ -964,9 +968,13 @@ func (w *rehashWitness) readLog(now time.Time) (hits []witnessLogHit, newRead in
 			}
 		}
 		files = append(files, path)
+		// the time of a file dates the lines of the next newer one. A file that cannot be dated (it was rotated away between the
+		// listing and now, or its time is not above zero) dates nothing: its newer file's lines get no bound, never a t of zero,
+		// which the record refuses
 		times := make([]int64, len(files))
 		for i, p := range files {
-			if fi, err := os.Stat(p); err == nil {
+			times[i] = witnessNoBound
+			if fi, err := witnessDateStat(p); err == nil && fi.ModTime().Unix() > witnessNoBound {
 				times[i] = fi.ModTime().Unix()
 			}
 		}
@@ -994,11 +1002,15 @@ func (w *rehashWitness) readLog(now time.Time) (hits []witnessLogHit, newRead in
 				bound = times[i-1]
 			}
 			chunks = append(chunks, chunk{data: data, t: bound, base: base, current: i == len(files)-1})
+			if i == len(files)-1 {
+				// the saved position is the end of the last whole line of the current file, not its size: a last line with no line
+				// break waits for the next round (7.9), and what the writer adds after the read is read then
+				newRead = base + int64(len(data))
+			}
 		}
 		for i := len(chunks) - 1; i >= 0; i-- {
 			scanBytes(chunks[i].data, chunks[i].t, chunks[i].base, chunks[i].current)
 		}
-		newRead = cur.Size()
 		return true
 	}
 	t := w.logAt.Unix()
