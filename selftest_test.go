@@ -1197,6 +1197,166 @@ func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
 			t.Fatalf("an unban during the settle is named: %s %s", status, detail)
 		}
 	})
+
+	// ---- pins of the leftovers and gaps named by QA t_72b65950 (REPORT.md F1, F2, F3) on d8dd64a. Tests only: each of the first two
+	// records what the code does TODAY and why that is accepted; the last two lock down behaviour that is correct.
+
+	// F1. KNOWN, ACCEPTED LEFTOVER: a false FAIL. The same source is unbanned before the listing and banned again before the confirming
+	// reading: the row is in the first reading and in the second, the listing (taken in between) has no rule for it, so the source is
+	// named although its DROP rule is live when the check ends. QA reproduced it on a real engine (same-source-unban-reban).
+	// It needs an unban and a fresh ban of the SAME address inside one check (a few ms before the listing, a full engine ban inside the
+	// 1 s settle), and the check runs every 24 h: the expected rate is about zero, the cost one noisy alert.
+	// The fix was investigated and REJECTED (REPORT.md F1, scratch r3_fix.diff, never applied): confirming only when banned_at matches
+	// between the two readings silences this case but also silences a rule that is really lost and restored by a re-ban (the engine
+	// writes a new banned_at then), so it trades a rare false FAIL for a rare MISSED FAIL. Only a snapshot of rows and rules under the
+	// engine's state lock is exact, and that is not worth it at this rate. If this test turns red, the behaviour changed: decide that on
+	// purpose, do not just edit the expectation.
+	t.Run("known leftover: same source unbanned before the listing and banned again before the confirming reading is named", func(t *testing.T) {
+		const x = "203.0.113.5"
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			// the unban: the engine removes the rule, then the row. The first reading (before the listing) already has the row.
+			f.tools.drop4 = stWithout(f.tools.drop4, x)
+			f.rowsOnly(stWithout(stTenSources(), x)...)
+			f.tools.beforeList = nil
+		}
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) {
+			slept++
+			// the fresh ban of the same address: rule, then row. The listing already taken has no rule for it.
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(x))
+			f.rowsOnly(stTenSources()...)
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, x, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times, want 1", slept)
+		}
+		live := false
+		for _, r := range f.tools.drop4 {
+			live = live || r == stRuleSource(x)
+		}
+		if !live {
+			t.Fatalf("the staging is wrong: the DROP rule of %s is not live at the end, so this would be a true FAIL: %v", x, f.tools.drop4)
+		}
+		if strings.Contains(c.Detail, "203.0.113.4") || strings.Contains(c.Detail, "203.0.113.6") {
+			t.Fatalf("only the re-banned source is named: %s", c.Detail)
+		}
+	})
+
+	// F2. THE DEGRADED PATH, ACCEPTED: the first reading of bans.tsv fails, so there is nothing to intersect against and the check falls
+	// back to the order of e92cfcb (listing, one reading after it, settle reading). A ban whose row lands after the listing, with no rule in
+	// that listing, is in both of those readings and is therefore named: a false FAIL while its DROP rule is live. QA reproduced it on the
+	// real engine (degraded-new-after-listing). It is accepted because the engine never makes a read fail once and succeed a moment later:
+	// bans.tsv is replaced by atomic rename, so a concurrent reader gets the old or the new file, never ENOENT (ovpn-ban.sh write_file); a
+	// persistent failure fails all three readings and names nothing. It needs an outside actor and a new ban inside a window of a few ms.
+	// The comment on jailOne says the same. The sibling "the first reading fails" covers a lost rule and a settle-time unban only.
+	t.Run("degraded path: the first reading fails and a ban lands after the listing, it is named (accepted)", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			// the new ban lands after the listing was built: the listing has no rule for it, the row is there for every later reading
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) { slept++ }
+		reads := 0
+		readBans := func() ([]banEntry, bool) {
+			reads++
+			if reads == 1 {
+				return nil, false
+			}
+			return st.selfTestActiveBans()
+		}
+		status, detail := st.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, readBans, selfTestBanLines)
+		if reads != 3 || slept != 1 {
+			t.Fatalf("%d readings and %d pauses, want 3 and 1 (the failed one, one after the listing, one after the settle)", reads, slept)
+		}
+		if status != selfTestFail || !strings.Contains(detail, fresh) || !strings.Contains(detail, "1 of 11") {
+			t.Fatalf("today the fallback names the new ban: %s %s", status, detail)
+		}
+	})
+
+	// F3a. The mirror of "IPv6 unban between the two listings": an IPv6 ban landing after the IPv4 listing is not a missing rule of the
+	// IPv6 chain. Each family reads bans.tsv before ITS OWN listing, so the row is not in the IPv6 first reading however the rule and the
+	// listing fall; nothing is missing at that reading, no pause and no name. The second and third variants are the ones that bite: the
+	// IPv6 listing does not have the rule, so a family that read bans.tsv only after its listing would name the address.
+	const fresh6 = "2001:db8::77"
+	for _, tc := range []struct {
+		name  string
+		stage func(f *stFixture)
+	}{
+		{"rule and row land between the two listings", func(f *stFixture) {
+			f.tools.beforeList = func(v6 bool) {
+				if v6 {
+					f.tools.drop6 = append(f.tools.drop6, stRuleSource(fresh6))
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.beforeList = nil
+				}
+			}
+		}},
+		{"row lands between the two listings, rule not in the IPv6 listing", func(f *stFixture) {
+			f.tools.beforeList = func(v6 bool) {
+				if v6 {
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.beforeList = nil
+				}
+			}
+		}},
+		{"rule and row land right after the IPv6 listing", func(f *stFixture) {
+			f.tools.afterList = func(v6 bool) {
+				if v6 {
+					f.tools.drop6 = append(f.tools.drop6, stRuleSource(fresh6))
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.afterList = nil
+				}
+			}
+		}},
+	} {
+		tc := tc
+		t.Run("IPv6 ban "+tc.name, func(t *testing.T) {
+			f := newStFixture(t)
+			f.setBans("203.0.113.9", "2001:db8::7")
+			tc.stage(f)
+			st := f.st()
+			st.sleep = func(time.Duration) { t.Fatal("nothing was missing at the first reading of either family: no pause") }
+			c := expectStatus(t, st.Run(), "ban_jail", selfTestPass)
+			if strings.Contains(c.Detail, fresh6) || strings.Contains(c.Detail, "no DROP rule") {
+				t.Fatalf("a ban that landed after the first reading of its family is named: %s", c.Detail)
+			}
+		})
+	}
+
+	// F3b. A rule that is gone when the firewall is listed and back before the confirming reading is still named. The source is in both
+	// readings (first ∩ again) and BOTH are compared with the one listing taken in between, which has no rule for it: the check saw an
+	// active row with no rule at that instant, so the hole was real then (QA: "correct"; on a real host the watcher sweep's READD puts
+	// the rule back and logs a WARNING, and the alert reports a real, if short, loss). This is NOT the F1 case: no unban and no re-ban
+	// happened, the row never moved. Locks down that a restore after the listing does not hide a loss (that would be a missed FAIL).
+	t.Run("rule gone at the listing, restored before the confirming reading: still named", func(t *testing.T) {
+		const lost = "203.0.113.10"
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, lost)
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) {
+			slept++
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(lost)) // the sweep puts the rule back; the row never moved
+		}
+		expectStatus(t, st.Run(), "ban_jail", selfTestFail, lost, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times, want 1", slept)
+		}
+	})
 }
 
 // the detail of a dual-family FAIL is cut between whole sources, never inside an address, and keeps the count of the rest of both
