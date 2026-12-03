@@ -295,6 +295,16 @@ func TestAlertsT27SessionModeALoginPastTheCapIsCountedAndIsNoEvent(t *testing.T)
 	if st := alHcLogin(al); st.storm || st.held != 0 || st.more != 0 {
 		t.Errorf("T+900: storm %v held %d held_more %d, want the storm over", st.storm, st.held, st.more)
 	}
+	if st := alHcLogin(al); !st.inKnow[alHcKey(alHcPastCap)] {
+		t.Errorf("T+900: pastCap is not known, want it known after the storm ended")
+	}
+	if v := al.viewSignal(alertSignalLogin); v["storm"] != false || v["held"] != float64(0) {
+		t.Errorf("view at T+900: %v", v)
+	}
+	login("T+900 next")
+	if got := al.sent(); len(got) != 7 {
+		t.Errorf("the next request of pastCap sent a line: %q", got[7:])
+	}
 }
 
 // alHcCode is a code the checker accepts now, without moving the clock: the smallest step within one of the current one
