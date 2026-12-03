@@ -50,16 +50,22 @@ const (
 
 // stTools stands in for iptables, ip6tables, sqlite3, openvpn, easyrsa and apk. It remembers every command line.
 type stTools struct {
-	mu      sync.Mutex
-	calls   []string
-	fence4  bool
-	fence6  bool
-	chain4  bool
-	jump4   bool
-	chain6  bool
-	jump6   bool
-	denied  bool            // "Permission denied (you must be root)", exit 4, like iptables without CAP_NET_ADMIN
-	missing map[string]bool // binaries that are not installed
+	mu     sync.Mutex
+	calls  []string
+	fence4 bool
+	fence6 bool
+	chain4 bool
+	jump4  bool
+	chain6 bool
+	jump6  bool
+	drop4  []string // sources of the "-A OVPN_BAN -s SRC -j DROP" rules the stub lists (as iptables -S prints them)
+	drop6  []string // the same for OVPN_BAN6
+	// beforeList and afterList run inside "iptables -S" of the chain family (v6): before the listing is built (a change they make is in it)
+	// and after it (a change they make is not): where a concurrent unban or ban lands relative to the listing
+	beforeList func(v6 bool)
+	afterList  func(v6 bool)
+	denied     bool            // "Permission denied (you must be root)", exit 4, like iptables without CAP_NET_ADMIN
+	missing    map[string]bool // binaries that are not installed
 	// sqlite3
 	sqliteCode int
 	sqliteOut  string
@@ -73,6 +79,7 @@ type stTools struct {
 func newStTools() *stTools {
 	return &stTools{
 		fence4: true, fence6: true, chain4: true, jump4: true, chain6: true, jump6: true,
+		drop4:      []string{"203.0.113.9/32"}, // the one permanent ban of the fixture's bans.tsv
 		missing:    map[string]bool{},
 		sqliteOut:  "3\n",
 		hashOut:    "alice|" + stHash12 + "\nbob|" + stHash12 + "\ncarol|\n", // carol has no password: not a hash
@@ -107,12 +114,15 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 	switch name {
 	case "iptables", "ip6tables":
 		v6 := name == "ip6tables"
+		if len(args) > 0 && args[0] == "-S" && f.beforeList != nil {
+			f.beforeList(v6)
+		}
 		if f.denied {
 			return name + ": Could not fetch rule set generation id: Permission denied (you must be root)\n", 4, nil
 		}
-		fence, chain, jump, cname := f.fence4, f.chain4, f.jump4, "OVPN_BAN"
+		fence, chain, jump, cname, drops := f.fence4, f.chain4, f.jump4, "OVPN_BAN", f.drop4
 		if v6 {
-			fence, chain, jump, cname = f.fence6, f.chain6, f.jump6, "OVPN_BAN6"
+			fence, chain, jump, cname, drops = f.fence6, f.chain6, f.jump6, "OVPN_BAN6", f.drop6
 		}
 		switch args[0] {
 		case "-C":
@@ -126,12 +136,21 @@ func (f *stTools) run(_ context.Context, name string, args ...string) (string, i
 			if chain {
 				b.WriteString("-N " + cname + "\n")
 			}
-			b.WriteString("-N OTHER\n-A OTHER -j " + cname + "\n-A INPUT -j " + cname + "_SPARE\n")
+			if chain {
+				for _, src := range drops {
+					b.WriteString("-A " + cname + " -s " + src + " -j DROP\n")
+				}
+			}
+			// decoys: a DROP of another chain must never count as a ban rule of this one
+			b.WriteString("-N OTHER\n-A OTHER -s 198.51.100.77/32 -j DROP\n-A OTHER -j " + cname + "\n-A INPUT -j " + cname + "_SPARE\n-A " + cname + "_SPARE -s 203.0.113.99/32 -j DROP\n")
 			if jump {
 				b.WriteString("-A INPUT -p tcp -m tcp --dport 1194 -j " + cname + "\n")
 			}
 			if fence {
 				b.WriteString("-A INPUT -i tun+ -p tcp -m tcp --dport 8080 -j DROP\n")
+			}
+			if f.afterList != nil {
+				f.afterList(v6)
 			}
 			return b.String(), 0, nil
 		}
@@ -591,6 +610,873 @@ func TestSelfTestBanJail(t *testing.T) {
 		c := expectStatus(t, f.report(), "ban_jail", selfTestPass, "1 active ban")
 		if strings.Contains(c.Detail, "203.0.113.9") {
 			t.Fatalf("an address in the detail: %s", c.Detail)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ban_jail: the ban list against the DROP rules, source by source
+
+// stRuleSource is the source field "iptables -S" prints for a ban of src: an address carries /32 or /128, a network its prefix.
+func stRuleSource(src string) string {
+	if strings.Contains(src, "/") {
+		return src
+	}
+	if strings.Contains(src, ":") {
+		return src + "/128"
+	}
+	return src + "/32"
+}
+
+// setBans is the healthy state: bans.tsv holds one permanent ban per source and the stub firewall lists exactly one DROP rule for each,
+// in the chain of its family. A test then breaks one side.
+func (f *stFixture) setBans(sources ...string) {
+	f.t.Helper()
+	var rows strings.Builder
+	f.tools.drop4, f.tools.drop6 = nil, nil
+	for _, src := range sources {
+		fmt.Fprintf(&rows, "%s\t%d\t0\t3\tauth-failed\n", src, stNow.Unix())
+		if strings.Contains(src, ":") {
+			f.tools.drop6 = append(f.tools.drop6, stRuleSource(src))
+		} else {
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(src))
+		}
+	}
+	p := filepath.Join(f.state, "bans.tsv")
+	stMust(f.t, os.WriteFile(p, []byte(rows.String()), 0o600))
+	stMust(f.t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+}
+
+func stTenSources() []string {
+	var s []string
+	for i := 1; i <= 10; i++ {
+		s = append(s, fmt.Sprintf("203.0.113.%d", i))
+	}
+	return s
+}
+
+func TestSelfTestBanRules(t *testing.T) {
+	notIn := func(t *testing.T, c selfTestCheck, parts ...string) {
+		t.Helper()
+		for _, p := range parts {
+			if strings.Contains(c.Detail, p) {
+				t.Fatalf("detail %q must not contain %q", c.Detail, p)
+			}
+		}
+	}
+
+	// 1. the reported case: ten active rows, nine DROP rules, chain and jump intact
+	t.Run("ten rows nine rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = f.tools.drop4[:9] // the 10th rule (203.0.113.10) is gone
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestFail, "203.0.113.10", "1 of 10", "OVPN_BAN")
+		notIn(t, c, "203.0.113.9,", "203.0.113.1,")
+		if r.Verdict != selfTestFail {
+			t.Fatalf("verdict %s", r.Verdict)
+		}
+	})
+
+	// 2. control
+	t.Run("ten rows ten rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass, "10 active ban")
+		notIn(t, c, "203.0.113.")
+	})
+
+	// 3. a count match is not enough: ten rules, but one of them is another source
+	t.Run("ten rows ten rules one is another source", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4[6] = "198.51.100.7/32" // 203.0.113.7 is not dropped any more, a stranger is
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+		notIn(t, c, "198.51.100.7", "203.0.113.8")
+	})
+
+	// 4 and 5. the old verdicts survive
+	t.Run("missing jump", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.jump4 = false
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "no jump to OVPN_BAN")
+		notIn(t, c, "have no DROP rule")
+	})
+	t.Run("missing chain", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.chain4 = false
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN", "does not exist")
+		notIn(t, c, "have no DROP rule")
+	})
+
+	// 6. formatting is not a difference
+	t.Run("/32 suffix against the plain address", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7", "203.0.113.8")
+		f.tools.drop4 = []string{"203.0.113.7/32", "203.0.113.8/32"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a listing without the /32", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7", "203.0.113.8")
+		f.tools.drop4 = []string{"203.0.113.7", "203.0.113.8"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a /32 in the row against a plain rule", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7/32")
+		f.tools.drop4 = []string{"203.0.113.7"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+
+	// 7. IPv6
+	t.Run("IPv6 /128 against the plain address, and a /64 network", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7", "2001:db8:1:2::/64", "2001:db8:aa::/48")
+		if got := strings.Join(f.tools.drop6, " "); got != "2001:db8::7/128 2001:db8:1:2::/64 2001:db8:aa::/48" {
+			t.Fatalf("stub rules %q", got)
+		}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "OVPN_BAN6")
+		f.tools.drop6 = []string{"2001:db8::7", "2001:db8:1:2::/64", "2001:db8:aa::/48"} // plain, without /128
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("a /64 ban is not met by the /128 of its first address", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8:1:2::/64")
+		f.tools.drop6 = []string{"2001:db8:1:2::/128"}
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN6", "2001:db8:1:2::/64")
+	})
+	t.Run("a /128 ban is not met by the /64 around it", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8:1:2::7")
+		f.tools.drop6 = []string{"2001:db8:1:2::/64"}
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN6", "2001:db8:1:2::7")
+	})
+	t.Run("an IPv6 address written in another form", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:0db8:0000:0000:0000:0000:0000:0007")
+		f.tools.drop6 = []string{"2001:db8::7/128"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("an IPv6 ban with no rule in OVPN_BAN6 names the IPv6 chain only", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop6 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "ip6tables", "OVPN_BAN6", "2001:db8::7")
+		notIn(t, c, "iptables: 1 of")
+	})
+	t.Run("a rule in the chain of the other family does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop4, f.tools.drop6 = []string{"2001:db8::7/128"}, []string{"203.0.113.9/32"}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN", "OVPN_BAN6", "203.0.113.9", "2001:db8::7")
+		if strings.Count(c.Detail, "no DROP rule") != 2 {
+			t.Fatalf("each family names its own missing source: %s", c.Detail)
+		}
+	})
+	t.Run("IPv6 off: an IPv6 row is not compared", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7")
+		f.tools.drop6 = nil
+		setNetworks(t, "192.168.100.0/24", "")
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+
+	// 8. no substring match
+	t.Run("203.0.113.7 is not 203.0.113.70", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = []string{"203.0.113.70/32"}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+		notIn(t, c, "203.0.113.70")
+	})
+	t.Run("a DROP of another chain does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("198.51.100.77") // the decoy chain OTHER holds a DROP for exactly this address
+		f.tools.drop4 = nil
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "198.51.100.77")
+	})
+	t.Run("a DROP of the spare chain does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.99") // the stub lists a DROP for it in OVPN_BAN_SPARE
+		f.tools.drop4 = nil
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.99")
+	})
+	t.Run("a rule that is not a plain source DROP does not count", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = []string{"203.0.113.7/32 -p tcp"} // "-s SRC -p tcp -j DROP" drops less than the ban says
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.7")
+	})
+
+	// the list is capped like the rest of the file
+	t.Run("the missing sources are capped at five", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "10 of 10", "and 5 more")
+		if n := strings.Count(c.Detail, "203.0.113."); n != 5 {
+			t.Fatalf("%d sources named: %s", n, c.Detail)
+		}
+	})
+
+	// a rule with no row is the ban engine's business
+	t.Run("a DROP rule with no row is not a failure", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		f.tools.drop4 = append(f.tools.drop4, "192.0.2.55/32", "192.0.2.56/32")
+		expectStatus(t, f.report(), "ban_jail", selfTestPass)
+	})
+	t.Run("an expired row is not expected", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.7")
+		p := filepath.Join(f.state, "bans.tsv")
+		expired := fmt.Sprintf("203.0.113.7\t%d\t0\t3\tauth-failed\n203.0.113.8\t%d\t%d\t1\tauth-failed\n", stNow.Unix(), stNow.Unix()-7200, stNow.Unix()-60)
+		stMust(t, os.WriteFile(p, []byte(expired), 0o600))
+		stMust(t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "1 active ban")
+	})
+	t.Run("a temporary ban that has not run out is expected", func(t *testing.T) {
+		f := newStFixture(t)
+		p := filepath.Join(f.state, "bans.tsv")
+		stMust(t, os.WriteFile(p, []byte(fmt.Sprintf("203.0.113.8\t%d\t%d\t1\tauth-failed\n", stNow.Unix()-60, stNow.Unix()+3600)), 0o600))
+		stMust(t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+		expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.8") // the stub lists only 203.0.113.9
+	})
+
+	// 9. the file states stay what they were; a missing file is not a rule-comparison FAIL
+	t.Run("no bans.tsv", func(t *testing.T) {
+		f := newStFixture(t)
+		stMust(t, os.Remove(filepath.Join(f.state, "bans.tsv")))
+		f.tools.drop4 = nil
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestWarn, "no ban has ever been written")
+		notIn(t, c, "no DROP rule")
+		if r.Verdict != selfTestPass {
+			t.Fatalf("WARN must not fail the verdict: %s", r.Verdict)
+		}
+	})
+	t.Run("bans.tsv unreadable", func(t *testing.T) {
+		f := newStFixture(t)
+		p := filepath.Join(f.state, "bans.tsv")
+		stMust(t, os.Remove(p))
+		stMust(t, os.Mkdir(p, 0o700))
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "not readable")
+		notIn(t, c, "no DROP rule")
+	})
+	t.Run("an empty bans.tsv with DROP rules", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans()
+		f.tools.drop4 = []string{"192.0.2.55/32"}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "0 active ban")
+	})
+
+	// 10. the engine is off
+	t.Run("engine switched off", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = nil // ten rows and no rule at all: with the engine off nothing is compared
+		t.Setenv("OVPN_BAN_ENABLED", "false")
+		r := f.report()
+		c := expectStatus(t, r, "ban_jail", selfTestWarn, "OVPN_BAN_ENABLED=false")
+		notIn(t, c, "no DROP rule")
+		if f.tools.ran("iptables -S") {
+			t.Fatalf("the firewall was listed with the engine off: %v", f.tools.called())
+		}
+		if r.Verdict != selfTestPass {
+			t.Fatalf("WARN must not fail the verdict: %s", r.Verdict)
+		}
+	})
+
+	// the firewall cannot be read: the old WARN, no comparison
+	t.Run("a firewall that cannot be read", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.denied = true
+		c := expectStatus(t, f.report(), "ban_jail", selfTestWarn, "CAP_NET_ADMIN")
+		notIn(t, c, "no DROP rule")
+	})
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ban_jail: an unban that lands while the check runs is not a missing rule; a lost rule still is
+
+// rowsOnly rewrites bans.tsv with one permanent row per source and leaves the stub firewall alone: the ban list moving on by itself,
+// the way the ban engine's publish does.
+func (f *stFixture) rowsOnly(sources ...string) {
+	f.t.Helper()
+	var rows strings.Builder
+	for _, src := range sources {
+		fmt.Fprintf(&rows, "%s\t%d\t0\t3\tauth-failed\n", src, stNow.Unix())
+	}
+	p := filepath.Join(f.state, "bans.tsv")
+	stMust(f.t, os.WriteFile(p, []byte(rows.String()), 0o600))
+	stMust(f.t, os.Chtimes(p, stNow.Add(-2*time.Hour), stNow.Add(-2*time.Hour)))
+}
+
+// without returns list minus one source.
+func stWithout(list []string, drop string) []string {
+	var out []string
+	for _, s := range list {
+		if s != drop && s != stRuleSource(drop) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
+	const gone = "203.0.113.5"
+
+	// the ban engine removes the rule, then the row. One unban landing just before the listing: both are gone when bans.tsv is read.
+	// (b671b80 read bans.tsv before the listing: the row was in its snapshot, the rule not in the listing: a false FAIL.)
+	t.Run("unban lands right before the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = stWithout(f.tools.drop4, gone)
+			f.rowsOnly(stWithout(stTenSources(), gone)...)
+			f.tools.beforeList = nil
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass, "9 active ban")
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// an unban landing just after the listing: the rule is in the listing and the row was in the first reading: nothing is missing
+	// (the count is the one of that reading, 10)
+	t.Run("unban lands right after the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(stWithout(stTenSources(), gone)...)
+			f.tools.afterList = nil
+		}
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "10 active ban")
+	})
+
+	// the instant between the two steps of the engine: the rule is gone from the listing, the row is still in bans.tsv at the first
+	// reading and gone at the second (after the pause)
+	t.Run("rule gone, row removed a moment later", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if !v6 {
+				f.tools.drop4 = stWithout(f.tools.drop4, gone) // the row stays: the engine has not published yet
+			}
+		}
+		st := f.st()
+		var slept []time.Duration
+		st.sleep = func(d time.Duration) {
+			slept = append(slept, d)
+			f.rowsOnly(stWithout(stTenSources(), gone)...) // the publish finished
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestPass, "9 active ban")
+		if len(slept) != 1 || slept[0] != selfTestUnbanSettle {
+			t.Fatalf("the confirming reading waits once, %v: %v", selfTestUnbanSettle, slept)
+		}
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// the same instant, but the row never goes: the rule is lost, and it is named
+	t.Run("rule gone, row stays", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, gone)
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) { slept++ }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, gone, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times", slept)
+		}
+		if strings.Contains(c.Detail, "203.0.113.4") {
+			t.Fatalf("only the lost source is named: %s", c.Detail)
+		}
+	})
+
+	// two rules lost, one of the two sources unbanned during the pause: only the other is named, of the rows that are left
+	t.Run("two missing, one unbanned meanwhile", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(stWithout(f.tools.drop4, "203.0.113.5"), "203.0.113.6")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(stWithout(stTenSources(), "203.0.113.5")...) }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.6", "1 of 9")
+		if strings.Contains(c.Detail, "203.0.113.5") {
+			t.Fatalf("the unbanned source is named: %s", c.Detail)
+		}
+	})
+
+	// a ban added after the first reading is not named by this check (the next one sees it); the lost rule found first still is
+	t.Run("a ban added meanwhile is not named", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(append(stTenSources(), "203.0.113.77")...) }
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.10")
+		if strings.Contains(c.Detail, "203.0.113.77") {
+			t.Fatalf("a source added after the first reading is named: %s", c.Detail)
+		}
+	})
+
+	// bans.tsv unreadable at the second reading: the source is not confirmed gone, so it stays reported (fail closed)
+	t.Run("the list cannot be read again", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		st := f.st()
+		st.sleep = func(time.Duration) { stMust(t, os.Remove(filepath.Join(f.state, "bans.tsv"))) }
+		expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.10")
+	})
+
+	// a healthy box never waits
+	t.Run("no pause when nothing is missing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		st := f.st()
+		st.sleep = func(time.Duration) { t.Fatal("a healthy check must not wait") }
+		expectStatus(t, st.Run(), "ban_jail", selfTestPass, "10 active ban")
+	})
+
+	// each family reads bans.tsv around ITS listing: an IPv6 unban landing between the two listings is not a missing rule either
+	t.Run("IPv6 unban between the two listings", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans("203.0.113.9", "2001:db8::7", "2001:db8::8")
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				f.tools.drop6 = stWithout(f.tools.drop6, "2001:db8::8")
+				f.rowsOnly("203.0.113.9", "2001:db8::7")
+				f.tools.beforeList = nil
+			}
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestPass)
+		if strings.Contains(c.Detail, "no DROP rule") {
+			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// the mirror of the unban cases: a ban landing in the window of the listing. The engine adds the rule, then the row. bans.tsv is read
+	// before the listing and once more after settle, and a source is named only if it is in both: a row that appears later is not named.
+	// (e92cfcb read bans.tsv only after the listing: the row was in its reading, the rule not in the listing: a false FAIL.)
+	const fresh = "203.0.113.77"
+	t.Run("ban lands right after the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = append([]string{fresh}, f.tools.drop4...)
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		st.sleep = func(time.Duration) {}
+		c := st.Run().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("false FAIL: %s", c.Detail)
+		}
+		if c.Status != selfTestPass {
+			t.Fatalf("status %s, want %s: %s", c.Status, selfTestPass, c.Detail)
+		}
+	})
+
+	// the same window with the row written and the rule not (yet) anywhere: the listing never had it, the second reading is not needed
+	t.Run("ban lands right after the listing, rule never in the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		st.sleep = func(time.Duration) { t.Fatal("nothing was missing at the first reading: no pause") }
+		c := st.Run().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) || c.Status != selfTestPass {
+			t.Fatalf("false FAIL: %s %s", c.Status, c.Detail)
+		}
+	})
+
+	// a ban landing just before the listing: row and rule are both there when the listing is built, the row was not in the first reading
+	t.Run("ban lands right before the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = append([]string{fresh}, f.tools.drop4...)
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.beforeList = nil
+		}
+		c := f.report().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) || c.Status != selfTestPass {
+			t.Fatalf("false FAIL: %s %s", c.Status, c.Detail)
+		}
+	})
+
+	// a ban landing during the settle, with a lost rule that makes the check wait: the lost rule is named, the new row is not
+	t.Run("ban lands during the settle", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.3")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(append(stTenSources(), fresh)...) } // the row of a ban whose rule the listing never had
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.3")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("a ban that landed during the settle is named: %s", c.Detail)
+		}
+	})
+
+	// both windows at once: a ban after the listing and a rule really lost. Only the lost rule is named.
+	t.Run("ban after the listing and a lost rule", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.10")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("a ban that landed after the listing is named: %s", c.Detail)
+		}
+	})
+
+	// the first reading fails: nothing to intersect against, so the check falls back to the listing, one reading after it, and the settle
+	// reading (the order of e92cfcb). A lost rule whose row stays is still named; an unban during the settle still is not.
+	t.Run("the first reading fails", func(t *testing.T) {
+		run := func(t *testing.T, unban bool) (string, string) {
+			f := newStFixture(t)
+			f.setBans(stTenSources()...)
+			f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+			st := f.st()
+			st.sleep = func(time.Duration) {
+				if unban {
+					f.rowsOnly(stWithout(stTenSources(), "203.0.113.10")...)
+				}
+			}
+			reads := 0
+			readBans := func() ([]banEntry, bool) {
+				reads++
+				if reads == 1 {
+					return nil, false
+				}
+				return st.selfTestActiveBans()
+			}
+			status, detail := st.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, readBans, selfTestBanLines)
+			if want := 3; reads != want {
+				t.Fatalf("%d readings, want %d (the failed one, one after the listing, one after the settle)", reads, want)
+			}
+			return status, detail
+		}
+		if status, detail := run(t, false); status != selfTestFail || !strings.Contains(detail, "203.0.113.10") {
+			t.Fatalf("a lost rule is not named: %s %s", status, detail)
+		}
+		if status, detail := run(t, true); status != selfTestPass || strings.Contains(detail, "no DROP rule") {
+			t.Fatalf("an unban during the settle is named: %s %s", status, detail)
+		}
+	})
+
+	// ---- pins of the leftovers and gaps named by QA t_72b65950 (REPORT.md F1, F2, F3) on d8dd64a. Tests only: each of the first two
+	// records what the code does TODAY and why that is accepted; the last two lock down behaviour that is correct.
+
+	// F1. KNOWN, ACCEPTED LEFTOVER: a false FAIL. The same source is unbanned before the listing and banned again before the confirming
+	// reading: the row is in the first reading and in the second, the listing (taken in between) has no rule for it, so the source is
+	// named although its DROP rule is live when the check ends. QA reproduced it on a real engine (same-source-unban-reban).
+	// It needs an unban and a fresh ban of the SAME address inside one check (a few ms before the listing, a full engine ban inside the
+	// 1 s settle), and the check runs every 24 h: the expected rate is about zero, the cost one noisy alert.
+	// The fix was investigated and REJECTED (REPORT.md F1, scratch r3_fix.diff, never applied): confirming only when banned_at matches
+	// between the two readings silences this case but also silences a rule that is really lost and restored by a re-ban (the engine
+	// writes a new banned_at then), so it trades a rare false FAIL for a rare MISSED FAIL. Only a snapshot of rows and rules under the
+	// engine's state lock is exact, and that is not worth it at this rate. If this test turns red, the behaviour changed: decide that on
+	// purpose, do not just edit the expectation.
+	t.Run("known leftover: same source unbanned before the listing and banned again before the confirming reading is named", func(t *testing.T) {
+		const x = "203.0.113.5"
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			// the unban: the engine removes the rule, then the row. The first reading (before the listing) already has the row.
+			f.tools.drop4 = stWithout(f.tools.drop4, x)
+			f.rowsOnly(stWithout(stTenSources(), x)...)
+			f.tools.beforeList = nil
+		}
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) {
+			slept++
+			// the fresh ban of the same address: rule, then row. The listing already taken has no rule for it.
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(x))
+			f.rowsOnly(stTenSources()...)
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, x, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times, want 1", slept)
+		}
+		live := false
+		for _, r := range f.tools.drop4 {
+			live = live || r == stRuleSource(x)
+		}
+		if !live {
+			t.Fatalf("the staging is wrong: the DROP rule of %s is not live at the end, so this would be a true FAIL: %v", x, f.tools.drop4)
+		}
+		if strings.Contains(c.Detail, "203.0.113.4") || strings.Contains(c.Detail, "203.0.113.6") {
+			t.Fatalf("only the re-banned source is named: %s", c.Detail)
+		}
+	})
+
+	// F2. THE DEGRADED PATH, ACCEPTED: the first reading of bans.tsv fails, so there is nothing to intersect against and the check falls
+	// back to the order of e92cfcb (listing, one reading after it, settle reading). A ban whose row lands after the listing, with no rule in
+	// that listing, is in both of those readings and is therefore named: a false FAIL while its DROP rule is live. QA reproduced it on the
+	// real engine (degraded-new-after-listing). It is accepted because the engine never makes a read fail once and succeed a moment later:
+	// bans.tsv is replaced by atomic rename, so a concurrent reader gets the old or the new file, never ENOENT (ovpn-ban.sh write_file); a
+	// persistent failure fails all three readings and names nothing. It needs an outside actor and a new ban inside a window of a few ms.
+	// The comment on jailOne says the same. The sibling "the first reading fails" covers a lost rule and a settle-time unban only.
+	t.Run("degraded path: the first reading fails and a ban lands after the listing, it is named (accepted)", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			// the new ban lands after the listing was built: the listing has no rule for it, the row is there for every later reading
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) { slept++ }
+		reads := 0
+		readBans := func() ([]banEntry, bool) {
+			reads++
+			if reads == 1 {
+				return nil, false
+			}
+			return st.selfTestActiveBans()
+		}
+		status, detail := st.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, readBans, selfTestBanLines)
+		if reads != 3 || slept != 1 {
+			t.Fatalf("%d readings and %d pauses, want 3 and 1 (the failed one, one after the listing, one after the settle)", reads, slept)
+		}
+		if status != selfTestFail || !strings.Contains(detail, fresh) || !strings.Contains(detail, "1 of 11") {
+			t.Fatalf("today the fallback names the new ban: %s %s", status, detail)
+		}
+	})
+
+	// F3a. The mirror of "IPv6 unban between the two listings": an IPv6 ban landing after the IPv4 listing is not a missing rule of the
+	// IPv6 chain. Each family reads bans.tsv before ITS OWN listing, so the row is not in the IPv6 first reading however the rule and the
+	// listing fall; nothing is missing at that reading, no pause and no name. The second and third variants are the ones that bite: the
+	// IPv6 listing does not have the rule, so a family that read bans.tsv only after its listing would name the address.
+	const fresh6 = "2001:db8::77"
+	for _, tc := range []struct {
+		name  string
+		stage func(f *stFixture)
+	}{
+		{"rule and row land between the two listings", func(f *stFixture) {
+			f.tools.beforeList = func(v6 bool) {
+				if v6 {
+					f.tools.drop6 = append(f.tools.drop6, stRuleSource(fresh6))
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.beforeList = nil
+				}
+			}
+		}},
+		{"row lands between the two listings, rule not in the IPv6 listing", func(f *stFixture) {
+			f.tools.beforeList = func(v6 bool) {
+				if v6 {
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.beforeList = nil
+				}
+			}
+		}},
+		{"rule and row land right after the IPv6 listing", func(f *stFixture) {
+			f.tools.afterList = func(v6 bool) {
+				if v6 {
+					f.tools.drop6 = append(f.tools.drop6, stRuleSource(fresh6))
+					f.rowsOnly("203.0.113.9", "2001:db8::7", fresh6)
+					f.tools.afterList = nil
+				}
+			}
+		}},
+	} {
+		tc := tc
+		t.Run("IPv6 ban "+tc.name, func(t *testing.T) {
+			f := newStFixture(t)
+			f.setBans("203.0.113.9", "2001:db8::7")
+			tc.stage(f)
+			st := f.st()
+			st.sleep = func(time.Duration) { t.Fatal("nothing was missing at the first reading of either family: no pause") }
+			c := expectStatus(t, st.Run(), "ban_jail", selfTestPass)
+			if strings.Contains(c.Detail, fresh6) || strings.Contains(c.Detail, "no DROP rule") {
+				t.Fatalf("a ban that landed after the first reading of its family is named: %s", c.Detail)
+			}
+		})
+	}
+
+	// F3b. A rule that is gone when the firewall is listed and back before the confirming reading is still named. The source is in both
+	// readings (first ∩ again) and BOTH are compared with the one listing taken in between, which has no rule for it: the check saw an
+	// active row with no rule at that instant, so the hole was real then (QA: "correct"; on a real host the watcher sweep's READD puts
+	// the rule back and logs a WARNING, and the alert reports a real, if short, loss). This is NOT the F1 case: no unban and no re-ban
+	// happened, the row never moved. Locks down that a restore after the listing does not hide a loss (that would be a missed FAIL).
+	t.Run("rule gone at the listing, restored before the confirming reading: still named", func(t *testing.T) {
+		const lost = "203.0.113.10"
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, lost)
+		st := f.st()
+		slept := 0
+		st.sleep = func(time.Duration) {
+			slept++
+			f.tools.drop4 = append(f.tools.drop4, stRuleSource(lost)) // the sweep puts the rule back; the row never moved
+		}
+		expectStatus(t, st.Run(), "ban_jail", selfTestFail, lost, "1 of 10", "OVPN_BAN")
+		if slept != 1 {
+			t.Fatalf("slept %d times, want 1", slept)
+		}
+	})
+}
+
+// the detail of a dual-family FAIL is cut between whole sources, never inside an address, and keeps the count of the rest of both
+func TestSelfTestBanJailDetailFitsWholeItems(t *testing.T) {
+	long4 := func(i int) string { return fmt.Sprintf("255.255.255.%d", 100+i) }                         // 15 runes
+	long6 := func(i int) string { return fmt.Sprintf("2001:db8:85a3:1234:5678:9abc:8a2e:%x", 0x370+i) } // 36 runes
+	build := func(n4, n6 int) (v4, v6 []string) {
+		for i := 0; i < n4; i++ {
+			v4 = append(v4, long4(i))
+		}
+		for i := 0; i < n6; i++ {
+			v6 = append(v6, long6(i))
+		}
+		return
+	}
+	whole := func(t *testing.T, detail string, v4, v6 []string) {
+		t.Helper()
+		ok := map[string]bool{}
+		for _, a := range append(append([]string{}, v4...), v6...) {
+			ok[a] = true
+		}
+		for _, tok := range strings.FieldsFunc(detail, func(r rune) bool { return r == ' ' || r == ',' || r == ';' }) {
+			if (strings.Contains(tok, ":") || strings.Count(tok, ".") == 3) && !strings.HasSuffix(tok, ":") && !ok[tok] && !strings.HasPrefix(tok, "bans") {
+				t.Fatalf("token %q is not a whole source: %s", tok, detail)
+			}
+		}
+	}
+
+	t.Run("worst case: both families far over the limit", func(t *testing.T) {
+		f := newStFixture(t)
+		v4, v6 := build(20, 20)
+		f.setBans(append(append([]string{}, v4...), v6...)...)
+		f.tools.drop4, f.tools.drop6 = nil, nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "OVPN_BAN:", "OVPN_BAN6:", "20 of 20")
+		n := len([]rune(c.Detail))
+		t.Logf("dual-family detail, %d runes: %s", n, c.Detail)
+		if n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+			t.Fatalf("the detail is cut (%d runes): %s", n, c.Detail)
+		}
+		if strings.Count(c.Detail, " more") != 2 {
+			t.Fatalf("each family keeps the count of the rest: %s", c.Detail)
+		}
+		if !strings.Contains(c.Detail, "bans.tsv readable") {
+			t.Fatalf("the sentence of bans.tsv was cut: %s", c.Detail)
+		}
+		whole(t, c.Detail, v4, v6)
+	})
+
+	t.Run("every size on each side stays whole and under the limit", func(t *testing.T) {
+		for n4 := 0; n4 <= 8; n4++ {
+			for n6 := 0; n6 <= 8; n6++ {
+				if n4+n6 == 0 {
+					continue
+				}
+				f := newStFixture(t)
+				v4, v6 := build(n4, n6)
+				// a permanent ban that has its rule keeps the rest of the fixture healthy
+				f.setBans(append(append([]string{}, v4...), v6...)...)
+				f.tools.drop4, f.tools.drop6 = nil, nil
+				c := f.report().get(t, "ban_jail")
+				if n := len([]rune(c.Detail)); n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+					t.Fatalf("%d+%d missing: %d runes: %s", n4, n6, n, c.Detail)
+				}
+				whole(t, c.Detail, v4, v6)
+			}
+		}
+	})
+
+	// the longest sentence bans.tsv adds (a list nobody wrote for years) and the longest binary names in use: still under the limit
+	t.Run("longest bans.tsv sentence and long binary names", func(t *testing.T) {
+		f := newStFixture(t)
+		v4, v6 := build(20, 20)
+		f.setBans(append(append([]string{}, v4...), v6...)...)
+		f.tools.drop4, f.tools.drop6 = nil, nil
+		old := stNow.Add(-40000 * 24 * time.Hour)
+		stMust(t, os.Chtimes(filepath.Join(f.state, "bans.tsv"), old, old))
+		setFlag(t, selfTestIptablesBin, "iptables-legacy-extra-12")
+		setFlag(t, selfTestIp6tablesBin, "ip6tables-legacy-extra-1")
+		st := f.st()
+		stub := st.run
+		st.run = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			return stub(ctx, strings.TrimSuffix(strings.TrimSuffix(name, "-legacy-extra-12"), "-legacy-extra-1"), args...)
+		}
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "20 of 20", "40000 days ago")
+		n := len([]rune(c.Detail))
+		t.Logf("longest case, %d runes: %s", n, c.Detail)
+		if n > selfTestMaxDetail || strings.HasSuffix(c.Detail, "...") {
+			t.Fatalf("the detail is cut (%d runes): %s", n, c.Detail)
+		}
+		whole(t, c.Detail, v4, v6)
+	})
+
+	t.Run("one family only has the room of both", func(t *testing.T) {
+		f := newStFixture(t)
+		setNetworks(t, "192.168.100.0/24", "")
+		v4, _ := build(9, 0)
+		f.setBans(v4...)
+		f.tools.drop4 = nil
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "9 of 9", "and 4 more")
+		if strings.Count(c.Detail, "255.255.255.") != 5 {
+			t.Fatalf("five named: %s", c.Detail)
+		}
+	})
+
+	t.Run("selfTestFitList", func(t *testing.T) {
+		items := []string{"aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd", "eeeeeeeeee", "ffffffffff", "gggggggggg"}
+		for _, c := range []struct {
+			items  []string
+			budget int
+			want   string
+		}{
+			{items, 200, "aaaaaaaaaa, bbbbbbbbbb, cccccccccc, dddddddddd, eeeeeeeeee and 2 more"},
+			{items, 44, "aaaaaaaaaa, bbbbbbbbbb and 5 more"}, // three named and "and 4 more" are 45 runes
+			{items, 21, "aaaaaaaaaa and 6 more"},
+			{items, 1, "aaaaaaaaaa and 6 more"}, // the first source is always named, whole
+			{items[:3], 40, "aaaaaaaaaa, bbbbbbbbbb, cccccccccc"},
+		} {
+			if got := selfTestFitList(c.items, c.budget); got != c.want {
+				t.Errorf("budget %d: %q, want %q", c.budget, got, c.want)
+			}
 		}
 	})
 }
@@ -1554,9 +2440,12 @@ func TestSelfTestExecPathWithRealProcesses(t *testing.T) {
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("the hanging command held the run for %s", time.Since(start))
 	}
-	// the listing for ban_jail, as the real tool prints it
-	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN'`))
+	// the listing for ban_jail, as the real tool prints it: the fixture's one ban (203.0.113.9) has its DROP rule
+	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN' '-A OVPN_BAN -s 203.0.113.9/32 -j DROP'`))
 	expectStatus(t, s.Run(), "ban_jail", selfTestPass, "OVPN_BAN")
+	// the same listing without the rule of the ban: the real exec path reaches the comparison too
+	setFlag(t, selfTestIptablesBin, writeScript(t, dir, "ipt-list-norule", `printf '%s\n' '-P INPUT ACCEPT' '-N OVPN_BAN' '-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN'`))
+	expectStatus(t, s.Run(), "ban_jail", selfTestFail, "no DROP rule", "203.0.113.9")
 }
 
 func TestSelfTestExecErrorsAreNotShellErrors(t *testing.T) {

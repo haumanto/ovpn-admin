@@ -12,7 +12,9 @@ package main
 // The checks, in this order (each one independent: a failure never hides another):
 //
 //	admin_fence      iptables -C INPUT -i tun+ -p tcp --dport PANEL_PORT -j DROP (and ip6tables with IPv6 on)
-//	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on); bans.tsv readable
+//	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on), and for every active row of
+//	                 bans.tsv of that family a "-A CHAIN -s SRC -j DROP" rule, compared source by source (FAIL names the missing ones;
+//	                 a rule without a row is the ban engine's business); bans.tsv readable
 //	crl_age          nextUpdate of pki/crl.pem
 //	cert_expiry      every client certificate, the server certificate and the CA (the scan of the expiry notices)
 //	key_modes        ca.key and server.key 0600 and root-owned; index.txt not world readable (FAIL); users.db: WARN when world
@@ -49,6 +51,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +72,16 @@ const (
 	selfTestInterval   = 24 * time.Hour
 
 	selfTestMaxDetail = 400
+
+	// ban_jail: a source found without a DROP rule is confirmed against a second reading of bans.tsv, taken this long after the first. The
+	// ban engine removes the rule and then publishes the row list (a python process); a pause longer than that closes the gap. It is
+	// taken only when a source looks missing, so a healthy check never waits.
+	selfTestUnbanSettle = time.Second
+	// ban_jail: the two family lines (each its sentence and its list) share this many runes. bans.tsv's own sentence (95 runes at most) and the
+	// two "; " follow them, so 300 + 95 + 4 stays under selfTestMaxDetail. The IPv4 line may take half; the IPv6 line, where the addresses
+	// are longer (up to 39 runes), gets what the IPv4 line left. A box without IPv6 has one line with all of it.
+	selfTestBanLines  = 300
+	selfTestBanLineV4 = selfTestBanLines / 2
 
 	// below this many days a CRL or a certificate is FAIL, below the second WARN
 	selfTestFailDays = 7
@@ -431,7 +444,92 @@ func selfTestJump(listing, chain string) (chainOK, jumpOK bool) {
 	return
 }
 
-func (s *selfTest) jailOne(bin, chain string) (string, string) {
+// selfTestDropSources returns the sources of the rules "-A chain -s SRC -j DROP" of an "iptables -S" listing, in canonical CIDR form
+// (banPrefix). It reads the one shape the ban engine writes and looks for (ovpn-ban.sh: exactly six fields): a rule with more matches
+// drops less than the ban says, and a rule of another chain is not a ban rule of this one.
+func selfTestDropSources(listing, chain string) map[string]bool {
+	found := map[string]bool{}
+	for _, line := range strings.Split(listing, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 6 || f[0] != "-A" || f[1] != chain || f[2] != "-s" || f[4] != "-j" || f[5] != "DROP" {
+			continue
+		}
+		if src, ok := banPrefix(f[3]); ok {
+			found[src] = true
+		}
+	}
+	return found
+}
+
+// selfTestActiveBans reads the active rows of bans.tsv with the parser of the panel (parseBans). An absent or unreadable file gives
+// nil and ok=false: bansFile says what is wrong with the file, and a file that cannot be read is no reason to claim a rule is missing.
+func (s *selfTest) selfTestActiveBans() (active []banEntry, ok bool) {
+	path := banListPath()
+	if path == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	active, _ = parseBans(data, s.now())
+	return active, true
+}
+
+// confirmedMissing keeps of the sources first (found missing against one reading of bans.tsv) those that are missing in again as well
+// (the same comparison against a later reading, with the same firewall listing). A source that left bans.tsv in between was unbanned: it
+// is not a lost rule. A source that was added to bans.tsv after the first reading is not in first, so it is not reported either. With
+// the reading taken before the listing, this is (first ∩ again) \ dropped.
+func confirmedMissing(first, again []string) []string {
+	still := map[string]bool{}
+	for _, src := range again {
+		still[src] = true
+	}
+	var out []string
+	for _, src := range first {
+		if still[src] {
+			out = append(out, src)
+		}
+	}
+	return out
+}
+
+// missingBanRules lists the active bans of one family (v6 or not) that have no DROP rule among the sources of the listing, named as
+// the ban list names them, once each.
+func missingBanRules(active []banEntry, v6 bool, dropped map[string]bool) (missing []string, total int) {
+	seen := map[string]bool{}
+	for _, b := range active {
+		if strings.Contains(b.IP, ":") != v6 || seen[b.IP] {
+			continue
+		}
+		seen[b.IP] = true
+		total++
+		if want, ok := banPrefix(b.IP); !ok || !dropped[want] {
+			missing = append(missing, b.IP)
+		}
+	}
+	sort.Strings(missing)
+	return missing, total
+}
+
+// jailOne checks the ban chain of one family: it exists, INPUT jumps to it, and every active ban of the family (active) has its DROP rule
+// in it. A DROP rule without a row is not looked at here: that is the ban engine's reconcile.
+//
+// bans.tsv is read twice around the listing of the firewall (readBans): once before it, and, only if a source has no rule, once more after
+// settle. A source is named only if it is in both readings and its rule is absent from the listing: (first ∩ again) \ dropped.
+//   - an unban between the readings (the engine removes the rule, then the row): the row is in first and gone from again: not named;
+//   - a ban between the readings (the engine adds the rule, then the row): the row is not in first, so it is not named, whether or not the
+//     listing happened to have its rule yet;
+//   - a rule that is really lost: the row is in both readings, the listing has no rule for it: named.
+//
+// A source added or removed in the window is a missed detection of this one check, the safe direction: the next run sees it. The firewall
+// is listed once; there is no pause when nothing is missing.
+//
+// Fail closed: if the second reading fails, nothing is dropped from the finding (the row was in first, so it was there before the listing);
+// the count is then the one of first. If the first reading fails there is nothing to intersect against: the check falls back to the listing,
+// one reading after it, and the second reading after settle (the order of e92cfcb, which is exact for an unban, not for a ban).
+func (s *selfTest) jailOne(bin, chain string, v6 bool, readBans func() ([]banEntry, bool), lineMax int) (string, string) {
+	first, firstOK := readBans() // before the listing: a ban that lands later is not in it
 	state, out, why := s.firewall(bin, "-S")
 	switch state {
 	case "ok":
@@ -441,6 +539,26 @@ func (s *selfTest) jailOne(bin, chain string) (string, string) {
 			return selfTestFail, fmt.Sprintf("%s: the ban chain %s does not exist: addresses are not banned", bin, chain)
 		case !jumpOK:
 			return selfTestFail, fmt.Sprintf("%s: INPUT has no jump to %s: the ban chain is never reached", bin, chain)
+		}
+		if !firstOK {
+			first, _ = readBans() // nothing to intersect against: the one reading after the listing, as before
+		}
+		dropped := selfTestDropSources(out, chain)
+		missing, total := missingBanRules(first, v6, dropped)
+		if len(missing) > 0 {
+			s.sleep(selfTestUnbanSettle)
+			if again, ok := readBans(); ok {
+				var missingAgain []string
+				missingAgain, total = missingBanRules(again, v6, dropped)
+				missing = confirmedMissing(missing, missingAgain)
+			}
+		}
+		if len(missing) > 0 {
+			head := fmt.Sprintf("%s: %d of %d active ban(s) have no DROP rule in %s: ", bin, len(missing), total, chain)
+			return selfTestFail, head + selfTestFitList(missing, lineMax-utf8.RuneCountInString(head))
+		}
+		if total > 0 {
+			return selfTestPass, fmt.Sprintf("%s: chain %s and its INPUT jump exist, a DROP rule for each of the %d active ban(s)", bin, chain, total)
 		}
 		return selfTestPass, fmt.Sprintf("%s: chain %s and its INPUT jump exist", bin, chain)
 	case "bad":
@@ -456,9 +574,14 @@ func (s *selfTest) checkBanJail() (string, string) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("OVPN_BAN_ENABLED")), "false") {
 		statuses, details = append(statuses, selfTestWarn), append(details, "the ban engine is switched off (OVPN_BAN_ENABLED=false): no chain is checked")
 	} else {
-		st, d := s.jailOne(*selfTestIptablesBin, "OVPN_BAN")
+		// each family reads bans.tsv around its own listing; the two lines share the bound of the detail, whole items only
+		line4 := selfTestBanLines
 		if selfTestIPv6() {
-			st6, d6 := s.jailOne(*selfTestIp6tablesBin, "OVPN_BAN6")
+			line4 = selfTestBanLineV4
+		}
+		st, d := s.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, s.selfTestActiveBans, line4)
+		if selfTestIPv6() {
+			st6, d6 := s.jailOne(*selfTestIp6tablesBin, "OVPN_BAN6", true, s.selfTestActiveBans, selfTestBanLines-utf8.RuneCountInString(d))
 			st, d = mergeFamilies(st, d, st6, d6)
 		}
 		statuses, details = append(statuses, st), append(details, d)
@@ -606,6 +729,26 @@ func selfTestList(items []string) string {
 		return strings.Join(items, ", ")
 	}
 	return strings.Join(items[:5], ", ") + fmt.Sprintf(" and %d more", len(items)-5)
+}
+
+// selfTestFitList is selfTestList for a line with a bound: as many whole items (five at most) as fit in budget runes together with the
+// count of the rest ("and N more"), so the line is never cut inside an item and the count is never lost. The first item is named even when
+// the budget is too small for it: a source is always named, and selfTestSanitize still bounds the whole detail.
+func selfTestFitList(items []string, budget int) string {
+	named := len(items)
+	if named > 5 {
+		named = 5
+	}
+	for ; named >= 1; named-- {
+		s := strings.Join(items[:named], ", ")
+		if named < len(items) {
+			s += fmt.Sprintf(" and %d more", len(items)-named)
+		}
+		if utf8.RuneCountInString(s) <= budget || named == 1 {
+			return s
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------------------------------------------
