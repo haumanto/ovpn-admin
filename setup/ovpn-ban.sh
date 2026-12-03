@@ -1064,14 +1064,20 @@ ensure_chain() {
   done
 }
 
-# jumps_ok FAMILY: the chain exists and has its INPUT jump for every listener transport
+# jumps_ok FAMILY: the chain exists and has its INPUT jump for every listener transport. Status (the one of fw_has):
+#   0  present: the chain and the jump of every transport
+#   1  absent: the firewall answered that the chain or a jump is not there (iptables status 1: no such chain, "-C" found no such rule)
+#   2  could not read: the firewall failed to answer (any other iptables status, e.g. 4 for a resource problem); nothing is known about
+#      the chain or the jumps. A caller that refuses on 1 refuses on 2 too, but must not say that something is "not present".
+# One read per check, no retry: a firewall that cannot be read is a reason to change nothing.
 jumps_ok() {
-  local fam="$1" chain proto
+  local fam="$1" chain proto rc
   chain="$(chain_of "$fam")"
-  ipt "$fam" -n -L "$chain" >/dev/null 2>&1 || return 1
+  ipt "$fam" -n -L "$chain" >/dev/null 2>&1 || { rc=$?; [ "$rc" -eq 1 ] && return 1; return 2; }
   for proto in $PROTOS; do
-    ipt "$fam" -C INPUT -p "$proto" --dport "$PORT" -j "$chain" >/dev/null 2>&1 || return 1
+    ipt "$fam" -C INPUT -p "$proto" --dport "$PORT" -j "$chain" >/dev/null 2>&1 || { rc=$?; [ "$rc" -eq 1 ] && return 1; return 2; }
   done
+  return 0
 }
 
 # drop_jumps FAMILY: remove every INPUT jump to the ban chain, whatever its port or transport (also those of an earlier
@@ -2293,14 +2299,18 @@ txn_restore() {
 # temporary row of the address does not count, the UI could expire it); 0, or the fail_status. A rule or a row that cannot be read counts as
 # missing; a history that cannot be enumerated fails the verification (status 1).
 verify_permanent() {
-  local ip fam rc rk rrc why req6=0 other=0 entries seen=0 want
+  local ip fam rc rk rrc jrc why req6=0 other=0 entries seen=0 want
   entries="$(perm_entries 2>/dev/null)" || { echo "ovpn-ban: ERROR: cannot enumerate the permanent bans of the history $HISTORY: enforcement not verified" >&2; return 1; }
   nlines "$entries"; want="$NLINES"
   [ "$want" -gt 0 ] || return 0
   while read -r ip fam <&3; do
     seen=$((seen + 1))
     [ -n "$ip" ] || continue
-    if [ "$fam" = "6" ] && [ "$V6_REQUIRED" != "true" ] && ! jumps_ok 6; then continue; fi
+    if [ "$fam" = "6" ] && [ "$V6_REQUIRED" != "true" ]; then
+      # IPv6 not enforced (no chain or jump): its entries are skipped. A firewall that cannot be read (2) is not "not enforced": fw_has decides
+      jrc=0; jumps_ok 6 || jrc=$?
+      if [ "$jrc" -eq 1 ]; then continue; fi
+    fi
     fw_has "$fam" "$ip"; rc=$?
     rrc=0
     rk="$(row_kind "$ip")" || rrc=$?
@@ -2375,17 +2385,30 @@ setup_chains() {
 # drop_stale_jumps adds its own check on the listing it deletes from. Then the same restore as setup, which touches only what is missing
 # (a present rule is left alone, a row that is already correct is not written).
 txn_action_start() {
-  local rc=0 srv=0
+  local rc=0 srv=0 jrc=0
   setup_chains
-  if jumps_ok 4; then
-    drop_stale_jumps 4 || rc=1
-  else
-    echo "ovpn-ban: ERROR: the IPv4 jump of this configuration ($PROTOS port $PORT) is not present after it was set up: the jumps of other configurations are left alone" >&2
-    rc=1
-  fi
+  # jumps_ok: 0 present, 1 absent, 2 the firewall could not be read. Nothing is removed on 1 or on 2; only the message differs, and a read
+  # error never claims that the jump is missing (the status of the start is 1 for both, the "any other failure" of fail_status).
+  jumps_ok 4 || jrc=$?
+  case "$jrc" in
+    0) drop_stale_jumps 4 || rc=1 ;;
+    1)
+      echo "ovpn-ban: ERROR: the IPv4 jump of this configuration ($PROTOS port $PORT) is not present after it was set up: the jumps of other configurations are left alone" >&2
+      rc=1 ;;
+    *)
+      echo "ovpn-ban: ERROR: the IPv4 firewall could not be read to confirm the jump of this configuration ($PROTOS port $PORT): nothing was removed, the jumps of other configurations are left alone" >&2
+      rc=1 ;;
+  esac
   if [ "$V6" = "true" ]; then
     # only when the IPv6 jumps of this configuration are there (with OVPN_BAN_IPV6_REQUIRED=false a chain that could not be created stays so)
-    if jumps_ok 6; then drop_stale_jumps 6 || rc=1; fi
+    jrc=0; jumps_ok 6 || jrc=$?
+    case "$jrc" in
+      0) drop_stale_jumps 6 || rc=1 ;;
+      1) ;;
+      *)
+        echo "ovpn-ban: ERROR: the IPv6 firewall could not be read to confirm the jump of this configuration ($PROTOS port $PORT): nothing was removed, the jumps of other configurations are left alone" >&2
+        rc=1 ;;
+    esac
   else
     # IPv6 is off in this configuration: its jumps of an earlier one go (nothing to add first, so this is a cut that cannot be staged)
     drop_jumps 6 || rc=1
@@ -2414,15 +2437,23 @@ cmd_action_start() {
 # check: running state of the enforcement (chains and jumps present, every expected permanent ban enforced).
 # Exit 3: required IPv6 enforcement missing; 1: IPv4 missing or a permanent ban not enforced.
 cmd_check() {
-  local msg prc=0
+  local msg prc=0 jrc=0
   need_listener
-  jumps_ok 4 || die "IPv4 ban chain $CHAIN4 or its jump for $PROTOS port $PORT is missing"
+  # jumps_ok: 0 present, 1 absent, 2 the firewall could not be read (not the same thing: nothing is known about the chain)
+  jumps_ok 4 || { jrc=$?
+    if [ "$jrc" -eq 1 ]; then die "IPv4 ban chain $CHAIN4 or its jump for $PROTOS port $PORT is missing"; fi
+    die "the IPv4 firewall could not be read: cannot confirm chain $CHAIN4 or its jump for $PROTOS port $PORT"; }
   if [ "$V6" = "true" ] && [ "$V6_REQUIRED" = "true" ]; then
-    jumps_ok 6 || { echo "ovpn-ban: ERROR: IPv6 is enabled but chain $CHAIN6 or its jump for $PROTOS port $PORT is missing" >&2; exit 3; }
+    jumps_ok 6 || { jrc=$?
+      if [ "$jrc" -eq 1 ]; then echo "ovpn-ban: ERROR: IPv6 is enabled but chain $CHAIN6 or its jump for $PROTOS port $PORT is missing" >&2
+      else echo "ovpn-ban: ERROR: IPv6 is enabled but the IPv6 firewall could not be read: cannot confirm chain $CHAIN6 or its jump for $PROTOS port $PORT" >&2; fi
+      exit 3; }
     msg="ovpn-ban: check ok: IPv4 and IPv6 enforce $PROTOS port $PORT"
   elif [ "$V6" = "true" ]; then
-    if jumps_ok 6; then msg="ovpn-ban: check ok: IPv4 and IPv6 enforce $PROTOS port $PORT"
-    else msg="ovpn-ban: check ok: IPv4 enforces $PROTOS port $PORT; IPv6 is NOT enforced (OVPN_BAN_IPV6_REQUIRED=false)"; fi
+    jrc=0; jumps_ok 6 || jrc=$?
+    if [ "$jrc" -eq 0 ]; then msg="ovpn-ban: check ok: IPv4 and IPv6 enforce $PROTOS port $PORT"
+    elif [ "$jrc" -eq 1 ]; then msg="ovpn-ban: check ok: IPv4 enforces $PROTOS port $PORT; IPv6 is NOT enforced (OVPN_BAN_IPV6_REQUIRED=false)"
+    else msg="ovpn-ban: check ok: IPv4 enforces $PROTOS port $PORT; IPv6 could not be read, so it is not confirmed (OVPN_BAN_IPV6_REQUIRED=false)"; fi
   else
     msg="ovpn-ban: check ok: IPv4 enforces $PROTOS port $PORT (IPv6 off)"
   fi
