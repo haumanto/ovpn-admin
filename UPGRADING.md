@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [v0.4.0 → v0.4.1](#v040--v041)
 * [v0.3.1 → v0.4.0](#v031--v040)
 * [v0.3.0 → v0.3.1](#v030--v031)
 * [v0.2.1 → v0.3.0](#v021--v030)
@@ -25,6 +26,37 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.4.0 → v0.4.1
+
+Status: release candidate, not published yet. Details: [RELEASE-v0.4.1.md](RELEASE-v0.4.1.md). Nothing is deployed for you: these steps are yours to run.
+
+**One rule changes.** A request from an address past the cap of the held set used to count as a fresh event, which could hold an anomaly storm open past the point where it would have cleared. It is now counted, adds no event, and can end the storm. `alerts.go` is the only product file.
+
+**Only the `ovpn-admin` image changes.** The `openvpn` image from `v0.4.0` is current. **Do not rebuild it and do not restart it:** restarting it drops live VPN sessions and gains nothing.
+
+**Nothing to change in your config.** No flag, no environment variable, no compose edit, no migration. `alerts-state.json` keeps its format and is read as it is.
+
+1. **Back up before you upgrade**, as for every release. No data format changes; the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is. Use `pre-v0.4.1-` in the archive name.
+2. **Update the checkout** once the `v0.4.1` tag exists: `git fetch --tags && git checkout v0.4.1`.
+3. **Rebuild and restart the panel only.**
+   ```bash
+   docker compose -p openvpn-master build ovpn-admin
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   for i in $(seq 1 30); do
+     curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080/ping && break
+     sleep 2
+   done
+   curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
+   ```
+   `scripts/upgrade.sh` is **not** the right tool here: it rebuilds and restarts `openvpn` too, which drops tunnels for a change that does not touch it.
+4. **Check** the version, and that the alerts state file is still there:
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --version
+   docker compose -p openvpn-master exec ovpn-admin ls -l /var/lib/ovpn-admin/alerts-state.json
+   ```
+
+**The way back** is a rebuild from `v0.4.0`. The older panel reads the same state file and ignores the new rule.
 
 ## v0.3.1 → v0.4.0
 
