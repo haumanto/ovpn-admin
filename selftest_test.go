@@ -950,7 +950,8 @@ func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
 		}
 	})
 
-	// an unban landing just after the listing: the rule is in the listing, the row is gone when bans.tsv is read
+	// an unban landing just after the listing: the rule is in the listing and the row was in the first reading: nothing is missing
+	// (the count is the one of that reading, 10)
 	t.Run("unban lands right after the listing", func(t *testing.T) {
 		f := newStFixture(t)
 		f.setBans(stTenSources()...)
@@ -961,7 +962,7 @@ func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
 			f.rowsOnly(stWithout(stTenSources(), gone)...)
 			f.tools.afterList = nil
 		}
-		expectStatus(t, f.report(), "ban_jail", selfTestPass, "9 active ban")
+		expectStatus(t, f.report(), "ban_jail", selfTestPass, "10 active ban")
 	})
 
 	// the instant between the two steps of the engine: the rule is gone from the listing, the row is still in bans.tsv at the first
@@ -1051,7 +1052,7 @@ func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
 		expectStatus(t, st.Run(), "ban_jail", selfTestPass, "10 active ban")
 	})
 
-	// each family reads bans.tsv after ITS listing: an IPv6 unban landing between the two listings is not a missing rule either
+	// each family reads bans.tsv around ITS listing: an IPv6 unban landing between the two listings is not a missing rule either
 	t.Run("IPv6 unban between the two listings", func(t *testing.T) {
 		f := newStFixture(t)
 		f.setBans("203.0.113.9", "2001:db8::7", "2001:db8::8")
@@ -1065,6 +1066,135 @@ func TestSelfTestBanJailUnbanWhileRunning(t *testing.T) {
 		c := expectStatus(t, f.report(), "ban_jail", selfTestPass)
 		if strings.Contains(c.Detail, "no DROP rule") {
 			t.Fatalf("an unbanned source was reported: %s", c.Detail)
+		}
+	})
+
+	// the mirror of the unban cases: a ban landing in the window of the listing. The engine adds the rule, then the row. bans.tsv is read
+	// before the listing and once more after settle, and a source is named only if it is in both: a row that appears later is not named.
+	// (e92cfcb read bans.tsv only after the listing: the row was in its reading, the rule not in the listing: a false FAIL.)
+	const fresh = "203.0.113.77"
+	t.Run("ban lands right after the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = append([]string{fresh}, f.tools.drop4...)
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		st.sleep = func(time.Duration) {}
+		c := st.Run().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("false FAIL: %s", c.Detail)
+		}
+		if c.Status != selfTestPass {
+			t.Fatalf("status %s, want %s: %s", c.Status, selfTestPass, c.Detail)
+		}
+	})
+
+	// the same window with the row written and the rule not (yet) anywhere: the listing never had it, the second reading is not needed
+	t.Run("ban lands right after the listing, rule never in the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		st := f.st()
+		st.sleep = func(time.Duration) { t.Fatal("nothing was missing at the first reading: no pause") }
+		c := st.Run().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) || c.Status != selfTestPass {
+			t.Fatalf("false FAIL: %s %s", c.Status, c.Detail)
+		}
+	})
+
+	// a ban landing just before the listing: row and rule are both there when the listing is built, the row was not in the first reading
+	t.Run("ban lands right before the listing", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.beforeList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.tools.drop4 = append([]string{fresh}, f.tools.drop4...)
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.beforeList = nil
+		}
+		c := f.report().get(t, "ban_jail")
+		if strings.Contains(c.Detail, fresh) || c.Status != selfTestPass {
+			t.Fatalf("false FAIL: %s %s", c.Status, c.Detail)
+		}
+	})
+
+	// a ban landing during the settle, with a lost rule that makes the check wait: the lost rule is named, the new row is not
+	t.Run("ban lands during the settle", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.3")
+		st := f.st()
+		st.sleep = func(time.Duration) { f.rowsOnly(append(stTenSources(), fresh)...) } // the row of a ban whose rule the listing never had
+		c := expectStatus(t, st.Run(), "ban_jail", selfTestFail, "203.0.113.3")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("a ban that landed during the settle is named: %s", c.Detail)
+		}
+	})
+
+	// both windows at once: a ban after the listing and a rule really lost. Only the lost rule is named.
+	t.Run("ban after the listing and a lost rule", func(t *testing.T) {
+		f := newStFixture(t)
+		f.setBans(stTenSources()...)
+		f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+		f.tools.afterList = func(v6 bool) {
+			if v6 {
+				return
+			}
+			f.rowsOnly(append(stTenSources(), fresh)...)
+			f.tools.afterList = nil
+		}
+		c := expectStatus(t, f.report(), "ban_jail", selfTestFail, "203.0.113.10")
+		if strings.Contains(c.Detail, fresh) {
+			t.Fatalf("a ban that landed after the listing is named: %s", c.Detail)
+		}
+	})
+
+	// the first reading fails: nothing to intersect against, so the check falls back to the listing, one reading after it, and the settle
+	// reading (the order of e92cfcb). A lost rule whose row stays is still named; an unban during the settle still is not.
+	t.Run("the first reading fails", func(t *testing.T) {
+		run := func(t *testing.T, unban bool) (string, string) {
+			f := newStFixture(t)
+			f.setBans(stTenSources()...)
+			f.tools.drop4 = stWithout(f.tools.drop4, "203.0.113.10")
+			st := f.st()
+			st.sleep = func(time.Duration) {
+				if unban {
+					f.rowsOnly(stWithout(stTenSources(), "203.0.113.10")...)
+				}
+			}
+			reads := 0
+			readBans := func() ([]banEntry, bool) {
+				reads++
+				if reads == 1 {
+					return nil, false
+				}
+				return st.selfTestActiveBans()
+			}
+			status, detail := st.jailOne(*selfTestIptablesBin, "OVPN_BAN", false, readBans, selfTestBanLines)
+			if want := 3; reads != want {
+				t.Fatalf("%d readings, want %d (the failed one, one after the listing, one after the settle)", reads, want)
+			}
+			return status, detail
+		}
+		if status, detail := run(t, false); status != selfTestFail || !strings.Contains(detail, "203.0.113.10") {
+			t.Fatalf("a lost rule is not named: %s %s", status, detail)
+		}
+		if status, detail := run(t, true); status != selfTestPass || strings.Contains(detail, "no DROP rule") {
+			t.Fatalf("an unban during the settle is named: %s %s", status, detail)
 		}
 	})
 }

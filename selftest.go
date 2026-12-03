@@ -478,7 +478,8 @@ func (s *selfTest) selfTestActiveBans() (active []banEntry, ok bool) {
 
 // confirmedMissing keeps of the sources first (found missing against one reading of bans.tsv) those that are missing in again as well
 // (the same comparison against a later reading, with the same firewall listing). A source that left bans.tsv in between was unbanned: it
-// is not a lost rule. A source that was added to bans.tsv after the first reading is not in first, so it is not reported either.
+// is not a lost rule. A source that was added to bans.tsv after the first reading is not in first, so it is not reported either. With
+// the reading taken before the listing, this is (first ∩ again) \ dropped.
 func confirmedMissing(first, again []string) []string {
 	still := map[string]bool{}
 	for _, src := range again {
@@ -514,13 +515,21 @@ func missingBanRules(active []banEntry, v6 bool, dropped map[string]bool) (missi
 // jailOne checks the ban chain of one family: it exists, INPUT jumps to it, and every active ban of the family (active) has its DROP rule
 // in it. A DROP rule without a row is not looked at here: that is the ban engine's reconcile.
 //
-// The listing of the firewall is taken first and bans.tsv is read after it (readBans), so the ban list is at least as new as the rules: an
-// unban (the ban engine removes the rule, then the row) can no longer leave a row in the list that the older listing never had a rule for.
-// What is left is the instant between the removal of the rule and the removal of the row. A source found without a rule is therefore
-// never reported from that one reading: after settle, bans.tsv is read once more and only a source still in it is named. A row gone by then
-// was unbanned. A row added after the first reading is not named (a missed detection of that one check, the safe direction: the next run
-// sees it); the firewall is not listed a second time.
+// bans.tsv is read twice around the listing of the firewall (readBans): once before it, and, only if a source has no rule, once more after
+// settle. A source is named only if it is in both readings and its rule is absent from the listing: (first ∩ again) \ dropped.
+//   - an unban between the readings (the engine removes the rule, then the row): the row is in first and gone from again: not named;
+//   - a ban between the readings (the engine adds the rule, then the row): the row is not in first, so it is not named, whether or not the
+//     listing happened to have its rule yet;
+//   - a rule that is really lost: the row is in both readings, the listing has no rule for it: named.
+//
+// A source added or removed in the window is a missed detection of this one check, the safe direction: the next run sees it. The firewall
+// is listed once; there is no pause when nothing is missing.
+//
+// Fail closed: if the second reading fails, nothing is dropped from the finding (the row was in first, so it was there before the listing);
+// the count is then the one of first. If the first reading fails there is nothing to intersect against: the check falls back to the listing,
+// one reading after it, and the second reading after settle (the order of e92cfcb, which is exact for an unban, not for a ban).
 func (s *selfTest) jailOne(bin, chain string, v6 bool, readBans func() ([]banEntry, bool), lineMax int) (string, string) {
+	first, firstOK := readBans() // before the listing: a ban that lands later is not in it
 	state, out, why := s.firewall(bin, "-S")
 	switch state {
 	case "ok":
@@ -531,9 +540,11 @@ func (s *selfTest) jailOne(bin, chain string, v6 bool, readBans func() ([]banEnt
 		case !jumpOK:
 			return selfTestFail, fmt.Sprintf("%s: INPUT has no jump to %s: the ban chain is never reached", bin, chain)
 		}
-		active, _ := readBans()
+		if !firstOK {
+			first, _ = readBans() // nothing to intersect against: the one reading after the listing, as before
+		}
 		dropped := selfTestDropSources(out, chain)
-		missing, total := missingBanRules(active, v6, dropped)
+		missing, total := missingBanRules(first, v6, dropped)
 		if len(missing) > 0 {
 			s.sleep(selfTestUnbanSettle)
 			if again, ok := readBans(); ok {
@@ -563,7 +574,7 @@ func (s *selfTest) checkBanJail() (string, string) {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("OVPN_BAN_ENABLED")), "false") {
 		statuses, details = append(statuses, selfTestWarn), append(details, "the ban engine is switched off (OVPN_BAN_ENABLED=false): no chain is checked")
 	} else {
-		// each family reads bans.tsv after its own listing; the two lines share the bound of the detail, whole items only
+		// each family reads bans.tsv around its own listing; the two lines share the bound of the detail, whole items only
 		line4 := selfTestBanLines
 		if selfTestIPv6() {
 			line4 = selfTestBanLineV4
