@@ -82,11 +82,11 @@ Full steps: [UPGRADING.md](UPGRADING.md#v031--v040).
 
 ## Verification
 
-Measured on this release candidate, `linux/amd64`, `golang:1.26-bookworm` (the suite needs `bash`):
+Measured on this release, `linux/amd64`, `golang:1.26-bookworm` (the suite needs `bash`):
 
 - **The alerts work alone, on `ab4cdbd`:** baseline on `e26a71b` `ok ovpn-admin 423.706s`, top level 762 PASS / 27 SKIP / 0 FAIL; with the alerts `ok ovpn-admin 537.753s`, top level **799 PASS / 27 SKIP / 0 FAIL**, subtests 541 PASS / 7 SKIP / 0 FAIL. Delta: +37 top-level and +39 subtest passes, all new, no skip or failure added. A separate conductor run of the same tree gave `ok ovpn-admin 546.648s`, exit 0, 0 FAIL.
 - **The two ban lanes:** full suite on the merged ban tree `ok`, **1362 PASS lines / 34 SKIP / 0 FAIL**, verified twice (the builder's run and an independent conductor run of `-v ./...`, both 1362/34/0).
-- **This release candidate, both together, `c8a7d16`:** `go vet ./...` exit 0; `go test -count=1 -timeout 30m ./...` gave **`ok ovpn-admin 276.915s`, 0 FAIL**, `qr/gf256` ok. The combined tree is faster than either half measured alone because the machine was quiet for this run.
+- **This release, both together:** `go vet ./...` exit 0; `go test -count=1 -timeout 30m ./...` gave **`ok ovpn-admin 276.827s`, 0 FAIL**, `qr/gf256` ok. Measured on the tagged tree, `66a2796`. An earlier run of the same code before the documentation commits (`c8a7d16`) gave `ok ovpn-admin 276.915s`, also 0 FAIL; the only difference between that commit and the tag is the wording of this note and of `UPGRADING.md`.
 - **Two independent QA reviews, both report-only, both PASS:** the alerts build (`ab4cdbd`) read against the spec, S1-S9 and the Implementation Decisions all hold, the 899/900 boundary is right, 16 of 17 rule mutants killed; the merged ban tree (`16125c1`) with "SHIP", 49/51 assertions on the read-error path, the jump guard proven to bite by removing it, and 140 `--selftest` runs plus 138 overlapping action-starts on a real engine with 0 missing jumps or permanent rules across 7,417 samples.
 - **New alert tests:** 37 top-level `TestAlerts*` functions covering T1 to T26, every case (a) to (z) of T26, the 90 day rule, the delivery classifier and the counting writer; they also pass with `-race`.
 - **Mutation check:** 30 single-line changes to `alerts.go` were each run against the new tests and all 30 fail at least one test.
