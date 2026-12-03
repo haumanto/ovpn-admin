@@ -2,9 +2,11 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The jail start action (ovpn-ban.sh action-start) must keep live enforcement: it creates and restores only what is missing and never
@@ -232,5 +234,134 @@ func TestConfigureWritesTheNonDestructiveStartAction(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(start, "\n"), "teardown") {
 		t.Errorf("the start action must not tear down: %q", start)
+	}
+}
+
+// ---- the one-jump race: the jump of this configuration is confirmed under the state lock, and nothing is removed without it -----------
+
+// TestBanActionStartTouchesTheFirewallOnlyUnderTheStateLock: two overlapping starts for different listeners each took the jump of the other
+// out as stale because the jump of the first was confirmed BEFORE the lock was taken and trusted afterwards. Here the state lock is held by
+// someone else: the start must not make a single firewall call while it waits, and must do its whole work when the lock is released.
+func TestBanActionStartTouchesTheFirewallOnlyUnderTheStateLock(t *testing.T) {
+	t.Parallel()
+	r := actionRig(t)
+	lock := filepath.Join(r.dir, "audit", "bans.tsv.lock")
+	held := filepath.Join(r.dir, "held")
+	release := filepath.Join(r.dir, "release")
+	// the holder ends by itself when the release file appears (a kill of flock alone would leave its child with the inherited lock)
+	holder := exec.Command("flock", "-x", lock, "sh", "-c", "touch \"$1\"; i=0; while [ ! -e \"$2\" ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.1; done", "sh", held, release)
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.WriteFile(release, nil, 0o600); _ = holder.Wait() }()
+	for i := 0; ; i++ {
+		if _, err := os.Stat(held); err == nil {
+			break
+		}
+		if i > 100 {
+			t.Fatal("the lock holder did not start")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	r.clearCalls()
+	cmd := exec.Command("bash", r.script, "action-start")
+	cmd.Env = append(append([]string{}, r.env...), "OVPN_BAN_PORT=1195", "OVPN_BAN_PROTOS=udp")
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := cmd.CombinedOutput()
+		done <- result{out, err}
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	if c := r.calls(); len(c) != 0 {
+		t.Errorf("the start made firewall calls while another process held the state lock (they are not under the lock): %q", c)
+	}
+	if strings.Contains(r.read("fw/rules4"), "--dport 1195") {
+		t.Errorf("the jump of the new configuration was inserted before the state lock was taken")
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = holder.Wait()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("action-start after the lock was released: %v: %s", res.err, res.out)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("action-start did not finish after the lock was released")
+	}
+	var jumps []string
+	for _, l := range strings.Split(r.read("fw/rules4"), "\n") {
+		if strings.HasPrefix(l, "-A INPUT ") && strings.HasSuffix(l, " -j OVPN_BAN") {
+			jumps = append(jumps, l)
+		}
+	}
+	if len(jumps) != 1 || !strings.Contains(jumps[0], "--dport 1195") {
+		t.Errorf("INPUT jumps after the start: %q, want exactly the one of port 1195", jumps)
+	}
+	if got := len(r.rules("4")); got != 3 {
+		t.Errorf("%d DROP rules after the start, want 3", got)
+	}
+}
+
+// fakeVanishingJump wraps the fake firewall: just before the first listing of INPUT (the one the stale deletion reads) it removes the
+// UDP/1195 jump as an outside actor would, and from then on refuses to insert it again. Everything else is the fake.
+const fakeVanishingJump = `#!/usr/bin/env bash
+f="$FAKE_FW_DIR/rules4"
+if [ "$(basename "$0")" = iptables ] && [ "$*" = "-w 5 -S INPUT" ] && [ ! -e "$FAKE_FW_DIR/vanished" ]; then
+  grep -vxF -- "-A INPUT -p udp --dport 1195 -j OVPN_BAN" "$f" > "$f.new"; cat "$f.new" > "$f"; rm -f "$f.new"
+  touch "$FAKE_FW_DIR/vanished"
+fi
+if [ -e "$FAKE_FW_DIR/vanished" ] && [ "$*" = "-w 5 -I INPUT 1 -p udp --dport 1195 -j OVPN_BAN" ]; then
+  echo "$(basename "$0") $*" >> "$FAKE_FW_DIR/calls"; echo "REFUSED" >> "$FAKE_FW_DIR/calls"; exit 97
+fi
+exec bash "$FAKE_FW_REAL/$(basename "$0")" "$@"
+`
+
+// TestBanActionStartNeverTradesTheLastJumpForNothing: when the jump of this configuration is not in the firewall at the moment the stale
+// jumps would be removed, the jump that works (the one of the earlier configuration) is left alone and the start exits non-zero.
+func TestBanActionStartNeverTradesTheLastJumpForNothing(t *testing.T) {
+	t.Parallel()
+	r := actionRig(t)
+	wrap := filepath.Join(r.dir, "wrap")
+	if err := os.Mkdir(wrap, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(wrap, n), []byte(fakeVanishingJump), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.clearCalls()
+	out, code := r.run([]string{
+		"PATH=" + wrap + string(os.PathListSeparator) + filepath.Join(r.dir, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_FW_REAL=" + filepath.Join(r.dir, "bin"),
+		"OVPN_BAN_PORT=1195", "OVPN_BAN_PROTOS=udp",
+	}, "action-start")
+	if code == 0 {
+		t.Errorf("action-start exited 0 although the jump of its configuration was gone and could not be put back:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "fw", "vanished")); err != nil {
+		t.Fatalf("the injection did not fire (the start never listed INPUT):\n%s", out)
+	}
+	body := r.read("fw/rules4")
+	if !strings.Contains(body, "-A INPUT -p udp --dport 1194 -j OVPN_BAN") && !strings.Contains(body, "-A INPUT -p udp -m udp --dport 1194 -j OVPN_BAN") {
+		t.Errorf("the working UDP/1194 jump was removed although no jump of the new configuration was there:\n%s\n%s", body, out)
+	}
+	// the raw call log keeps the binary name: only the IPv4 firewall counts here (the IPv6 jump of the old listener may go, it has a new one)
+	for _, c := range strings.Split(r.read("fw/calls"), "\n") {
+		if strings.HasPrefix(c, "iptables -w 5 -D INPUT ") {
+			t.Errorf("an IPv4 jump was deleted: %q", c)
+		}
+	}
+	if got := len(r.rules("4")); got != 3 {
+		t.Errorf("%d DROP rules, want 3", got)
+	}
+	if !strings.Contains(out, "left alone") {
+		t.Errorf("the refusal to remove is not explained in the output:\n%s", out)
 	}
 }

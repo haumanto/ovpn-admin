@@ -1091,9 +1091,13 @@ drop_jumps() {
 # of an earlier configuration in a reused network namespace). A jump is kept when its "-p" is one of OVPN_BAN_PROTOS and its "--dport" is
 # OVPN_BAN_PORT, whatever else the rule says, so a jump that ensure_chain found with "-C" is never taken out here. The caller has run
 # ensure_chain (and checked jumps_ok) first: the new jump is in place BEFORE an old one goes. The rule text comes from the firewall ("-S").
+#
+# Never trade a working jump for nothing: the SAME listing the deletions come from must show at least one jump of this configuration, or
+# nothing is removed and the status is 1. The listing is one atomic read of the firewall, and the caller holds the state lock, so a jump
+# that is in it is not taken out by another start between the check and the first delete.
 drop_stale_jumps() {
-  local fam="$1" chain listing rule want i keep p d rc=0
-  local -a args toks
+  local fam="$1" chain listing rule want i keep p d rc=0 ours=0
+  local -a args toks stale=()
   chain="$(chain_of "$fam")"
   listing="$(ipt "$fam" -S INPUT 2>/dev/null)" || return 1
   while IFS= read -r rule; do
@@ -1107,14 +1111,21 @@ drop_stale_jumps() {
     for want in $PROTOS; do
       if [ "$p" = "$want" ] && [ "$d" = "$PORT" ]; then keep=1; fi
     done
-    [ "$keep" -eq 0 ] || continue
+    if [ "$keep" -eq 1 ]; then ours=$((ours + 1)); else stale+=("$rule"); fi
+  done <<< "$listing"
+  if [ "$ours" -eq 0 ]; then
+    echo "ovpn-ban: ERROR: no INPUT jump to $chain for $PROTOS port $PORT is present: the ${#stale[@]} other jump(s) found are left alone, nothing is removed" >&2
+    return 1
+  fi
+  # ${stale[@]+...}: an empty array is an unbound variable under "set -u" in bash before 4.4
+  for rule in ${stale[@]+"${stale[@]}"}; do
     read -r -a args <<< "${rule/#-A /-D }"
     if ipt "$fam" "${args[@]}"; then
       echo "ovpn-ban: removed the stale INPUT jump to $chain ($rule): not the listener of this configuration" >&2
     else
       rc=1
     fi
-  done <<< "$listing"
+  done
   return "$rc"
 }
 
@@ -2354,12 +2365,24 @@ setup_chains() {
   fi
 }
 
-# txn_action_start: the locked part of action-start. Stale jumps (an earlier port or transport) go AFTER the jumps of this configuration
-# exist (setup_chains ran, and jumps_ok is checked per family before anything is removed): add before remove. Then the same restore as setup,
-# which touches only what is missing (a present rule is left alone, a row that is already correct is not written).
+# txn_action_start: the locked part of action-start, and the whole of its firewall work. The chains and the jumps of THIS configuration are
+# confirmed here (setup_chains: ensure_chain checks each jump with -C and inserts it when it is missing), UNDER the state lock and
+# immediately before anything is removed. They used to be confirmed before the lock was taken and trusted afterwards: two overlapping
+# starts for different listeners each deleted the jump of the other as stale and ended with no jump at all. Chain creation is in the same
+# call because ensure_chain makes the chain and its jumps in one step; splitting it would add a second code path for no gain (a chain
+# without a jump does nothing). Stale jumps (an earlier port or transport) go AFTER the jumps of this configuration are confirmed: add before
+# remove, and per family jumps_ok is checked again (a fresh read, under the lock) before anything is removed; if it fails nothing is removed.
+# drop_stale_jumps adds its own check on the listing it deletes from. Then the same restore as setup, which touches only what is missing
+# (a present rule is left alone, a row that is already correct is not written).
 txn_action_start() {
   local rc=0 srv=0
-  drop_stale_jumps 4 || rc=1
+  setup_chains
+  if jumps_ok 4; then
+    drop_stale_jumps 4 || rc=1
+  else
+    echo "ovpn-ban: ERROR: the IPv4 jump of this configuration ($PROTOS port $PORT) is not present after it was set up: the jumps of other configurations are left alone" >&2
+    rc=1
+  fi
   if [ "$V6" = "true" ]; then
     # only when the IPv6 jumps of this configuration are there (with OVPN_BAN_IPV6_REQUIRED=false a chain that could not be created stays so)
     if jumps_ok 6; then drop_stale_jumps 6 || rc=1; fi
@@ -2379,10 +2402,10 @@ txn_action_start() {
 # it runs once per jail start. teardown stays the destructive path, for the jail stop and a disabled engine only.
 cmd_action_start() {
   local rc=0
-  setup_chains
+  need_listener   # a bad listener setting is refused before the lock and before the firewall is touched
   with_state_lock txn_action_start || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "ovpn-ban: ERROR: the jail start action did not complete: the bans of the history are not all enforced, or a jump of an earlier configuration was not removed (exit $rc)" >&2
+    echo "ovpn-ban: ERROR: the jail start action did not complete: the chain or a jump of this configuration could not be confirmed, the bans of the history are not all enforced, or a jump of an earlier configuration was not removed (exit $rc)" >&2
     exit "$rc"
   fi
   return 0
