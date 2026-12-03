@@ -1,8 +1,10 @@
 # ovpn-admin v0.4.0 release notes
 
-**Status: local release candidate on branch `wt/v040-alerts`, not tagged, not pushed, not deployed.** Built on `e26a71bb2803b2b2eebc015947601813e3c45205` (master after `v0.3.1`) from the design in `alerts-design/SPEC.md` (sha256 `a4c729a2b1a48bfac7d0581faa695fa3545e54698b3291ced090ae21ca646082`). Publishing a release does not upgrade any server; every upgrade step in [UPGRADING.md](UPGRADING.md#v031--v040) is yours to run. **This note does not clear the release gate:** the release stays blocked on the O9 gate of the rehash design, which this change does not touch.
+**Status: release candidate on branch `wt/v040-release`, commit `c8a7d16`, not tagged, not pushed, not deployed.** The alerts work is built on `e26a71bb2803b2b2eebc015947601813e3c45205` (master after `v0.3.1`) from the design in `alerts-design/SPEC.md` (sha256 `a4c729a2b1a48bfac7d0581faa695fa3545e54698b3291ced090ae21ca646082`); the two ban fixes are merged in on top. Publishing a release does not upgrade any server; every upgrade step in [UPGRADING.md](UPGRADING.md#v031--v040) is yours to run. **The release gate is cleared by the owner's word of 2026-12-03.** The rehash design's O9 hold is untouched by this release and still stands for that work, which is not in it.
 
-**This is a feature release: three anomaly alerts and four admin API calls.** Each alert is one plain-text Telegram line, sent once and then quiet. Nothing is locked, banned, blocked or delayed by them.
+**This is a feature release: three anomaly alerts, four admin API calls, and two ban fixes.** Each alert is one plain-text Telegram line, sent once and then quiet. Nothing is locked, banned, blocked or delayed by them.
+
+**Both images change.** The alerts are in the `ovpn-admin` image; the ban fixes are in `setup/ovpn-ban.sh`, which ships in the `openvpn` image. Both containers must be restarted. Restarting `openvpn` ends live VPN sessions. See [UPGRADING.md](UPGRADING.md#v031--v040), step 3.
 
 - **No new flag, no new environment variable, no compose edit, no migration.** A compose file that ran v0.3.1 runs v0.4.0 as it is. The alerts are on when the panel runs; lines are sent when Telegram is configured (the rule the flood alert and the certificate notices follow) and are logged at error level otherwise.
 - **One new state file,** `alerts-state.json`, in `OVPN_STATE_DIR` next to `auth-throttle.json`. Mode 0600, written the way `auth-throttle.json` is (temporary file, sync, rename, directory sync), under 600 KB in the worst case.
@@ -61,7 +63,9 @@ For an authenticated admin only (each handler calls `auditEndpointGate`; a reque
 
 Full steps: [UPGRADING.md](UPGRADING.md#v031--v040).
 
-- **Rebuild the `ovpn-admin` image and restart the panel.** The `openvpn` container is not touched, so no tunnel drops.
+- **Rebuild both images and restart both containers.** `ovpn-admin` carries the alerts, `openvpn` carries the ban fixes. **Restarting `openvpn` ends live VPN sessions.** Restart the panel first (no tunnels drop), then openvpn in a quiet moment.
+- **Bans survive the openvpn restart.** The jail start action used to run `teardown` then `setup`: a start or an in-place action restart removed every live DROP rule and put it back, so permanent bans were unenforced for a moment and could be lost outright if the second half failed. It now keeps what is in force and adds only what is missing. An administrator's removal is still a removal.
+- **A second ban fix, in the self-test.** `--selftest` used to report a ban as missing when the firewall could not be read at all. It now says the firewall could not be read, and distinguishes that from a jump that is genuinely absent. Nothing is removed on either.
 - **You will see lines once:** the first panel login after the upgrade (nothing is known yet), and two lines (PKI and CCD) for each slave's first sync cycle. That is the state filling.
 - **The way back** is a rebuild from `v0.3.1`; the older panel ignores `alerts-state.json`. See the downgrade-and-back rule above.
 
@@ -73,16 +77,20 @@ Full steps: [UPGRADING.md](UPGRADING.md#v031--v040).
 - **The state is per panel.** A slave has its own file and switches.
 - **No panel page.** The four calls are the whole interface in this release.
 - **The alerts file is only as good as its disk.** A failed save is logged at most once a minute and changes no answer but that of the signal 3 read.
+- **A storm can be held open longer than it should by sources past the held cap.** The held set remembers 1024 sources; a source past that is only counted and not remembered as held (`alerts.go:796-804`). Because it is not in the held set, each of its further requests is treated as a fresh event and extends the window (`alerts.go:768-776`). While a storm is open no ordinary lines are sent for that signal, by design; so an address that keeps requesting past the cap can keep the storm open past the point where it would have cleared. What this costs: the "storm cleared, N held during" line is delayed and ordinary lines for that signal stay held while it lasts. What it does not cost: the storm line was already sent, the design says the audit trail has every held event, and nothing is silently dropped from the trail. The precondition is large (1024 sources already held). Fixing it needs a rule the design does not settle, so it is recorded here rather than changed.
 - **Two known slow or flaky tests, unchanged:** `TestBanScriptUserNameEdges` can hang under heavy load and `TestBanGateWatcherSweepsAtStart` is a known teardown flake. Neither occurred in the runs below.
 
 ## Verification
 
-Measured on the local branch, `linux/amd64`, `golang:1.26-bookworm` (the suite needs `bash`), `go test -v -count=1 ./...`:
+Measured on this release candidate, `linux/amd64`, `golang:1.26-bookworm` (the suite needs `bash`):
 
-- **Baseline on `e26a71b` with none of this change:** `ok ovpn-admin 423.706s`; top level 762 PASS, 27 SKIP, 0 FAIL; subtests 502 PASS, 7 SKIP, 0 FAIL; `ovpn-admin/third_party/qr/gf256` ok.
-- **With this change:** `ok ovpn-admin 537.753s`; top level **799 PASS, 27 SKIP, 0 FAIL**; subtests **541 PASS, 7 SKIP, 0 FAIL**; `qr/gf256` ok. Delta: +37 top-level and +39 subtest passes (all new), no skip or failure added.
-- **New tests:** 37 top-level `TestAlerts*` functions in `alerts_*_test.go`, covering T1 to T26 of the design, every case (a) to (z) of T26, and extra tests for the 90 day rule, the delivery classifier and the counting writer. They also pass with `-race` (no data race reported).
-- **Mutation check.** 30 single-line changes to `alerts.go` (a refresh that lowers a time, a load that drops old names, a part that teaches the list, a held source learned, a stop that always writes clean, a cut before the mask, and so on) were each run against the new tests: all 30 fail at least one test. Three survived the first pass and each got a test: the refresh that lowers a time in memory, the 90 day rule, and the result of a held record.
-- **`go vet ./...`:** exit 0, no output. **`gofmt -l .`:** lists only `third_party/openvpn-user/src/commands.go`, which it lists on `e26a71b` too.
+- **The alerts work alone, on `ab4cdbd`:** baseline on `e26a71b` `ok ovpn-admin 423.706s`, top level 762 PASS / 27 SKIP / 0 FAIL; with the alerts `ok ovpn-admin 537.753s`, top level **799 PASS / 27 SKIP / 0 FAIL**, subtests 541 PASS / 7 SKIP / 0 FAIL. Delta: +37 top-level and +39 subtest passes, all new, no skip or failure added. A separate conductor run of the same tree gave `ok ovpn-admin 546.648s`, exit 0, 0 FAIL.
+- **The two ban lanes:** full suite on the merged ban tree `ok`, **1362 PASS lines / 34 SKIP / 0 FAIL**, verified twice (the builder's run and an independent conductor run of `-v ./...`, both 1362/34/0).
+- **This release candidate, both together, `c8a7d16`:** `go vet ./...` exit 0; `go test -count=1 -timeout 30m ./...` gave **`ok ovpn-admin 276.915s`, 0 FAIL**, `qr/gf256` ok. The combined tree is faster than either half measured alone because the machine was quiet for this run.
+- **Two independent QA reviews, both report-only, both PASS:** the alerts build (`ab4cdbd`) read against the spec, S1-S9 and the Implementation Decisions all hold, the 899/900 boundary is right, 16 of 17 rule mutants killed; the merged ban tree (`16125c1`) with "SHIP", 49/51 assertions on the read-error path, the jump guard proven to bite by removing it, and 140 `--selftest` runs plus 138 overlapping action-starts on a real engine with 0 missing jumps or permanent rules across 7,417 samples.
+- **New alert tests:** 37 top-level `TestAlerts*` functions covering T1 to T26, every case (a) to (z) of T26, the 90 day rule, the delivery classifier and the counting writer; they also pass with `-race`.
+- **Mutation check:** 30 single-line changes to `alerts.go` were each run against the new tests and all 30 fail at least one test.
+- **`go vet ./...`:** exit 0. **`gofmt -l .`:** lists only `third_party/openvpn-user/src/commands.go`, which it lists on `e26a71b` too.
 - `TestNoRemoteResetExists` lists the four new paths; nothing else in it changed.
-- **Not measured:** the real Telegram API (the sender is tested against a recording stub), a built image, the scan workflow, and `arm64`.
+- **Not measured:** the real Telegram API (the sender is tested against a recording stub), a built image, the scan workflow, `arm64`, and the legacy iptables path for the ban fixes (the test host has no legacy tables).
+- **A note on the suite length:** the full suite crossed Go's default 10-minute test timeout on a loaded machine. The alert tests add about 18 seconds, so they are not the cause; the ban tests are the slow part. Run it with `-timeout 30m`.

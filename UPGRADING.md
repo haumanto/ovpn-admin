@@ -30,7 +30,9 @@ Kubernetes/Helm deployments are no longer supported: **the Helm chart was remove
 
 Status: feature release, local release candidate. Details: [RELEASE-v0.4.0.md](RELEASE-v0.4.0.md). Nothing is deployed for you: these steps are yours to run.
 
-**This release adds three anomaly alerts and four admin API calls.** A panel login from a new address, a sync archive handed to a new address, and more than 10 different users' configurations downloaded within 15 minutes each send one Telegram line. Nothing is locked, banned, blocked or delayed by them. See [README.md](README.md#anomaly-alerts).
+**This release adds three anomaly alerts, four admin API calls, and two ban fixes.** A panel login from a new address, a sync archive handed to a new address, and more than 10 different users' configurations downloaded within 15 minutes each send one Telegram line. Nothing is locked, banned, blocked or delayed by them. See [README.md](README.md#anomaly-alerts).
+
+**Both images change in this release, for the first time since v0.3.0.** The ban fixes live in `setup/ovpn-ban.sh`, which ships inside the `openvpn` image, so the `openvpn` image must be rebuilt **and its container restarted**. Restarting that container ends live VPN sessions. Read step 3 before you start.
 
 **Nothing to change in your config.** No flag, no environment variable, no compose edit, no migration. A compose file that ran v0.3.1 runs v0.4.0 as it is. The alerts keep their state in one new file, `alerts-state.json`, in `OVPN_STATE_DIR` (`/var/lib/ovpn-admin` in both compose files), which the panel creates; it is mode 0600 and under 600 KB at its worst.
 
@@ -38,17 +40,19 @@ Status: feature release, local release candidate. Details: [RELEASE-v0.4.0.md](R
 
 1. **Back up before you upgrade**, as for every release. No existing data format changes, so the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is. Use `pre-v0.4.0-` in the archive name.
 2. **Update the checkout** once the `v0.4.0` tag exists: `git fetch --tags && git checkout v0.4.0`.
-3. **Rebuild the panel image and restart the panel.** Only the `ovpn-admin` image changes; the `openvpn` image and container are not touched, so **no VPN tunnel is dropped**:
+3. **Rebuild both images, then restart both containers.** The `ovpn-admin` image carries the alerts; the `openvpn` image carries the ban fixes in `setup/ovpn-ban.sh`. **Restarting the `openvpn` container ends live VPN sessions**, so pick a quiet moment. Restart the panel first, then openvpn:
    ```bash
-   docker compose -p openvpn-master build ovpn-admin
+   docker compose -p openvpn-master build ovpn-admin openvpn
    docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   docker compose -p openvpn-master up -d --no-deps openvpn
    for i in $(seq 1 30); do
      curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080/ping && break
      sleep 2
    done
    curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
    ```
-   `scripts/upgrade.sh` also works; it restarts `openvpn` too, which drops tunnels. A restart that waits more than 10 seconds for a request ends without a clean stop and costs the `config-download-burst` read its list for a time before the restart (see the release note).
+   **Bans survive the openvpn restart.** That is one of the two ban fixes: the jail start action used to tear down the live rules and put them back, which left permanent bans unenforced for a moment and could lose them entirely if the second half failed. It now keeps what is in force and adds only what is missing. A ban removed by an administrator is still removed; a ban in force is still in force.
+   `scripts/upgrade.sh` also works; it restarts `openvpn` too, which drops tunnels. A panel restart that waits more than 10 seconds for a request ends without a clean stop and costs the `config-download-burst` read its list for a time before the restart (see the release note).
 4. **Check** that the panel is on the new version and the state file exists after the first login:
    ```bash
    docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --version
