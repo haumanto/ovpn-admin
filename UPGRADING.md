@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
 * [v0.3.1 → v0.4.0](#v031--v040)
 * [v0.3.0 → v0.3.1](#v030--v031)
@@ -26,6 +27,42 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.4.1 → v0.4.2
+
+Status: released as v0.4.2. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md). Nothing is deployed for you: these steps are yours to run.
+
+**The `hash_cost` check now separates "can still be fixed" from "cannot".** An old password hash with a working re-hash path is a **WARN**, not a FAIL: the hash is raised on that user's next successful login. A **FAIL** now means one of: the login hook cannot write the spool or its report directory, the standing write test has not reported for 5 minutes, the hook reported a failed re-hash that is still live, the witness cannot see logins, or a login proved that no re-hash happened. The cost stays 12; nothing is lowered.
+
+**Both images change.** `ovpn-admin` carries the check, the panel view, the route and the notice; `openvpn` carries the hook's failure report and the standing write test. **Restarting the `openvpn` container ends live VPN sessions.** Plan it for a quiet moment; clients reconnect on their own.
+
+**One new environment variable**, `OVPN_SELFTEST_HASH_REMINDER_DAYS` (default `7`), is read by both shipped compose files. If you keep your own, add the line in step 5.
+
+**No new flag, no migration.** `users.db` keeps its format. Three new files appear under `/var/lib/ovpn-admin/`: `rehash-witness.json`, `rehash-probe.json` and `rehash-fault-notify.json`. An older version does not read them.
+
+1. **Back up before you upgrade**, as for every release. No data format changes; the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is. Use `pre-v0.4.2` in the name.
+2. **Update the checkout** once the `v0.4.2` tag exists: `git fetch --tags && git checkout v0.4.2`.
+3. **Rebuild both images and recreate both containers:**
+   ```bash
+   docker compose -p openvpn-master build ovpn-admin openvpn
+   docker compose -p openvpn-master up -d
+   ```
+   `up -d` recreates only what changed; both did. **This is the step that ends live sessions.**
+4. **Check that the panel is up and the check speaks:**
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --version
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest | grep '^hash_cost'
+   ```
+   Expect `0.4.2`, and a `hash_cost` line that is PASS, WARN, or a FAIL that names its reason. **WARN is the healthy result for an old hash with a working path.**
+5. **If you keep your own compose file**, add this under the `ovpn-admin` service's environment, or the reminder falls back to 7 days:
+   ```yaml
+       environment:
+         OVPN_SELFTEST_HASH_REMINDER_DAYS: "${OVPN_SELFTEST_HASH_REMINDER_DAYS:-7}"
+   ```
+
+**What to expect right after the upgrade.** On a master, the first check reads OpenVPN's log once from its start. If that log still holds an old line saying a hash could not be raised for an account that still holds that hash, the check reports it at once and stays FAIL until that user logs in. That is by design: the line is evidence of a real failure, and only a successful login clears it.
+
+**The way back** is a rebuild from `v0.4.1`. The older images ignore the new files and read `users.db` as they always did.
 
 ## v0.4.0 → v0.4.1
 
