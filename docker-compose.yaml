@@ -19,8 +19,8 @@ services:
       OVPN_PASSWD_AUTH: "true"
       # IPv4 firewall backend; older Docker hosts set iptables-legacy
       OVPN_IPTABLES_BIN: "${OVPN_IPTABLES_BIN:-iptables}"
-      # connection audit log written by the OpenVPN hooks, read by ovpn-admin through the shared ./audit_master mount. It is the only
-      # file in that tree (owned by nobody, the user the hooks run as). Everything else, the OpenVPN log, the ban list and history, the
+      # connection audit log written by the OpenVPN hooks, read by ovpn-admin through the shared ./audit_master mount. Besides it
+      # the tree holds only rehash-failed/, the reports of the login hook (owned by nobody, the user the hooks run as). Everything else, the OpenVPN log, the ban list and history, the
       # ban control queue, the admin audit trail and the ban event log, lives in the root-only ./state_master mount (/var/lib/ovpn-admin).
       OVPN_AUDIT_LOG: "/etc/openvpn/audit/audit.tsv"
       # Ban engine (fail2ban inside this container, IPv4 and IPv6): bans a source address after OVPN_BAN_MAXRETRY failed
@@ -108,7 +108,7 @@ services:
     volumes:
       - ./easyrsa_master:/etc/openvpn/easyrsa
       - ./ccd_master:/etc/openvpn/ccd
-      # event file only (audit.tsv), nobody:nogroup 0700
+      # event file (audit.tsv) and the login hook's failure reports (rehash-failed/), nobody:nogroup 0700
       - ./audit_master:/etc/openvpn/audit
       # ban state, OpenVPN log, ban control queue, admin audit and ban event logs: root:root 0700. Written by both services, so no :ro
       - ./state_master:/var/lib/ovpn-admin

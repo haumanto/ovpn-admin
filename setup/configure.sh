@@ -384,14 +384,18 @@ done
 echo "script-security 2" | tee -a /etc/openvpn/openvpn.conf
 echo "client-connect /etc/openvpn/scripts/client-connect.sh" | tee -a /etc/openvpn/openvpn.conf
 echo "client-disconnect /etc/openvpn/scripts/client-disconnect.sh" | tee -a /etc/openvpn/openvpn.conf
-# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file lives in a tree nobody owns
-# (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh). Everything that drives bans, locks or the admin audit is
+# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file and the reports of the login hook
+# (rehash-failed/, see layout.sh) live in a tree nobody owns (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh).
+# Everything that drives bans, locks or the admin audit is
 # in the root-only tree /var/lib/ovpn-admin (0700): a compromised VPN process cannot rewrite it. layout.sh creates both trees, refuses
 # symbolic links, copies the ban state of an older deployment once, and does nothing on a second run (see the header of layout.sh).
 # Both trees are bind mounts of ./audit_<role> and ./state_<role> in the compose files.
 # shellcheck source=layout.sh
 . "$(dirname "${BASH_SOURCE[0]}")/layout.sh"
 ovpn_layout_prepare
+# the standing write probe (functions only; the loop is started below, beside the log rotation loop)
+# shellcheck source=rehash-probe.sh
+. "$(dirname "${BASH_SOURCE[0]}")/rehash-probe.sh"
 
 if [ "${OVPN_PASSWD_AUTH:-false}" = "true" ]; then
   cp -f /etc/openvpn/setup/auth.sh /etc/openvpn/scripts/auth.sh
@@ -808,6 +812,11 @@ supervise_ban_control &
     rotate_log "${FAIL2BAN_LOG}" || echo "log rotation of ${FAIL2BAN_LOG} failed" >&2
   done
 ) &
+
+# the write probe of the login hook (setup/rehash-probe.sh): once now and then every minute, as root, in a loop of its own; only with
+# password authentication on. It runs "openvpn-user rehash-probe" as the user OpenVPN drops to and writes ${STATE_DIR}/rehash-probe.json
+# itself, so that the result does not depend on the hook user being able to write anything.
+rehash_probe_start
 
 # --- Address plan, access list rules, start order (RANGE-SPLIT.md 2.5 and 5, SPEC.md 3.7) --------------------------------------
 # Steps before this point: the plan was computed in the validation block, nothing else was changed before it. From here: print the

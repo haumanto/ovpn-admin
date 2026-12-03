@@ -3,13 +3,19 @@
 #
 #   audit tree      (dirname of OVPN_AUDIT_LOG, default /etc/openvpn/audit)   nobody:nogroup 0700
 #       audit.tsv                       the connect, disconnect and auth events written by the OpenVPN hooks, which run as "nobody".
-#                                       Nothing else lives here: a compromised VPN process can only write its own event file.
+#       rehash-failed/                  the reports of the login hook (openvpn-user auth --rehash-report-dir): one small file per user whose
+#                                       password hash could not be raised to cost 12 at a login. Made here, never by the hook: a real
+#                                       directory of the hooks' owner, 0700, a symbolic link refused. The panel reads it through its
+#                                       read-only mount of this tree and never writes it.
+#                                       Nothing else lives here: a compromised VPN process can only write its own event file and its own
+#                                       reports. The state tree below is not touched by any of it.
 #   state tree      (OVPN_STATE_DIR, default /var/lib/ovpn-admin)             root:root 0700
 #       openvpn.log                     OpenVPN log (opened by root before OpenVPN drops privileges), read by fail2ban
 #       bans.tsv, bans-history.tsv      ban list and offence history (+ .lock, .removals, .caphits, .boot made by ovpn-ban.sh)
 #       control/                        manual ban queue shared with the ovpn-admin container
 #       state/                          engine state: ban-state-migrated (marker written when the ban state of an older deployment was copied)
 #       audit/                          admin-audit.log (ovpn-admin) and ban-events.log (ovpn-ban.sh)
+#       rehash-probe.json               result of the write probe (setup/rehash-probe.sh), written by root: the hook user cannot write it
 #
 # Every path is refused when it is a symlink ([ -L ]); ownership is changed with chown -h and only when it differs, so a second run
 # changes nothing (no ctime churn). Failures return non-zero and the caller (set -e) stops the container.
@@ -123,6 +129,7 @@ ovpn_layout_prepare() {
   layout_refuse_link "${STATE_DIR}" || return 1
 
   layout_dir "${AUDIT_LOG_DIR}" "${LAYOUT_AUDIT_OWNER}" || return 1
+  layout_dir "${AUDIT_LOG_DIR}/rehash-failed" "${LAYOUT_AUDIT_OWNER}" || return 1
   layout_file "${AUDIT_LOG_FILE}" "${LAYOUT_AUDIT_OWNER}" || return 1
 
   layout_dir "${STATE_DIR}" "${LAYOUT_ROOT_OWNER}" || return 1
@@ -133,7 +140,7 @@ ovpn_layout_prepare() {
   layout_migrate "${AUDIT_LOG_DIR}" "${STATE_DIR}" || return 1
 
   local f
-  for f in openvpn.log bans.tsv bans-history.tsv audit/admin-audit.log audit/ban-events.log; do
+  for f in openvpn.log bans.tsv bans-history.tsv audit/admin-audit.log audit/ban-events.log rehash-probe.json; do
     layout_file "${STATE_DIR}/${f}" "${LAYOUT_ROOT_OWNER}" || return 1
   done
 }
