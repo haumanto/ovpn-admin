@@ -1,6 +1,6 @@
 # ovpn-admin v0.4.1 release notes
 
-**Status: release candidate on branch `wt/v041-heldcap`, not tagged, not pushed, not deployed.** Publishing a release does not upgrade any server; the one upgrade step below is yours to run.
+**Status: released as `v0.4.1`.** Publishing a release does not upgrade any server; the one upgrade step below is yours to run.
 
 **This is a one-rule fix: an anomaly storm can no longer be held open by sources past the held cap.** v0.4.0 named that case in its own known limitations and left it unfixed because the rule it needed was a design question. The rule is now settled: such a request is counted, is not an event, and can end the storm.
 

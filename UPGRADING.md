@@ -29,7 +29,7 @@ Kubernetes/Helm deployments are no longer supported: **the Helm chart was remove
 
 ## v0.4.0 → v0.4.1
 
-Status: release candidate, not published yet. Details: [RELEASE-v0.4.1.md](RELEASE-v0.4.1.md). Nothing is deployed for you: these steps are yours to run.
+Status: released as v0.4.1. Details: [RELEASE-v0.4.1.md](RELEASE-v0.4.1.md). Nothing is deployed for you: these steps are yours to run.
 
 **One rule changes.** A request from an address past the cap of the held set used to count as a fresh event, which could hold an anomaly storm open past the point where it would have cleared. It is now counted, adds no event, and can end the storm. `alerts.go` is the only product file.
 
