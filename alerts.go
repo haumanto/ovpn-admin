@@ -768,6 +768,15 @@ func eventLocked(l *alertsSrcList, key string, now int64, learn bool) (res alert
 		} else if _, held := l.Held[key]; held {
 			res.d = alertsHeldQuiet
 			return
+		} else if len(l.Held) >= alertKnownMax {
+			// HELD-CAP H1 to H3: a request past the cap of the held set is only counted. It is no event: it adds no time
+			// to the window, so a full held set cannot keep the storm open. It sets changed, because the return below
+			// skips the line that does, and an unsaved count is lost by a hard stop (H7). The order is the rule: the
+			// clear test is first (H4) and the held arm second, so a held source is never counted twice.
+			l.HeldMore++
+			res.d = alertsHeldCount
+			changed = true
+			return
 		}
 	}
 	l.Events = append(l.Events, now)
