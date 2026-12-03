@@ -44,15 +44,21 @@ var rehashLog io.Writer = os.Stderr
 
 func (oUser *OpenvpnUser) rehashAfterLogin(username, storedHash, password string) {
 	cost, err := bcrypt.Cost([]byte(storedHash))
-	if err != nil || cost >= bcryptCost {
+	if err != nil {
+		return
+	}
+	if cost >= bcryptCost {
+		oUser.clearRehashReport(username) // LOCAL PATCH (ovpn-admin), sixth modification: nothing is owed any more
 		return
 	}
 	if oUser.spoolHas(username, storedHash) {
+		oUser.clearRehashReport(username)
 		return // the entry of an earlier login is waiting for the applier: no second hash, no second entry
 	}
-	newHash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
+	newHash, err := generateHash([]byte(password), bcryptCost)
 	if err != nil {
 		fmt.Fprintf(rehashLog, "openvpn-user: warning: the password hash of %q was not re-made at cost %d: %v\n", username, bcryptCost, err)
+		oUser.reportRehashFailure(username, storedHash) // LOCAL PATCH (ovpn-admin), sixth modification
 		return
 	}
 	res, err := oUser.Database.Exec("UPDATE users SET password = ? WHERE username = ? AND CAST(password AS TEXT) = ?", string(newHash), username, storedHash)
@@ -61,10 +67,22 @@ func (oUser *OpenvpnUser) rehashAfterLogin(username, storedHash, password string
 		// see rehash_spool.go. The login succeeds either way.
 		if serr := oUser.spoolRehash(username, storedHash, string(newHash)); serr != nil {
 			warnSpoolOnce(username, err, serr)
+			oUser.reportRehashFailure(username, storedHash) // LOCAL PATCH (ovpn-admin), sixth modification
+		} else {
+			oUser.clearRehashReport(username)
 		}
 		return
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
+	// LOCAL PATCH (ovpn-admin), sixth modification: an error from RowsAffected is no evidence that the row changed. It is a
+	// failing exit like the two above: the report is written and no older one is removed. If the update did land, the report
+	// is not live for the panel (the stored hash is not the one it names).
+	n, err := rowsAffected(res)
+	if err != nil {
+		oUser.reportRehashFailure(username, storedHash)
+		return
+	}
+	oUser.clearRehashReport(username)
+	if n != 1 {
 		return // the row changed meanwhile (password change): whatever is stored now stays
 	}
 	fmt.Fprintf(rehashLog, "openvpn-user: rehash cost %d -> %d\n", cost, bcryptCost)

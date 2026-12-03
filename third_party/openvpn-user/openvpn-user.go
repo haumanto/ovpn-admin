@@ -46,6 +46,8 @@ var (
 	authCommandPasswordFlag      = authCommand.Flag("password", "Password (deprecated: visible in the process list, use --password-stdin).").Short('p').Action(markSet(&authPasswordSet)).String()
 	authCommandPasswordStdinFlag = authCommand.Flag("password-stdin", "Read the password as one line from stdin.").Default("false").Bool()
 	authCommandTotpFlag          = authCommand.Flag("totp", "TOTP code.").Short('t').String()
+	// LOCAL PATCH (ovpn-admin), sixth modification: the hook-side failure report, see src/rehash_report.go. Without the flag nothing is reported and nothing is cleared.
+	authCommandRehashReportDirFlag = authCommand.Flag("rehash-report-dir", "Directory for the report of a login whose password hash could not be re-made; empty = no report.").String()
 
 	changePasswordCommand                  = kingpin.Command("change-password", "Change password")
 	changePasswordCommandUserFlag          = changePasswordCommand.Flag("user", "Username.").Short('u').Required().String()
@@ -72,6 +74,12 @@ var (
 	// LOCAL PATCH (ovpn-admin), fourth modification: the re-hash spool, see src/rehash_spool.go. Run as the user that may write the database.
 	rehashApplyCommand          = kingpin.Command("rehash-apply", "Store the password hashes that logins of a user who cannot write the database left in the spool directory.")
 	rehashApplyCommandSpoolFlag = rehashApplyCommand.Flag("spool", "Spool directory, default <db.path>.rehash.").String()
+
+	// LOCAL PATCH (ovpn-admin), seventh modification: the write probe, see src/rehash_probe.go. Run as root: it becomes --as-user and --as-group first.
+	rehashProbeCommand            = kingpin.Command("rehash-probe", "Write and remove one small file in the spool directory (<db.path>.rehash) and in the report directory as the hook user, and print the result.")
+	rehashProbeCommandReportFlag  = rehashProbeCommand.Flag("rehash-report-dir", "Report directory of the login hook.").Required().String()
+	rehashProbeCommandAsUserFlag  = rehashProbeCommand.Flag("as-user", "User to become before writing.").Required().String()
+	rehashProbeCommandAsGroupFlag = rehashProbeCommand.Flag("as-group", "Group to become before writing.").Required().String()
 )
 
 // LOCAL PATCH (ovpn-admin), fifth modification: whether --password was on the command line (an empty --password= counts).
@@ -125,6 +133,7 @@ func main() {
 		_ = openvpnUser.CheckUserExistent(*checkCommandUserFlag)
 	case authCommand.FullCommand():
 		authPassword := passwordOrFatal(*authCommandPasswordFlag, authPasswordSet, *authCommandPasswordStdinFlag, false, true)
+		openvpnUser.ReportDir = *authCommandRehashReportDirFlag
 		provideAuthType := 0
 		if authPassword != "" {
 			provideAuthType += 1
@@ -176,6 +185,11 @@ func main() {
 		if err != nil {
 			kingpin.Fatalf(err.Error())
 		}
+	case rehashProbeCommand.FullCommand():
+		if err := src.BecomeUser(*rehashProbeCommandAsUserFlag, *rehashProbeCommandAsGroupFlag); err != nil {
+			kingpin.Fatalf("%v", err)
+		}
+		fmt.Println(src.RehashProbeLine(openvpnUser.SpoolDir, *rehashProbeCommandReportFlag))
 	case dbInitCommand.FullCommand():
 		openvpnUser.InitDb()
 	case dbMigrateCommand.FullCommand():

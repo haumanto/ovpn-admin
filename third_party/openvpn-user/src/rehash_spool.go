@@ -19,6 +19,7 @@ package src
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -132,6 +133,44 @@ func (oUser *OpenvpnUser) spoolHas(user, storedHash string) bool {
 	return err == nil && e.Old == storedHash
 }
 
+// rowsAffected reads the row count of an update. It is a variable only so that a test can make that read fail.
+var rowsAffected = func(res sql.Result) (int64, error) { return res.RowsAffected() }
+
+// writeTempData is the data write of writeFileAtomic. It is a variable only so that a test can make that one step fail.
+var writeTempData = func(f *os.File, data []byte) (int, error) { return f.Write(data) }
+
+// writeFileAtomic is the one way this tool writes a small file into a directory the hook user owns (sixth and seventh
+// modification): a temporary file of mode 0600 in the same directory, write, sync, close, rename onto dir/name. A reader never
+// sees half a file. The spool writer, the failure report writer (rehash_report.go) and the write probe (rehash_probe.go) all
+// go through it, so the probe makes the system calls the hook makes. A failed step removes the temporary file.
+func writeFileAtomic(dir, name string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, spoolTempPrefix+"*") // created 0600
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := writeTempData(tmp, data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 // spoolRehash leaves the entry for the root-side applier. The directory is created by the panel and handed to the
 // user of the hook; it is not created here (a directory made by the wrong user would shut the hook out).
 func (oUser *OpenvpnUser) spoolRehash(user, oldHash, newHash string) error {
@@ -142,31 +181,7 @@ func (oUser *OpenvpnUser) spoolRehash(user, oldHash, newHash string) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(oUser.SpoolDir, spoolTempPrefix+"*") // created 0600
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	fail := func(err error) error {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, filepath.Join(oUser.SpoolDir, spoolFileName(user))); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return writeFileAtomic(oUser.SpoolDir, spoolFileName(user), data)
 }
 
 // warnSpoolOnce prints the warning for a re-hash that could not be spooled, once per process.
@@ -235,7 +250,14 @@ func (oUser *OpenvpnUser) ApplySpool() ([]SpoolResult, error) {
 			results = append(results, SpoolResult{User: e.User, OldCost: oldCost, Err: err})
 			continue
 		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
+		// LOCAL PATCH (ovpn-admin), seventh modification: an error from RowsAffected is not a changed row and not a row that no
+		// longer matches. The entry is kept for the next run and the result is an error, so the panel's drain check sees it.
+		n, err := rowsAffected(res)
+		if err != nil {
+			results = append(results, SpoolResult{User: e.User, OldCost: oldCost, Err: err})
+			continue
+		}
+		if n != 1 {
 			results = append(results, SpoolResult{User: e.User, OldCost: oldCost, Dropped: "the stored hash is not the one the entry replaces (password changed, or user gone)"})
 			_ = os.Remove(path)
 			continue
