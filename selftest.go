@@ -138,7 +138,9 @@ type selfTestReport struct {
 	Verdict     string          `json:"verdict"`
 	Checks      []selfTestCheck `json:"checks"`
 	GeneratedAt string          `json:"generatedAt"`
-	// HashCost is the outcome and the accounts of hash_cost with display names (Q6); absent when the check did not run
+	// HashCost is the outcome and the accounts of hash_cost with display names (Q6). It is absent in two cases, both on purpose:
+	// the check did not run, and the scan was complete with no account below cost 12 and no invalid value (nothing to show;
+	// hashCostJSON in hashcost.go returns nil). An absent field is not a bug.
 	HashCost any `json:"hashCost,omitempty"`
 
 	// internal is set when the harness itself failed (a check panicked): exit status 2, HTTP 500
