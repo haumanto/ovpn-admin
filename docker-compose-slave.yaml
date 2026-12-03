@@ -136,6 +136,9 @@ services:
       OVPN_AUTH_FAIL_WINDOW: "${OVPN_AUTH_FAIL_WINDOW:-15m}"
       OVPN_ADMIN_TRUST_PROXY: "${OVPN_ADMIN_TRUST_PROXY:-true}"
       OVPN_ADMIN_ALLOW_CIDR: "${OVPN_ADMIN_ALLOW_CIDR:-}"
+      # Days between the Telegram reminders while an account still holds a password hash below bcrypt cost 12 (the panel names this
+      # variable in the reminder). 0 never reminds; the first warning, the recovery line and every FAIL are not affected.
+      OVPN_SELFTEST_HASH_REMINDER_DAYS: "${OVPN_SELFTEST_HASH_REMINDER_DAYS:-7}"
       # Telegram settings of the panel (the failed-login flood alert and the certificate expiry notices). Same variables and defaults as
       # the openvpn service above, which uses them for ban alerts: one set of values in the environment or the env file feeds both.
       # The panel is a separate container, so these alerts stay off until the values reach this service. See the openvpn service for the

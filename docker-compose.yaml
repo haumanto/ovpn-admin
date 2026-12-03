@@ -162,6 +162,9 @@ services:
       # authentication. A source on the list is trusted: it is never locked and never counted, so with a list set the lock has nothing
       # left to do (only listed sources get that far). Empty = no restriction, and the lock applies to every source.
       OVPN_ADMIN_ALLOW_CIDR: "${OVPN_ADMIN_ALLOW_CIDR:-}"
+      # Days between the Telegram reminders while an account still holds a password hash below bcrypt cost 12 (the panel names this
+      # variable in the reminder). 0 never reminds; the first warning, the recovery line and every FAIL are not affected.
+      OVPN_SELFTEST_HASH_REMINDER_DAYS: "${OVPN_SELFTEST_HASH_REMINDER_DAYS:-7}"
       # Telegram settings of the panel (certificate expiry notices, including the server certificate). Same variables and defaults as
       # the openvpn service above, which uses them for ban alerts: one set of values in the environment or the env file feeds both.
       # The panel is a separate container, so the notices stay off until these reach this service. See the openvpn service for the
