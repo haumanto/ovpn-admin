@@ -7,7 +7,8 @@ package main
 //	                           Run it with the environment of the panel: docker compose exec ovpn-admin /app/ovpn-admin --selftest
 //	GET /api/selftest          the same checks as JSON, for an authenticated admin only (403 otherwise, like /api/audit/verify)
 //	scheduled                  10 minutes after the start and every 24 hours, unless OVPN_SELFTEST_ENABLED=false; on a FAIL one
-//	                           Telegram message (check names and details) and an error line in the log
+//	                           Telegram message (check names and details) and an error line in the log; on a master also one
+//	                           Telegram notice about password hashes below bcrypt cost 12 when hash_cost is WARN (hashcost_notice.go)
 //
 // The checks, in this order (each one independent: a failure never hides another):
 //
@@ -27,7 +28,12 @@ package main
 //	pki_readable     index.txt parses, users.db opens read-only
 //	rehash_spool     the re-hash spool (users.db.rehash/) holds no entry older than selfTestSpoolMaxAge
 //	rehash_drain     the applier of that spool reports no failed drain (read from the applier, not from the log)
-//	hash_cost        no account of users.db holds a password hash below bcrypt cost 12 (sqlite3 -readonly; FAIL when it cannot be read)
+//	hash_cost        no account of users.db holds a password hash below bcrypt cost 12 (sqlite3 -readonly). Valid old hashes are WARN
+//	                 while the re-hash can work: the database was read completely, the spool and the report directory of the login
+//	                 hook are ready, the standing write probe of the openvpn container passed, no login hook reported a failed
+//	                 re-hash and the session witness saw no login without a trace of one and can see. FAIL for everything else:
+//	                 a database that cannot be read or whose scan is not complete, a stored value that is not a bcrypt hash, a
+//	                 re-hash that cannot work, a failed re-hash (hashcost.go, rehash_witness.go)
 //
 // Reading the firewall needs CAP_NET_ADMIN in the container that runs the checks; without it iptables answers "Permission
 // denied" and the two firewall checks are WARN ("cannot read"), never PASS and never a false FAIL: a rule that is not
@@ -99,7 +105,7 @@ const (
 var (
 	selfTestCLI = kingpin.Flag("selftest", "run the self-test (the protections of v0.1.11 and v0.1.12 are in place) and exit: 0 no check failed (WARN is allowed), 1 a check failed, 2 internal error; run it with the environment of the panel").Default("false").Bool()
 	// a string and not a Bool: the contract is "not false", so any other value (empty, true, 1) leaves it on
-	selfTestEnabledFlag  = kingpin.Flag("selftest.enabled", "run the self-test 10 minutes after the start and every 24 hours (Telegram message and error log on a FAIL); only the value false switches it off").Default("true").Envar("OVPN_SELFTEST_ENABLED").String()
+	selfTestEnabledFlag  = kingpin.Flag("selftest.enabled", "run the self-test 10 minutes after the start and every 24 hours (Telegram message and error log on a FAIL; on a master also Telegram notices about password hashes below bcrypt cost 12); only the value false switches it off").Default("true").Envar("OVPN_SELFTEST_ENABLED").String()
 	selfTestIptablesBin  = kingpin.Flag("selftest.iptables-bin", "iptables binary of the self-test (the openvpn container's OVPN_IPTABLES_BIN)").Default("iptables").Envar("OVPN_IPTABLES_BIN").String()
 	selfTestIp6tablesBin = kingpin.Flag("selftest.ip6tables-bin", "ip6tables binary of the self-test (the openvpn container's OVPN_IP6TABLES_BIN)").Default("ip6tables").Envar("OVPN_IP6TABLES_BIN").String()
 	selfTestOpenvpnLog   = kingpin.Flag("selftest.openvpn-log", "OpenVPN log read by the self-test (control channel check); empty = openvpn.log in the state directory (--state.dir), else next to --audit.path").Default("").Envar("OVPN_SELFTEST_OPENVPN_LOG").String()
@@ -132,9 +138,13 @@ type selfTestReport struct {
 	Verdict     string          `json:"verdict"`
 	Checks      []selfTestCheck `json:"checks"`
 	GeneratedAt string          `json:"generatedAt"`
+	// HashCost is the outcome and the accounts of hash_cost with display names (Q6); absent when the check did not run
+	HashCost any `json:"hashCost,omitempty"`
 
 	// internal is set when the harness itself failed (a check panicked): exit status 2, HTTP 500
 	internal bool
+	// hash is the typed result of the hash scan, with the exact names: the lifecycle and the snapshot read it, never the JSON
+	hash *hashScanResult
 }
 
 // counts returns the number of PASS, WARN and FAIL lines.
@@ -181,6 +191,18 @@ type selfTest struct {
 	sleep       func(time.Duration)
 	// rehashApplier is the applier of the re-hash spool of this process; nil, or a nil result, on the command line
 	rehashApplier func() *rehashSpoolApplier
+
+	// the seams of hash_cost (D1, D20, D26); nil is the production value. The hook user, the report directory, the reader of a
+	// report file (a test counts its calls), the standing probe and the session witness are what a test replaces, so that it needs
+	// no root, no mount, no OpenVPN and no container
+	hookOwnerFn    func() (uid, gid int)
+	reportDirFn    func() string
+	readReportFile func(path string, limit int64) ([]byte, bool, error)
+	probeFn        func() probeView
+	witnessFn      func() witnessView
+
+	// hashRes is the typed result of the hash scan of the run that is going on (set by checkHashCost, read by Run)
+	hashRes *hashScanResult
 }
 
 // newSelfTest builds the production seams. oAdmin is nil on the command line.
@@ -288,9 +310,13 @@ func selfTestChecks() []selfTestEntry {
 // marked internal (exit status 2).
 func (s *selfTest) Run() selfTestReport {
 	rep := selfTestReport{GeneratedAt: s.now().UTC().Format(time.RFC3339)}
+	s.hashRes = nil
 	for _, c := range selfTestRegistry() {
 		status, detail := s.runOne(c, &rep)
 		rep.Checks = append(rep.Checks, selfTestCheck{Name: c.name, Status: status, Detail: selfTestSanitize(detail)})
+	}
+	if rep.hash = s.hashRes; rep.hash != nil {
+		rep.HashCost = hashCostJSON(rep.hash)
 	}
 	// D4 (F2): an old fixed address inside the automatic range is named here, in every report that has one. The lines
 	// are WARN, never FAIL: D4 names the conflict and rewrites nothing. A clean plan adds no line.
@@ -956,73 +982,6 @@ func (s *selfTest) checkRehashDrain() (string, string) {
 	return selfTestFail, fmt.Sprintf("the re-hash spool drain failed %s ago and has not succeeded since: %s. %s", selfTestAgo(s.now().Sub(at)), msg, selfTestRehashFix)
 }
 
-// selfTestHashRe is the start of a bcrypt hash: $2a$04$ is cost 4, $2a$12$ is cost 12.
-var selfTestHashRe = regexp.MustCompile(`^\$2[abxy]\$([0-9]{2})\$`)
-
-func (s *selfTest) checkHashCost() (string, string) {
-	// the same route as the users.db line of pki_readable: opened read-only, with the sqlite3 command; there is no
-	// header-only fallback here, because the header says nothing about a cost
-	db := *authDatabase
-	f, err := os.Open(db)
-	switch {
-	case errors.Is(err, fs.ErrNotExist) && !*authByPassword:
-		return selfTestPass, "users.db is absent and password authentication is off: no hash to check"
-	case errors.Is(err, fs.ErrNotExist):
-		return selfTestFail, "cannot check: users.db does not exist but password authentication is on"
-	case err != nil:
-		return selfTestFail, fmt.Sprintf("cannot check: users.db cannot be opened: %v", pathErr(err))
-	}
-	head := make([]byte, len(sqliteMagic))
-	_, rerr := io.ReadFull(f, head)
-	f.Close()
-	if rerr != nil || string(head) != sqliteMagic {
-		return selfTestFail, "cannot check: users.db is not an SQLite database"
-	}
-	out, code, qerr := s.run(context.Background(), "sqlite3", "-readonly", db, "SELECT username, password FROM users WHERE deleted = 0;")
-	switch {
-	case qerr != nil && (errors.Is(qerr, exec.ErrNotFound) || errors.Is(qerr, fs.ErrNotExist)):
-		return selfTestFail, "cannot check: the sqlite3 command is not installed, so the password hashes cannot be read"
-	case qerr != nil || code != 0:
-		return selfTestFail, fmt.Sprintf("cannot check: users.db does not open read-only: %s", firstLine(out))
-	}
-	var low, unreadable []string
-	accounts := 0
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimRight(line, "\r")
-		i := strings.LastIndex(line, "|") // a user name may hold a "|", a hash never does
-		if i < 0 {
-			continue
-		}
-		user, hash := line[:i], strings.TrimSpace(line[i+1:])
-		if hash == "" { // not a hash
-			continue
-		}
-		accounts++
-		m := selfTestHashRe.FindStringSubmatch(hash)
-		if m == nil {
-			unreadable = append(unreadable, user)
-			continue
-		}
-		if cost, _ := strconv.Atoi(m[1]); cost < selfTestHashCost {
-			low = append(low, fmt.Sprintf("%s (cost %d)", user, cost))
-		}
-	}
-	list := func(names []string) string {
-		if len(names) > 5 {
-			return strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", len(names)-5)
-		}
-		return strings.Join(names, ", ")
-	}
-	switch {
-	case len(unreadable) > 0:
-		return selfTestFail, fmt.Sprintf("cannot check %d of %d accounts: the stored value is not a bcrypt hash: %s", len(unreadable), accounts, list(unreadable))
-	case len(low) > 0:
-		return selfTestFail, fmt.Sprintf("%d of %d accounts hold a password hash below bcrypt cost %d: %s. The re-hash raises a hash at the next login; if rehash_spool or rehash_drain fail, fix that first",
-			len(low), accounts, selfTestHashCost, list(low))
-	}
-	return selfTestPass, fmt.Sprintf("all %d accounts with a password hold a hash of bcrypt cost %d or more", accounts, selfTestHashCost)
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // credentials and sync: the settings of this process
 
@@ -1364,7 +1323,9 @@ func (oAdmin *OvpnAdmin) selfTestHandler(w http.ResponseWriter, r *http.Request)
 	if !auditGetOnly(w, r) {
 		return
 	}
-	rep := newSelfTestFor(oAdmin).runLocked()
+	st := newSelfTestFor(oAdmin)
+	rep := st.runLocked()
+	observeHashCost(rep, st.now(), false) // memory only: the handler writes no file
 	pass, warn, fail := rep.counts()
 	_ = adminAudit.fromRequest(r, selfTestAuditAction, "selftest", rep.Verdict == selfTestPass,
 		fmt.Sprintf("verdict=%s pass=%d warn=%d fail=%d", rep.Verdict, pass, warn, fail))
@@ -1377,7 +1338,10 @@ func (oAdmin *OvpnAdmin) selfTestHandler(w http.ResponseWriter, r *http.Request)
 
 // selfTestScheduled is one scheduled run: the log line, and on a FAIL the error log and one Telegram message.
 func (oAdmin *OvpnAdmin) selfTestScheduled() selfTestReport {
-	rep := newSelfTestFor(oAdmin).runLocked()
+	st := newSelfTestFor(oAdmin)
+	rep := st.runLocked()
+	now := st.now()
+	observeHashCost(rep, now, true) // memory, and the snapshot file (master and slave, Telegram on or off)
 	pass, warn, fail := rep.counts()
 	_ = adminAudit.system(selfTestAuditAction, "selftest", rep.Verdict == selfTestPass,
 		fmt.Sprintf("verdict=%s pass=%d warn=%d fail=%d", rep.Verdict, pass, warn, fail))
@@ -1388,6 +1352,7 @@ func (oAdmin *OvpnAdmin) selfTestScheduled() selfTestReport {
 				log.Warnf("self-test: %s WARN: %s", c.Name, c.Detail)
 			}
 		}
+		oAdmin.hashLifecycleSafe(now, rep) // the notice about old hashes: after the checks, never in front of a FAIL message
 		return rep
 	}
 	for _, c := range rep.failed() {
@@ -1395,6 +1360,7 @@ func (oAdmin *OvpnAdmin) selfTestScheduled() selfTestReport {
 	}
 	log.Errorf("self-test: %s (%d PASS, %d WARN, %d FAIL)", rep.Verdict, pass, warn, fail)
 	selfTestNotify(context.Background(), rep)
+	oAdmin.hashLifecycleSafe(now, rep) // after the FAIL message has been handed to its sender: a FAIL is never held back by it
 	return rep
 }
 

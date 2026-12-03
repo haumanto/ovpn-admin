@@ -50,11 +50,11 @@ func TestParseMgmtStatus26(t *testing.T) {
 	got := parseMgmtStatus(mgmtStatus26, "main")
 
 	want := []clientStatus{
-		{CommonName: "alice", RealAddress: "198.51.100.7:51234", BytesReceived: "1000", BytesSent: "2000", ConnectedSince: fmtTS(1714561200), VirtualAddress: "172.16.100.10", LastRef: fmtTS(1714564740), ConnectedTo: "main", connectedSinceUnix: 1714561200, lastRefUnix: 1714564740},
-		{CommonName: "bob", RealAddress: "2001:db8::77", BytesReceived: "3000", BytesSent: "4000", ConnectedSince: fmtTS(1714561800), VirtualAddress: "172.16.100.11", VirtualAddressIPv6: "fd00:16:100::1000", LastRef: fmtTS(1714564750), ConnectedTo: "main", connectedSinceUnix: 1714561800, lastRefUnix: 1714564750},
-		{CommonName: "carol", RealAddress: "203.0.113.5:40001", BytesReceived: "10", BytesSent: "20", ConnectedSince: fmtTS(1714562000), VirtualAddress: "172.16.100.12", LastRef: fmtTS(1714564500), ConnectedTo: "main", connectedSinceUnix: 1714562000, lastRefUnix: 1714564500},
-		{CommonName: "carol", RealAddress: "203.0.113.5:40002", BytesReceived: "30", BytesSent: "40", ConnectedSince: fmtTS(1714562100), VirtualAddress: "172.16.100.13", LastRef: fmtTS(1714564600), ConnectedTo: "main", connectedSinceUnix: 1714562100, lastRefUnix: 1714564600},
-		{CommonName: "BRENDEN", RealAddress: "192.0.2.9:61000", BytesReceived: "5", BytesSent: "6", ConnectedSince: fmtTS(1714562200), VirtualAddress: "172.16.100.14", LastRef: fmtTS(1714564400), ConnectedTo: "main", connectedSinceUnix: 1714562200, lastRefUnix: 1714564400},
+		{CommonName: "alice", RealAddress: "198.51.100.7:51234", BytesReceived: "1000", BytesSent: "2000", ConnectedSince: fmtTS(1714561200), VirtualAddress: "172.16.100.10", LastRef: fmtTS(1714564740), ConnectedTo: "main", connectedSinceUnix: 1714561200, lastRefUnix: 1714564740, username: "UNDEF"},
+		{CommonName: "bob", RealAddress: "2001:db8::77", BytesReceived: "3000", BytesSent: "4000", ConnectedSince: fmtTS(1714561800), VirtualAddress: "172.16.100.11", VirtualAddressIPv6: "fd00:16:100::1000", LastRef: fmtTS(1714564750), ConnectedTo: "main", connectedSinceUnix: 1714561800, lastRefUnix: 1714564750, username: "UNDEF"},
+		{CommonName: "carol", RealAddress: "203.0.113.5:40001", BytesReceived: "10", BytesSent: "20", ConnectedSince: fmtTS(1714562000), VirtualAddress: "172.16.100.12", LastRef: fmtTS(1714564500), ConnectedTo: "main", connectedSinceUnix: 1714562000, lastRefUnix: 1714564500, username: "UNDEF"},
+		{CommonName: "carol", RealAddress: "203.0.113.5:40002", BytesReceived: "30", BytesSent: "40", ConnectedSince: fmtTS(1714562100), VirtualAddress: "172.16.100.13", LastRef: fmtTS(1714564600), ConnectedTo: "main", connectedSinceUnix: 1714562100, lastRefUnix: 1714564600, username: "UNDEF"},
+		{CommonName: "BRENDEN", RealAddress: "192.0.2.9:61000", BytesReceived: "5", BytesSent: "6", ConnectedSince: fmtTS(1714562200), VirtualAddress: "172.16.100.14", LastRef: fmtTS(1714564400), ConnectedTo: "main", connectedSinceUnix: 1714562200, lastRefUnix: 1714564400, username: "UNDEF"},
 	}
 
 	if len(got) != len(want) {

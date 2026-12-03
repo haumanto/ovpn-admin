@@ -450,7 +450,7 @@ func applyMasterSnapshot(certsArchive, ccdArchive string) error {
 		if err := os.MkdirAll(*easyrsaDirPath+"/pki", 0755); err != nil {
 			return fmt.Errorf("creating the pki directory: %w", err)
 		}
-		if err := extractFromArchive(certsArchive, *easyrsaDirPath+"/pki"); err != nil {
+		if err := extractCertsArchive(certsArchive, *easyrsaDirPath+"/pki"); err != nil {
 			return fmt.Errorf("applying the certificate archive: %w", err)
 		}
 		if err := os.MkdirAll(*ccdDir, 0755); err != nil {
@@ -581,7 +581,7 @@ func importSwap(certsArchive, ccdArchive string, known map[string]bool) (uint64,
 	if err := os.MkdirAll(*easyrsaDirPath+"/pki", 0755); err != nil {
 		return 0, fail(fmt.Errorf("creating the pki directory: %w", err))
 	}
-	if err := extractFromArchive(certsArchive, *easyrsaDirPath+"/pki"); err != nil {
+	if err := extractCertsArchive(certsArchive, *easyrsaDirPath+"/pki"); err != nil {
 		return 0, fail(fmt.Errorf("applying the certificate archive (the pki directory may be partly written): %w", err))
 	}
 

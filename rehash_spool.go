@@ -82,15 +82,20 @@ func ensureRehashSpoolDir(dir string, uid, gid int) error {
 	return nil
 }
 
-// rehashSpoolNonEmpty reads one entry of the directory.
-func rehashSpoolNonEmpty(dir string) bool {
+// rehashSpoolNonEmpty reads one entry of the directory. err is set when the directory could not be opened or read (a missing
+// directory included): such a directory still looks empty to the drain (nothing waits that can be seen), but the fast alert of
+// rehash_fault.go must tell "could not read" apart from "empty", because only an empty spool proves a recovery.
+func rehashSpoolNonEmpty(dir string) (nonEmpty bool, err error) {
 	d, err := os.Open(dir)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer d.Close()
 	names, err := d.Readdirnames(1)
-	return err == nil && len(names) > 0
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return err == nil && len(names) > 0, err
 }
 
 type rehashLine struct {
@@ -140,6 +145,14 @@ type rehashSpoolApplier struct {
 	errMu       sync.Mutex
 	lastError   string
 	lastErrorAt time.Time
+	// outcome is what the last drain ended in, for the fast fault alert (rehash_fault.go); drainOnce records it, afterDrain reads it
+	outcome string
+
+	// the fast fault alert: the episode, moved only by the loop (afterDrain), and its two seams
+	epMu       sync.Mutex
+	ep         rehashEpisode
+	stateDirFn func() string
+	sendFn     func(ctx context.Context, cfg telegramConfig, text string) error
 }
 
 // LastError is the failure of the last drain ("" when it had none) and the time it happened.
@@ -147,6 +160,12 @@ func (a *rehashSpoolApplier) LastError() (string, time.Time) {
 	a.errMu.Lock()
 	defer a.errMu.Unlock()
 	return a.lastError, a.lastErrorAt
+}
+
+func (a *rehashSpoolApplier) setOutcome(o string) {
+	a.errMu.Lock()
+	defer a.errMu.Unlock()
+	a.outcome = o
 }
 
 func (a *rehashSpoolApplier) setLastError(msg string) {
@@ -189,8 +208,14 @@ func (a *rehashSpoolApplier) warn(format string, args ...any) {
 
 // drainOnce applies what is in the spool. It does nothing when the directory is empty or missing.
 func (a *rehashSpoolApplier) drainOnce() {
-	if !rehashSpoolNonEmpty(a.dir) {
-		a.setLastError("") // nothing waits, so nothing is failing
+	nonEmpty, rerr := rehashSpoolNonEmpty(a.dir)
+	if !nonEmpty {
+		a.setLastError("") // nothing waits, so nothing is failing (a spool that cannot be read looks empty here, as it always did)
+		if rerr != nil {
+			a.setOutcome(rehashOutcomeUnknown)
+		} else {
+			a.setOutcome(rehashOutcomeEmpty)
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), rehashApplyTimeout)
@@ -217,6 +242,11 @@ func (a *rehashSpoolApplier) drainOnce() {
 		a.warn("rehash spool: openvpn-user rehash-apply failed (the entries stay and are tried again): %v", err)
 	}
 	a.setLastError(failure)
+	if failure != "" {
+		a.setOutcome(rehashOutcomeFailed)
+	} else {
+		a.setOutcome(rehashOutcomeOK)
+	}
 }
 
 // loop drains once at start, then on a ticker. It stops when ctx ends.
@@ -224,7 +254,9 @@ func (a *rehashSpoolApplier) loop(ctx context.Context, interval time.Duration, u
 	if err := ensureRehashSpoolDir(a.dir, uid, gid); err != nil {
 		log.Warnf("rehash spool: %v", err)
 	}
+	a.loadFaultState() // before the first drain: an open record of an earlier process is the same episode
 	a.drainOnce()
+	a.afterDrain()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -238,6 +270,7 @@ func (a *rehashSpoolApplier) loop(ctx context.Context, interval time.Duration, u
 				}
 			}
 			a.drainOnce()
+			a.afterDrain()
 		}
 	}
 }

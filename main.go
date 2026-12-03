@@ -789,6 +789,7 @@ func main() {
 	go ovpnAdmin.certLifecycleLoop(nil) // expiry notices (first scan after 5 minutes) and the end of renewal grace periods
 	// self-test: first run 10 minutes after the start, then every 24 hours, unless OVPN_SELFTEST_ENABLED=false
 	go ovpnAdmin.selfTestLoop(selfTestFirstDelay, selfTestInterval, nil)
+	loadHashSnapshot(time.Now()) // what the panel view shows after a restart, until the first check of this process
 
 	ovpnAdmin.modules = append(ovpnAdmin.modules, "core")
 
@@ -796,6 +797,7 @@ func main() {
 		if *storageBackend != "kubernetes.secrets" {
 			ovpnAdmin.modules = append(ovpnAdmin.modules, "passwdAuth")
 			startRehashSpoolApplier() // stores the re-hashes the login hook (user nobody, cannot write users.db) spooled
+			startRehashWitness()      // finds a login that left no trace of a re-hash (the witness of SPEC 7)
 		} else {
 			log.Fatal("Right now the keys `--storage.backend=kubernetes.secret` and `--auth.password` are not working together. Please use only one of them ")
 		}
@@ -1055,7 +1057,9 @@ func (oAdmin *OvpnAdmin) registerMetrics() {
 }
 
 func (oAdmin *OvpnAdmin) setState() {
-	oAdmin.activeClients = oAdmin.mgmtGetActiveClients()
+	list := oAdmin.mgmtGetSessionList()
+	oAdmin.activeClients = list.clients
+	witnessRound(list) // the session witness of the password re-hash (rehash_witness.go): its own lock, a busy round is skipped
 	oAdmin.clients = oAdmin.usersList()
 
 	ovpnServerCaCertExpire.Set(float64((getOvpnCaCertExpireDate().Unix() - time.Now().Unix()) / 3600 / 24))

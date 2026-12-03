@@ -39,6 +39,10 @@ type clientStatus struct {
 
 	connectedSinceUnix int64
 	lastRefUnix        int64
+	// username is the "Username" column of status 3: the name OpenVPN took from the login. It is "UNDEF" for a client whose
+	// password was refused and for one not authenticated yet. Like connectedSinceUnix it is kept out of every answer and page
+	// (lower case, no JSON); only the session witness of the re-hash reads it (rehash_witness.go).
+	username string
 }
 
 // Column layout of OpenVPN 2.4; used only if the status output has no HEADER lines.
@@ -241,6 +245,7 @@ scan:
 				VirtualAddressIPv6: normalizeVirtualAddress(mgmtField(record, clientColumns, "Virtual IPv6 Address")),
 				ConnectedTo:        serverName,
 				connectedSinceUnix: mgmtTime(mgmtField(record, clientColumns, "Connected Since (time_t)"), connectedSinceRaw),
+				username:           mgmtField(record, clientColumns, "Username"),
 			}
 			s.ConnectedSince = formatMgmtTime(s.connectedSinceUnix, connectedSinceRaw)
 			sessions = append(sessions, s)
@@ -399,18 +404,45 @@ func lookupOvpnServerAddr(addr netip.Addr) (server string, familyKnown bool) {
 	return server, familyKnown
 }
 
+// mgmtAnswer says, for one management interface, whether it gave a complete answer to "status 3". A complete answer ends with
+// the END line; an ERROR: line also ends the read (isMgmtEnd) and is not an answer.
+type mgmtAnswer struct {
+	server   string
+	complete bool
+}
+
+// mgmtAnswerComplete is true when the text read from "status 3" ends with the END line.
+func mgmtAnswerComplete(out string) bool {
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	return len(lines) > 0 && strings.TrimRight(lines[len(lines)-1], "\r") == "END"
+}
+
+// mgmtSessionList is the session list of every configured interface and, per interface, whether it answered completely.
+type mgmtSessionList struct {
+	clients []clientStatus
+	answers []mgmtAnswer
+}
+
 func (oAdmin *OvpnAdmin) mgmtGetActiveClients() []clientStatus {
-	var activeClients []clientStatus
+	return oAdmin.mgmtGetSessionList().clients
+}
+
+// mgmtGetSessionList is mgmtGetActiveClients that also hands over, per interface, whether it gave a complete answer (the session
+// witness of the re-hash needs to know: an interface that did not answer is not "no session").
+func (oAdmin *OvpnAdmin) mgmtGetSessionList() mgmtSessionList {
+	var list mgmtSessionList
 
 	for _, srv := range slices.Sorted(maps.Keys(oAdmin.mgmtInterfaces)) {
 		addr := oAdmin.mgmtInterfaces[srv]
 		out, err := mgmtCommand(addr, "status 3", isMgmtEnd)
 		if err != nil {
 			log.Warnf("openvpn mgmt interface for %s is not reachable by addr %s: %v", srv, addr, err)
+			list.answers = append(list.answers, mgmtAnswer{server: srv})
 			continue
 		}
 		log.Trace(out)
-		activeClients = append(activeClients, parseMgmtStatus(out, srv)...)
+		list.clients = append(list.clients, parseMgmtStatus(out, srv)...)
+		list.answers = append(list.answers, mgmtAnswer{server: srv, complete: mgmtAnswerComplete(out)})
 
 		state, err := mgmtCommand(addr, "state", isMgmtEnd)
 		if err != nil {
@@ -422,9 +454,9 @@ func (oAdmin *OvpnAdmin) mgmtGetActiveClients() []clientStatus {
 		}
 	}
 
-	updateConnectionMetrics(activeClients)
+	updateConnectionMetrics(list.clients)
 
-	return activeClients
+	return list
 }
 
 // mgmtKillNotFoundReply is the answer of OpenVPN to "kill <name>" when no client has that common name.

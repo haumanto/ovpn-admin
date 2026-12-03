@@ -167,12 +167,14 @@ func TestSelfTestRehashDrainOnTheCommandLine(t *testing.T) {
 // ---------------------------------------------------------------------------------------------------------------
 // hash_cost, on the stub of sqlite3
 
-func TestSelfTestHashCostLowCostFailsAndTwelvePasses(t *testing.T) {
-	f := newStFixture(t)
+// D16 (rehash-severity): valid hashes below cost 12, on a database that was read completely, with the re-hash able to work, are WARN. This
+// test said FAIL until then; it is changed on purpose. The hash_cost fixture of hashcost_test.go supplies what "able to work" needs.
+func TestSelfTestHashCostLowCostWarnsAndTwelvePasses(t *testing.T) {
+	f := newHcFix(t)
 	f.tools.hashOut = "alice|" + stHash4 + "\nbob|" + stHash12 + "\ncarol|" + stHash4 + "\ndave|\n"
-	r := f.report()
-	c := expectStatus(t, r, "hash_cost", selfTestFail, "2 of 3 accounts", "below bcrypt cost 12", "alice (cost 4)", "carol (cost 4)", "rehash_spool")
-	t.Logf("hash_cost FAIL detail: %s", c.Detail)
+	r := f.report_()
+	c := expectStatus(t, r, "hash_cost", selfTestWarn, "2 of 3 accounts", "below bcrypt cost 12", "alice (cost 4)", "carol (cost 4)", "rehash_spool")
+	t.Logf("hash_cost WARN detail: %s", c.Detail)
 	if strings.Contains(c.Detail, stHash4) || strings.Contains(c.Detail, "$2a$") {
 		t.Fatalf("a hash is in the detail: %s", c.Detail)
 	}
@@ -182,10 +184,10 @@ func TestSelfTestHashCostLowCostFailsAndTwelvePasses(t *testing.T) {
 	}
 
 	f.tools.hashOut = "alice|" + stHash12 + "\nbob|" + stHash12 + "\ndave|\n"
-	expectStatus(t, f.report(), "hash_cost", selfTestPass, "all 2 accounts", "cost 12 or more")
+	expectStatus(t, f.report_(), "hash_cost", selfTestPass, "all 2 accounts", "cost 12 or more")
 	// no accounts at all, or only accounts without a password, has nothing below cost 12
 	f.tools.hashOut = ""
-	expectStatus(t, f.report(), "hash_cost", selfTestPass, "all 0 accounts")
+	expectStatus(t, f.report_(), "hash_cost", selfTestPass, "all 0 accounts")
 }
 
 func TestSelfTestHashCostThatCannotRunIsFail(t *testing.T) {
@@ -229,7 +231,8 @@ func TestSelfTestHashCostReadsARealDatabase(t *testing.T) {
 	if err != nil {
 		t.Skip("the sqlite3 command is not installed: the stub tests above cover the check, this one needs a real database")
 	}
-	f := newStFixture(t)
+	hc := newHcFix(t) // the seams of hash_cost made healthy; the database and the sqlite3 command are real
+	f := hc.stFixture
 	db := filepath.Join(f.pki, "users.db")
 	stMust(t, os.Remove(db))
 	sql := func(stmt string) {
@@ -241,7 +244,7 @@ func TestSelfTestHashCostReadsARealDatabase(t *testing.T) {
 	// the exact schema of third_party/openvpn-user/src/commands.go
 	sql("CREATE TABLE users(id integer not null primary key autoincrement, username string UNIQUE, password string, revoked integer default 0, deleted integer default 0);")
 	sql("INSERT INTO users(username, password) VALUES ('alice', '" + stHash12 + "'), ('erin', '');")
-	st := f.st()
+	st := hc.st()
 	st.run = selfTestExec // the real command, not the stub
 
 	// a clean database
@@ -254,7 +257,7 @@ func TestSelfTestHashCostReadsARealDatabase(t *testing.T) {
 	sql("INSERT INTO users(username, password, deleted) VALUES ('old', '" + stHash4 + "', 1);")
 	before := fileSum(t, db)
 	r := st.Run()
-	c := expectStatus(t, r, "hash_cost", selfTestFail, "1 of 2 accounts", "bob (cost 4)", "below bcrypt cost 12")
+	c := expectStatus(t, r, "hash_cost", selfTestWarn, "1 of 2 accounts", "bob (cost 4)", "below bcrypt cost 12") // D16: WARN, was FAIL
 	t.Logf("real database, cost 4: %s %s", c.Status, c.Detail)
 	if strings.Contains(c.Detail, "old") && strings.Contains(c.Detail, "old (cost") {
 		t.Fatalf("a deleted account was counted: %s", c.Detail)

@@ -53,6 +53,7 @@ func registerPanelRoutes(mux *http.ServeMux, a *OvpnAdmin, base string, static h
 	handleFunc(base+"api/server/renew", a.serverRenewHandler)
 	handleFunc(base+"api/server/confirm-renew", a.serverConfirmRenewHandler)
 	handleFunc(base+"api/selftest", a.selfTestHandler)
+	handleFunc(base+"api/hash-cost", a.hashCostHandler)
 
 	handleFunc(base+"api/sync/last/try", a.lastSyncTimeHandler)
 	handleFunc(base+"api/sync/last/successful", a.lastSuccessfulSyncTimeHandler)
