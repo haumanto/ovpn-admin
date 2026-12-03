@@ -102,12 +102,15 @@ import (
 // (adminaudit.go, SPEC D10) also auth.totp.unenrolled, auth.totp.enroll, auth.session.login.ok,
 // auth.session.login.fail (throttled like auth.login.fail), auth.totp.fail, auth.totp.locked, auth.recovery.used,
 // auth.session.logout and auth.transport.refused (once per source per window); no code, secret, recovery code or
-// setup code is ever in any of them. Not
+// setup code is ever in any of them. Since v0.4.0 also alert.notify (alerts.go: one per line the alerts sent, per held
+// source and per failed send, actor system, the address or the count in the detail, never a password, token, code,
+// cookie or key) and alert.config (a signal switched on or off, or a known source forgotten, through
+// POST /api/alerts/signal and /api/alerts/baseline). Not
 // recorded: requests refused before the handler (wrong method, other origin, slave role), the browser
 // challenge without an Authorization header, rebuilds inside user operations, the slave's import of PKI
 // and CCD, and the 403 of the audit endpoints when no admin credentials are configured (that would let an
 // unauthenticated caller write lines; it goes to the ordinary log). The panel has no account lockout and no
-// settings change, so there is no record for them. server.renew and server.renew.confirm exist as names
+// settings change apart from the alert switches (alert.config), so there is no record for them. server.renew and server.renew.confirm exist as names
 // for the certificate lifecycle code that is not part of this revision; nothing records them here.
 //
 // The trail is served to an authenticated admin only: with no Basic credentials configured the audit
@@ -172,6 +175,11 @@ const (
 	auditActAuditVerify        = "audit.verify"
 	auditActAuditRead          = "audit.read"
 	auditActAuditGap           = "audit.gap" // written by the trail itself: records that could not be written
+
+	// The two actions of the alerts (alerts.go): a line sent, held or failed (actor system), and a signal switched or a
+	// known source forgotten (a request).
+	auditActAlertNotify = "alert.notify"
+	auditActAlertConfig = "alert.config"
 
 	// Names for the certificate lifecycle code (cert_lifecycle.go, not part of this revision). Nothing in
 	// the committed tree records them; they stay so that code compiles against this file, and the
@@ -2119,14 +2127,17 @@ func closeTrailOnSignal() {
 		go func() {
 			sig := <-sigs
 			log.Infof("admin audit: %v received, stopping the panel and closing the trail", sig)
+			shutdownGaveUp := false // S7 of the alerts: a request that outlives Shutdown can still record a name
 			if srv := auditStopSrv.Load(); srv != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), auditStopTimeout)
 				if err := srv.Shutdown(ctx); err != nil {
+					shutdownGaveUp = true
 					log.Warnf("admin audit: requests still running after %v, closing the trail anyway: %v", auditStopTimeout, err)
 				}
 				cancel()
 			}
 			adminAudit.Close()
+			panelAlerts.stopSave(shutdownGaveUp) // after the trail is closed, before the exit; writes no audit record
 			log.Infof("admin audit: the trail is closed, its checkpoint names seq %d", adminAuditSeq())
 			code := 128 + int(syscall.SIGTERM)
 			if sig == syscall.SIGINT {

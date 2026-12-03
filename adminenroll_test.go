@@ -1204,7 +1204,7 @@ func TestNoRemoteResetExists(t *testing.T) {
 	panel := registerPanelRoutes(http.NewServeMux(), new(OvpnAdmin), "/", http.NotFoundHandler(), "/metrics", http.NotFoundHandler())
 	sort.Strings(panel)
 	wantPanel := []string{
-		"/", "/api/address-plan", "/api/audit/admin", "/api/audit/verify", "/api/ban/manual", "/api/bans",
+		"/", "/api/address-plan", "/api/alerts", "/api/alerts/baseline", "/api/alerts/downloads", "/api/alerts/signal", "/api/audit/admin", "/api/audit/verify", "/api/ban/manual", "/api/bans",
 		"/api/certs/expiry", "/api/data/ccd/download", "/api/data/certs/download", "/api/selftest",
 		"/api/server/confirm-renew", "/api/server/renew", "/api/server/settings", "/api/sync/last/successful", "/api/sync/last/try",
 		"/api/unban", "/api/user/audit", "/api/user/ccd", "/api/user/ccd/apply", "/api/user/change-password",

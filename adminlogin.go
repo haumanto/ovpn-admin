@@ -407,6 +407,8 @@ func (sa *sessionAuth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	at.succeeded() // only a full login clears the entry (D8 rule 1)
+	// signal 1 (alerts.go): a session is granted exactly where its cookie is handed out
+	panelAlerts.sessionLogin(src)
 	http.SetCookie(w, adminSessionCookie(sa.base, token, sa.allowInsecureHTTP))
 	w.WriteHeader(http.StatusNoContent)
 }

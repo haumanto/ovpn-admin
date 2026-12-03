@@ -33,7 +33,7 @@ An example of dashboard made using ovpn-admin metrics:
 
 ## Installation
 
-Release notes for v0.3.1: [RELEASE-v0.3.1.md](RELEASE-v0.3.1.md). Previous release: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md), then [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md), then [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md), then [RELEASE-v0.1.13.md](RELEASE-v0.1.13.md), then [RELEASE-v0.1.12.md](RELEASE-v0.1.12.md), then [RELEASE-v0.1.11.md](RELEASE-v0.1.11.md), then [RELEASE-v0.1.10.md](RELEASE-v0.1.10.md), then [RELEASE-v0.1.9.md](RELEASE-v0.1.9.md). Earlier releases: [RELEASE-v0.1.8.md](RELEASE-v0.1.8.md) (published with the v0.1.8 release), [RELEASE-v0.1.7.md](RELEASE-v0.1.7.md) (published with the v0.1.7 release), [RELEASE-v0.1.6.md](RELEASE-v0.1.6.md) (published with the v0.1.6 release), [RELEASE-v0.1.5.md](RELEASE-v0.1.5.md), [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md), [RELEASE-v0.1.3.md](RELEASE-v0.1.3.md), [RELEASE-v0.1.2.md](RELEASE-v0.1.2.md), [RELEASE-v0.1.1.md](RELEASE-v0.1.1.md), [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md). Upgrading from v0.1.0 to v0.1.4: [UPGRADING.md](UPGRADING.md). Upgrading from v0.1.4 to v0.1.5: [UPGRADING.md](UPGRADING.md#v014--v015). Upgrading from v0.1.5 to v0.1.6: [UPGRADING.md](UPGRADING.md#v015--v016). Upgrading from v0.1.6 to v0.1.7: [UPGRADING.md](UPGRADING.md#v016--v017). Upgrading from v0.1.7 to v0.1.8: [UPGRADING.md](UPGRADING.md#v017--v018). Upgrading from v0.1.8 to v0.1.9: [UPGRADING.md](UPGRADING.md#v018--v019). Upgrading from v0.1.9 to v0.1.10: [UPGRADING.md](UPGRADING.md#v019--v0110). Upgrading from v0.1.10 to v0.1.11: [UPGRADING.md](UPGRADING.md#v0110--v0111). Upgrading from v0.1.11 to v0.1.12: [UPGRADING.md](UPGRADING.md#v0111--v0112). Upgrading from v0.1.12 to v0.1.13: [UPGRADING.md](UPGRADING.md#v0112--v0113). Upgrading from v0.1.13 to v0.2.0: [UPGRADING.md](UPGRADING.md#v0113--v020). Upgrading from v0.2.0 to v0.2.1: [UPGRADING.md](UPGRADING.md#v020--v021). Upgrading from v0.2.1 to v0.3.0: [UPGRADING.md](UPGRADING.md#v021--v030). Upgrading from v0.3.0 to v0.3.1: [UPGRADING.md](UPGRADING.md#v030--v031).
+Release notes for v0.4.0: [RELEASE-v0.4.0.md](RELEASE-v0.4.0.md). Previous release: [RELEASE-v0.3.1.md](RELEASE-v0.3.1.md), then [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md), then [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md), then [RELEASE-v0.2.0.md](RELEASE-v0.2.0.md), then [RELEASE-v0.1.13.md](RELEASE-v0.1.13.md), then [RELEASE-v0.1.12.md](RELEASE-v0.1.12.md), then [RELEASE-v0.1.11.md](RELEASE-v0.1.11.md), then [RELEASE-v0.1.10.md](RELEASE-v0.1.10.md), then [RELEASE-v0.1.9.md](RELEASE-v0.1.9.md). Earlier releases: [RELEASE-v0.1.8.md](RELEASE-v0.1.8.md) (published with the v0.1.8 release), [RELEASE-v0.1.7.md](RELEASE-v0.1.7.md) (published with the v0.1.7 release), [RELEASE-v0.1.6.md](RELEASE-v0.1.6.md) (published with the v0.1.6 release), [RELEASE-v0.1.5.md](RELEASE-v0.1.5.md), [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md), [RELEASE-v0.1.3.md](RELEASE-v0.1.3.md), [RELEASE-v0.1.2.md](RELEASE-v0.1.2.md), [RELEASE-v0.1.1.md](RELEASE-v0.1.1.md), [RELEASE-v0.1.0.md](RELEASE-v0.1.0.md). Upgrading from v0.1.0 to v0.1.4: [UPGRADING.md](UPGRADING.md). Upgrading from v0.1.4 to v0.1.5: [UPGRADING.md](UPGRADING.md#v014--v015). Upgrading from v0.1.5 to v0.1.6: [UPGRADING.md](UPGRADING.md#v015--v016). Upgrading from v0.1.6 to v0.1.7: [UPGRADING.md](UPGRADING.md#v016--v017). Upgrading from v0.1.7 to v0.1.8: [UPGRADING.md](UPGRADING.md#v017--v018). Upgrading from v0.1.8 to v0.1.9: [UPGRADING.md](UPGRADING.md#v018--v019). Upgrading from v0.1.9 to v0.1.10: [UPGRADING.md](UPGRADING.md#v019--v0110). Upgrading from v0.1.10 to v0.1.11: [UPGRADING.md](UPGRADING.md#v0110--v0111). Upgrading from v0.1.11 to v0.1.12: [UPGRADING.md](UPGRADING.md#v0111--v0112). Upgrading from v0.1.12 to v0.1.13: [UPGRADING.md](UPGRADING.md#v0112--v0113). Upgrading from v0.1.13 to v0.2.0: [UPGRADING.md](UPGRADING.md#v0113--v020). Upgrading from v0.2.0 to v0.2.1: [UPGRADING.md](UPGRADING.md#v020--v021). Upgrading from v0.2.1 to v0.3.0: [UPGRADING.md](UPGRADING.md#v021--v030). Upgrading from v0.3.0 to v0.3.1: [UPGRADING.md](UPGRADING.md#v030--v031). Upgrading from v0.3.1 to v0.4.0: [UPGRADING.md](UPGRADING.md#v031--v040).
 
 ### 1. Docker
 
@@ -343,6 +343,35 @@ Server: <container hostname>
 
 A bad setting logs one `ERROR` line at start, notifications stay off, and the VPN still starts. Restarts can send again for addresses still inside the find time.
 
+### Anomaly alerts
+
+Three lines the panel sends when something happens that an honest day does not produce. Each is one plain-text Telegram line (the same sender and the same `OVPN_TELEGRAM_*` setup as above; with Telegram off the line is only logged). Nothing is locked, banned, blocked or delayed by them: a request is answered the same with the alerts on, off or failing. There is no flag and no environment variable. The state is one file, `alerts-state.json`, in `OVPN_STATE_DIR` next to `auth-throttle.json`. It is per panel: a slave has its own.
+
+| Signal | Fires when | What to do |
+|--------|------------|------------|
+| `login-new-source` | a correct panel login comes from an address not known before (IPv4 exact, IPv6 its /64; sources inside `--admin.allow-cidr` never fire) | not you: change `BASIC_PASSWORD` and read `/api/audit/admin`; in mode `session-totp` also re-enroll the second factor |
+| `sync-new-source` | a sync archive (PKI or CCD) is handed to an address not known for that archive: a complete delivery, or a part of one (`Range`, a broken transfer) | not your slave: change `OVPN_MASTER_TOKEN` on the master and every slave; after a PKI line also rotate every user |
+| `config-download-burst` | configurations of more than 10 different users are downloaded within 15 minutes | not you: change `BASIC_PASSWORD`, then rotate every user listed by `/api/alerts/downloads` |
+
+After a line a signal stays quiet. More than 5 new login sources (or 5 part deliveries of one archive) in 15 minutes send one storm line and then hold the rest; the audit trail (`alert.notify`) has each one. A complete archive delivery is always announced, once per source and archive. A source unused for 90 days is forgotten. Every line, switch and held source is written to the audit trail (`alert.notify`, `alert.config`).
+
+Limits of `login-new-source`: (a) behind a proxy without `--admin.trust-proxy` every client is the proxy address, so it fires once and never again; (b) with `--admin.trust-proxy` and a proxy that does not overwrite `X-Forwarded-For` a client can name a known address; (c) an attacker behind the same NAT or proxy as the operator has a known address. In mode `session-totp` also: (d) the check runs when a session is granted, not on each request, so a stolen cookie used from another address is not seen; (e) a correct password sent to a password-only path from a new address is not a login. The first login after the upgrade fires once, because nothing is known yet.
+
+Four calls, for an authenticated admin only. In mode `basic` use `-u '<user>:<password>'`; in mode `session-totp` use the session cookie, `-b <cookie file>`, in place of `-u`. The two `POST`s refuse a request whose `Origin` or `Referer` names another host; `curl` sends neither.
+
+```bash
+# what is known, the switches, the names in the window
+curl -fsS -u '<user>:<password>' https://<panel>/api/alerts
+# switch one signal off or on (the switch is itself announced on Telegram)
+curl -fsS -u '<user>:<password>' -d 'name=login-new-source&enabled=false' https://<panel>/api/alerts/signal
+# forget one known source, or all with source=all (signals login-new-source and sync-new-source)
+curl -fsS -u '<user>:<password>' -d 'name=login-new-source&source=203.0.113.7' https://<panel>/api/alerts/baseline
+# recovery read for config-download-burst
+curl -fsS -u '<user>:<password>' 'https://<panel>/api/alerts/downloads?since=2026-12-02T13:40:00Z'
+```
+
+Reading the `config-download-burst` line: take `since` from the line and make the call above; rotate every name in `users`. When `complete` is `false` there is no list and every user is rotated. Make the read before any download of your own. The read lists from the alerts' own state file, not from the audit trail: it covers the 15 minutes before the newest download and fewer than 256 users. After a stop of the panel that was not clean (a crash, a kill, a restart that waited more than 10 seconds for a request) there is no list for a time before the restart. A read across a run on a state disk that was full or read-only can answer `complete` without the names downloaded in that run: rotate every user after such a run.
+
 ### Certificate expiry notices and renewal
 
 The panel reads the certificate expiry dates from the easy-rsa index and warns
@@ -395,6 +424,8 @@ To change the theme, press the theme button in the top bar. It is the button jus
 The choice is saved in your browser only. The server does not store it, so each browser and device keeps its own choice. Details and limits: [RELEASE-v0.1.7.md](RELEASE-v0.1.7.md).
 
 ## Upgrade notes
+
+v0.4.0 adds the anomaly alerts ([Anomaly alerts](#anomaly-alerts)): no flag, no migration, one new state file `alerts-state.json`. Rebuild and restart the panel only: [UPGRADING.md](UPGRADING.md#v031--v040).
 
 Upgrading a docker compose deployment (upstream, v0.1.0, v0.1.1, v0.1.2, v0.1.3): follow [UPGRADING.md](UPGRADING.md); `scripts/upgrade.sh` backs up first and covers the audit volume. v0.1.4 steps: [UPGRADING.md](UPGRADING.md#v013--v014). v0.1.5 steps: [UPGRADING.md](UPGRADING.md#v014--v015). v0.1.6 steps: [UPGRADING.md](UPGRADING.md#v015--v016). v0.1.7 steps: [UPGRADING.md](UPGRADING.md#v016--v017). v0.1.8 steps: [UPGRADING.md](UPGRADING.md#v017--v018). v0.1.9 steps: [UPGRADING.md](UPGRADING.md#v018--v019). v0.1.10 steps: [UPGRADING.md](UPGRADING.md#v019--v0110). v0.1.11 steps: [UPGRADING.md](UPGRADING.md#v0110--v0111). v0.1.12 steps: [UPGRADING.md](UPGRADING.md#v0111--v0112). v0.1.13 steps: [UPGRADING.md](UPGRADING.md#v0112--v0113).
 

@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [v0.3.1 → v0.4.0](#v031--v040)
 * [v0.3.0 → v0.3.1](#v030--v031)
 * [v0.2.1 → v0.3.0](#v021--v030)
 * [v0.2.0 → v0.2.1](#v020--v021)
@@ -24,6 +25,37 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.3.1 → v0.4.0
+
+Status: feature release, local release candidate. Details: [RELEASE-v0.4.0.md](RELEASE-v0.4.0.md). Nothing is deployed for you: these steps are yours to run.
+
+**This release adds three anomaly alerts and four admin API calls.** A panel login from a new address, a sync archive handed to a new address, and more than 10 different users' configurations downloaded within 15 minutes each send one Telegram line. Nothing is locked, banned, blocked or delayed by them. See [README.md](README.md#anomaly-alerts).
+
+**Nothing to change in your config.** No flag, no environment variable, no compose edit, no migration. A compose file that ran v0.3.1 runs v0.4.0 as it is. The alerts keep their state in one new file, `alerts-state.json`, in `OVPN_STATE_DIR` (`/var/lib/ovpn-admin` in both compose files), which the panel creates; it is mode 0600 and under 600 KB at its worst.
+
+**What you will see once:** the first panel login after the upgrade comes from an address the panel does not know yet, so it fires one line, and so does each slave's first sync cycle (two lines: PKI and CCD). That is the state being filled, not an intrusion. Lines are sent only when Telegram is configured; otherwise they are logged.
+
+1. **Back up before you upgrade**, as for every release. No existing data format changes, so the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is. Use `pre-v0.4.0-` in the archive name.
+2. **Update the checkout** once the `v0.4.0` tag exists: `git fetch --tags && git checkout v0.4.0`.
+3. **Rebuild the panel image and restart the panel.** Only the `ovpn-admin` image changes; the `openvpn` image and container are not touched, so **no VPN tunnel is dropped**:
+   ```bash
+   docker compose -p openvpn-master build ovpn-admin
+   docker compose -p openvpn-master up -d --no-deps ovpn-admin
+   for i in $(seq 1 30); do
+     curl -fsS --connect-timeout 2 --max-time 5 -o /dev/null http://127.0.0.1:8080/ping && break
+     sleep 2
+   done
+   curl -fsS --connect-timeout 2 --max-time 5 http://127.0.0.1:8080/ping
+   ```
+   `scripts/upgrade.sh` also works; it restarts `openvpn` too, which drops tunnels. A restart that waits more than 10 seconds for a request ends without a clean stop and costs the `config-download-burst` read its list for a time before the restart (see the release note).
+4. **Check** that the panel is on the new version and the state file exists after the first login:
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --version
+   docker compose -p openvpn-master exec ovpn-admin ls -l /var/lib/ovpn-admin/alerts-state.json
+   ```
+   `--version` prints `0.4.0`.
+5. **Way back:** rebuild from the `v0.3.1` tag. The older panel ignores `alerts-state.json` and records nothing in it. **A run of the older panel leaves a span the `config-download-burst` read cannot see:** after a downgrade and back, rotate every user if a bulk download is suspected from that span.
 
 ## v0.3.0 → v0.3.1
 

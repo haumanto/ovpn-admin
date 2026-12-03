@@ -115,7 +115,7 @@ var (
 	certsArchivePath = "/tmp/" + certsArchiveFileName
 	ccdArchivePath   = "/tmp/" + ccdArchiveFileName
 
-	version = "0.3.1"
+	version = "0.4.0"
 )
 
 var logLevels = map[string]log.Level{
@@ -429,6 +429,7 @@ func (oAdmin *OvpnAdmin) userShowConfigHandler(w http.ResponseWriter, r *http.Re
 	conf, err := oAdmin.renderClientConfigChecked(r.FormValue("username"))
 	adminAudit.fromRequest(r, auditActUserConfigDownload, r.FormValue("username"), err == nil,
 		auditErrDetail(err, "client configuration rendered (the answer is written after this line)"))
+	panelAlerts.configDownloaded(r.FormValue("username"), sessionSource(r, panelAlerts.trustProxy()), err)
 	fmt.Fprint(w, conf)
 }
 
@@ -572,7 +573,9 @@ func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Req
 	}
 	defer removeArchive(archive)
 	w.Header().Set("Content-Disposition", "attachment; filename="+certsArchiveFileName)
-	http.ServeFile(w, r, archive)
+	cw := &alertsCountingWriter{ResponseWriter: w}
+	http.ServeFile(cw, r, archive)
+	panelAlerts.syncServed(alertArchivePKI, sessionSource(r, panelAlerts.trustProxy()), r.Method, cw.outcome())
 	adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, true, "PKI archive served to the caller")
 }
 
@@ -599,7 +602,9 @@ func (oAdmin *OvpnAdmin) downloadCcdHandler(w http.ResponseWriter, r *http.Reque
 	}
 	defer removeArchive(archive)
 	w.Header().Set("Content-Disposition", "attachment; filename="+ccdArchiveFileName)
-	http.ServeFile(w, r, archive)
+	cw := &alertsCountingWriter{ResponseWriter: w}
+	http.ServeFile(cw, r, archive)
+	panelAlerts.syncServed(alertArchiveCCD, sessionSource(r, panelAlerts.trustProxy()), r.Method, cw.outcome())
 	adminAudit.fromRequest(r, auditActSyncExport, ccdArchiveFileName, true, "client-config-dir archive served to the caller")
 }
 
@@ -821,6 +826,13 @@ func main() {
 		}
 		guard.flush() // proves now that the state can be written; a failure is logged, the counters then live in memory only
 	}
+	// the alerts' state (alerts.go): loaded beside the guard's, before the chain is built. The load drops nothing by time; a
+	// load error is logged and the panel starts. The first save writes clean false, and shows now whether the file can be written.
+	panelAlerts = newAlertsState(authCfg, *basicPassword, authStateDirFromFlags())
+	if err := panelAlerts.load(); err != nil {
+		log.Errorf("alerts: %v", err)
+	}
+	panelAlerts.flush()
 	var authChain http.Handler
 	{
 		// mode basic builds the chain of authguard.go, unchanged; mode session-totp builds the chain of adminlogin.go
@@ -956,6 +968,7 @@ func basicAuthMiddleware(next http.Handler, username, password string, openPaths
 			http.Error(w, `{"status":"error","message":"the login could not be recorded in the audit trail (OVPN_ADMIN_AUDIT_REQUIRED is on)"}`, http.StatusInternalServerError)
 			return
 		}
+		panelAlerts.basicLogin(sessionSource(r, panelAlerts.trustProxy())) // signal 1 (alerts.go); not a login in mode session-totp
 		// the "who is this" value: the gates and the audit actor read it (whoami.go)
 		next.ServeHTTP(w, withAuthWho(r, authKindBasic, gotUser))
 	})

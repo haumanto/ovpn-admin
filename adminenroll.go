@@ -771,6 +771,7 @@ func (sa *sessionAuth) enrollConfirm(w http.ResponseWriter, r *http.Request) {
 	if tok, err := sa.sessions.create(tk.user, src); err != nil {
 		log.Errorf("session-totp: no session could be made after the enrollment: %v", err)
 	} else {
+		panelAlerts.sessionLogin(src) // signal 1 (alerts.go): the second place a session cookie is handed out
 		http.SetCookie(w, adminSessionCookie(sa.base, tok, sa.allowInsecureHTTP))
 	}
 	writeSessionJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
