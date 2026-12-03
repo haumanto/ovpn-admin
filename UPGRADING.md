@@ -28,7 +28,7 @@ Kubernetes/Helm deployments are no longer supported: **the Helm chart was remove
 
 ## v0.3.1 → v0.4.0
 
-Status: feature release, local release candidate. Details: [RELEASE-v0.4.0.md](RELEASE-v0.4.0.md). Nothing is deployed for you: these steps are yours to run.
+Status: released as v0.4.0. Details: [RELEASE-v0.4.0.md](RELEASE-v0.4.0.md). Nothing is deployed for you: these steps are yours to run.
 
 **This release adds three anomaly alerts, four admin API calls, and two ban fixes.** A panel login from a new address, a sync archive handed to a new address, and more than 10 different users' configurations downloaded within 15 minutes each send one Telegram line. Nothing is locked, banned, blocked or delayed by them. See [README.md](README.md#anomaly-alerts).
 
