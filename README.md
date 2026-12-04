@@ -13,7 +13,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 **VPN-side security**
 - Ban engine (fail2ban in the `openvpn` container, IPv4 and IPv6). Repeated wrong passwords or revoked-certificate attempts ban the source: 10 minutes, 1 hour, 24 hours, then permanent. Ban and unban by hand on the master.
-- Optional second secret per user (`--auth.password`, stored by `openvpn-user`). Old password hashes are raised to bcrypt cost 12 at the user's next login.
+- Second secret per user (`--auth.password`, stored by `openvpn-user`; the shipped compose turns it on). Old password hashes are raised to bcrypt cost 12 at the user's next login.
 - Optional per-user network access list: a user with a list reaches only those networks.
 
 **Panel security**
@@ -32,7 +32,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 ## Quick start
 
-You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it.
+You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: see the last note in the list below).
 
 ```bash
 git clone https://github.com/haumanto/ovpn-admin.git
@@ -50,13 +50,15 @@ docker compose -p openvpn-master ps      # openvpn and ovpn-admin are running
 curl -fsS http://127.0.0.1:8080/ping     # prints: pong (no login needed)
 ```
 
-Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No users yet.`). Use **Add user**, then **Download config**.
+Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No users yet.`). Use **Add user** (the dialog asks for a password of 12 or more characters), then **Download config**. With the shipped compose (`OVPN_AUTH` and `OVPN_PASSWD_AUTH` are `true`) a user needs both the `.ovpn` file and that password; a client with only the file stops with `can't ask for 'Enter Auth Username:'`.
 
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
 - **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file.
-- **Slave.** Set `OVPN_MASTER_TOKEN` (`openssl rand -hex 32`) on the master and use [docker-compose-slave.yaml](docker-compose-slave.yaml). Without a token the master serves no sync archive.
-- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`.
+- **Full tunnel** is off. [templates/client.conf.tpl](templates/client.conf.tpl) has `redirect-gateway def1` commented out (line 13; line 15 adds IPv6). Copy it, uncomment the line, mount it into the `ovpn-admin` container and set `OVPN_TEMPLATES_CC_PATH` (`--templates.clientconfig-path`). Compose passes neither.
+- **Slave.** Needs edits before it works. Set `OVPN_MASTER_TOKEN` (`openssl rand -hex 32`) on the master; without it the master serves no sync archive. [docker-compose-slave.yaml](docker-compose-slave.yaml) also needs `OVPN_MASTER_USER` and `OVPN_MASTER_PASSWORD` (the master's panel login). Its `command` sets `--master.host=http://172.20.0.1:8080`, but the master publishes the panel on `127.0.0.1` only and answers `426` to plain HTTP from another address. Change `--master.host` there to the master's `https://` address behind a TLS proxy; a flag on the command line beats `OVPN_MASTER_HOST`.
+- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the normal result is PASS plus WARN for `admin_fence` and `ban_jail`: the panel container has no `CAP_NET_ADMIN`. Do not add it to the web-facing container to clear them.
+- **No IPv6 on the Docker host.** In `docker-compose.yaml` remove `enable_ipv6: true` and the `fd00:172:20::/64` subnet under `networks`, remove the `sysctls` block of `openvpn`, remove `OVPN_SERVER_NET6` (`openvpn`) and `OVPN_NETWORK_IPV6` (`ovpn-admin`), and set `OVPN_PROTO` to `tcp`. `docker-compose-slave.yaml` has the same lines, plus `--ovpn.network.ipv6` in its `command`.
 
 ## The panel
 
@@ -114,9 +116,9 @@ Step-by-step guide with an nginx config and fail2ban jails: [docs/hardening/READ
 | `--admin.auth-mode` | Login | Notes |
 |---|---|---|
 | `basic` (default) | HTTP Basic Auth on the UI, API and `/metrics`. `/ping` stays open. | The panel refuses to start without `--basic.username` and `--basic.password`, unless `--insecure-no-auth` is set. |
-| `session-totp` | Login page: password plus a six-digit code, then a session (`--admin.session-idle` 30m, `--admin.session-max` 12h). | The panel starts closed. It prints a one-time setup code in its log, you enrol an authenticator, and it shows ten recovery codes once. Basic Auth still covers `/metrics` and the sync endpoints. Steps: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md), [UPGRADING.md](UPGRADING.md#v021--v030). |
+| `session-totp` | Login page: password plus a six-digit code, then a session (`--admin.session-idle` 30m, `--admin.session-max` 12h). | The panel starts closed. It prints a one-time setup code in its log (`docker compose -p openvpn-master logs ovpn-admin`), you enrol an authenticator, and it shows ten recovery codes once. Basic Auth still covers `/metrics` and the sync endpoints. Steps: [RELEASE-v0.3.0.md](RELEASE-v0.3.0.md), [UPGRADING.md](UPGRADING.md#v021--v030). |
 
-- **Login lock.** `--auth.max-failures` (5) wrong secrets for one account from one address within `--auth.fail-window` (15m) lock it: `429` with `Retry-After`, for 15 minutes, then 1 hour, 4 hours, 24 hours. State is in `auth-throttle.json` in the state directory.
+- **Login lock.** `--auth.max-failures` (5) wrong secrets for one account from one address within `--auth.fail-window` (15m) lock it: `429` with `Retry-After`, for 15 minutes, then 1 hour, 4 hours, 24 hours. State is in `auth-throttle.json` in the state directory. To lift a lock, stop the panel first or it writes the state back: [UPGRADING.md](UPGRADING.md#login-lock-and-password-re-hash-new-in-v0112).
 - **Source allowlist.** `--admin.allow-cidr` (repeatable; the environment variable is comma separated). Other sources get `403` before authentication. Listed sources are never locked.
 - **Reverse proxy.** Set `--admin.trust-proxy` (compose sets it) only behind a proxy that overwrites `X-Forwarded-For`; the panel reads the last value.
 - **Admin audit trail.** Every admin action is written to `--admin-audit.file` (hash-chained, 10 MiB per file, 5 generations). `--admin-audit.webhook` posts each line to a URL, `--admin-audit.sentinel` proves a trail existed, and `--admin-audit.required` makes an action answer `500` when its line cannot be written. Read it at `GET /api/audit/admin`, verify the chain at `GET /api/audit/verify`.
@@ -125,7 +127,7 @@ Step-by-step guide with an nginx config and fail2ban jails: [docs/hardening/READ
 
 ## Configuration
 
-Every flag has an environment variable. `ovpn-admin --help-long` prints the full list for the running version (in Docker: `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --help-long`). The ones an operator usually sets:
+Every flag except `--selftest` has an environment variable, but the shipped compose passes the panel only the 29 variables of the `ovpn-admin` service's `environment` block. To set any other one (`OVPN_SELFTEST_ENABLED`, `OVPN_NOTIFY_CERT_DAYS`, `OVPN_CERT_DAYS`, `OVPN_ADMIN_AUTH_MODE`, `OVPN_ROLE`, `OVPN_MASTER_HOST` and `OVPN_LISTEN_*` among them), add it to that block, unless you run the binary directly. `ovpn-admin --help-long` prints the full list for the running version (in Docker: `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --help-long`). The ones an operator usually sets:
 
 | Flag | Environment | Default | Purpose |
 |---|---|---|---|
@@ -141,11 +143,11 @@ Every flag has an environment variable. `ovpn-admin --help-long` prints the full
 | `--cert.days` | `OVPN_CERT_DAYS` | `825` | Validity of certificates the panel issues (1 to 3650). |
 | `--listen.host`, `--listen.port` | `OVPN_LISTEN_HOST`, `OVPN_LISTEN_PORT` | all interfaces, `8080` | Panel listener. |
 
-The `openvpn` container reads its own variables (each is documented in [docker-compose.yaml](docker-compose.yaml)): `OVPN_SERVER_NET`, `OVPN_SERVER_NET6`, `OVPN_PROTO`, `OVPN_PASSWD_AUTH`, `OVPN_POOL_RANGE`, and the ban engine settings `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP`. Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
+The `openvpn` container reads its own variables (set in [docker-compose.yaml](docker-compose.yaml), which comments all but `OVPN_SERVER_NET`, `OVPN_SERVER_MASK` and `OVPN_PASSWD_AUTH`): `OVPN_SERVER_NET` and `OVPN_SERVER_MASK` (the IPv4 pool; must match the panel's `OVPN_NETWORK`), `OVPN_SERVER_NET6`, `OVPN_PROTO`, `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password), `OVPN_POOL_RANGE`, and the ban engine settings `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP`. Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 ## Upgrading
 
-- Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up first.
+- Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up `easyrsa_master/`, `ccd_master/` and `audit_master/` first, but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - Latest release: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 
@@ -167,7 +169,7 @@ Build from source: Go 1.26 or newer and Node.js 22.18+ or 24.11+. The frontend i
 ```bash
 ./build.sh                                    # npm ci, frontend build, static binary ./ovpn-admin
 GOARCH=arm64 ./build.sh                       # cross-compile
-go test -count=1 -timeout 30m ./...           # needs bash and sqlite3 installed
+go test -count=1 -timeout 30m ./...           # needs bash, sqlite3, python3 and flock installed
 ```
 
 Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
