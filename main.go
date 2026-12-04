@@ -220,6 +220,7 @@ type OvpnAdmin struct {
 	role                   string
 	lastSyncTime           string
 	lastSuccessfulSyncTime string
+	lastAppliedSyncTime    string // "unknown" until this process has applied and verified an import; never reset
 	lastSyncError          string // why the last import was not a success; empty after a complete one
 	masterHostBasicAuth    bool
 	masterSyncToken        string
@@ -548,6 +549,11 @@ func (oAdmin *OvpnAdmin) lastSuccessfulSyncTimeHandler(w http.ResponseWriter, r 
 	fmt.Fprint(w, oAdmin.lastSuccessfulSyncTime)
 }
 
+func (oAdmin *OvpnAdmin) lastAppliedSyncTimeHandler(w http.ResponseWriter, r *http.Request) {
+	log.Debug(r.RemoteAddr, " ", r.URL.Path)
+	fmt.Fprint(w, oAdmin.lastAppliedSyncTime)
+}
+
 func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Request) {
 	log.Info(r.RemoteAddr, " ", r.URL.Path)
 	if oAdmin.role == "slave" {
@@ -755,6 +761,7 @@ func main() {
 	ovpnAdmin.lastSyncTime = "unknown"
 	ovpnAdmin.role = *serverRole
 	ovpnAdmin.lastSuccessfulSyncTime = "unknown"
+	ovpnAdmin.lastAppliedSyncTime = "unknown"
 	ovpnAdmin.masterSyncToken = *masterSyncToken
 	ovpnAdmin.promRegistry = prometheus.NewRegistry()
 	ovpnAdmin.modules = []string{}
@@ -3037,11 +3044,18 @@ func (oAdmin *OvpnAdmin) syncDataFromMaster() {
 	log.Info("Applying the archives from master")
 	if err := applyMasterSnapshot(certsArchivePath, ccdArchivePath); err != nil {
 		oAdmin.lastSyncError = err.Error()
+		// applied and verified, only the confirm of the rebuild is missing: that is recorded, and it is still not a success
+		var unconfirmed *importUnconfirmedError
+		if errors.As(err, &unconfirmed) {
+			oAdmin.lastAppliedSyncTime = time.Now().Format(stringDateFormat)
+		}
 		log.Errorf("sync with master: the import is NOT a success: %v", err)
 		return
 	}
 	oAdmin.lastSyncError = ""
-	oAdmin.lastSuccessfulSyncTime = time.Now().Format(stringDateFormat)
+	now := time.Now().Format(stringDateFormat)
+	oAdmin.lastAppliedSyncTime = now
+	oAdmin.lastSuccessfulSyncTime = now
 	log.Info("Applying the archives from master completed")
 }
 

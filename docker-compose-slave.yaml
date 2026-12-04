@@ -8,7 +8,7 @@ services:
     environment:
       OVPN_ROLE: "slave"
       # The slave panel's own login (the same values as the ovpn-admin service below, not OVPN_MASTER_USER/OVPN_MASTER_PASSWORD): the
-      # wait for the first sync in configure.sh polls the panel's /api/sync/last/successful with it. configure.sh unsets both before
+      # wait for the first sync in configure.sh polls the panel's /api/sync/last/applied with it. configure.sh unsets both before
       # OpenVPN and its hooks start. Compose refuses to start if they are unset.
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"

@@ -13,7 +13,7 @@ package main
 //   - <base>ping                                       nothing (F20, unchanged)
 //   - <base>api/data/certs/download, .../ccd/download  Basic, then the sync token and transport rule of the
 //     handler itself (F16, F17, unchanged)
-//   - <base>api/sync/last/try, .../successful          Basic (F18)
+//   - <base>api/sync/last/try, .../successful, .../applied  Basic (F18)
 //   - the metrics path                                 Basic (F19, owner's choice O4)
 //
 // Password-only access is GET and HEAD only. On every other path a Basic header is IGNORED: it is not
@@ -139,6 +139,7 @@ func newSessionAuth(app http.Handler, sc sessionAuthConfig) (*sessionAuth, error
 	sa.listed = map[string]bool{
 		sc.base + "api/sync/last/try":        true,
 		sc.base + "api/sync/last/successful": true,
+		sc.base + "api/sync/last/applied":    true,
 		sc.base + downloadCertsApiUrl:        true,
 		sc.base + downloadCcdApiUrl:          true,
 	}

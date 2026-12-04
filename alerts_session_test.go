@@ -128,7 +128,7 @@ func TestAlertsT16FailedSecondFactorAndUnwritableTrailFireNothingAndLearnNothing
 // inside --admin.allow-cidr is none.
 func TestAlertsT17PasswordOnlyPathsAreNotALogin(t *testing.T) {
 	al, sx := alSession(t, sxOpts{allowHTTP: true})
-	for _, path := range []string{"/api/sync/last/try", "/api/sync/last/successful", "/metrics"} {
+	for _, path := range []string{"/api/sync/last/try", "/api/sync/last/successful", "/api/sync/last/applied", "/metrics"} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			req := sxBasic(sxReq(method, path, "203.0.113.50:4000", nil))
 			if rec := sx.do(req); rec.Code != http.StatusOK {

@@ -546,11 +546,12 @@ func TestSameOriginAndHeaderlessPostsSucceed(t *testing.T) {
 
 // the read-only routes the frontend polls stay open to GET
 func TestReadRoutesStillAnswerGet(t *testing.T) {
-	oAdmin := &OvpnAdmin{role: "master", lastSyncTime: "unknown", lastSuccessfulSyncTime: "unknown", modules: []string{"core"}}
+	oAdmin := &OvpnAdmin{role: "master", lastSyncTime: "unknown", lastSuccessfulSyncTime: "unknown", lastAppliedSyncTime: "unknown", modules: []string{"core"}}
 	for path, h := range map[string]http.HandlerFunc{
 		"/api/server/settings":      oAdmin.serverSettingsHandler,
 		"/api/sync/last/try":        oAdmin.lastSyncTimeHandler,
 		"/api/sync/last/successful": oAdmin.lastSuccessfulSyncTimeHandler,
+		"/api/sync/last/applied":    oAdmin.lastAppliedSyncTimeHandler,
 	} {
 		rec := httptest.NewRecorder()
 		h(rec, httptest.NewRequest(http.MethodGet, path, nil))

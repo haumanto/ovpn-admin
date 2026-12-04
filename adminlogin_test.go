@@ -892,7 +892,7 @@ func TestNoSessionReadingPathsWithBasicAreRefusedWithNoKeyInTheBody(t *testing.T
 // The password-only paths take GET and HEAD and nothing else.
 func TestPasswordOnlyAccessIsGetAndHeadOnly(t *testing.T) {
 	r := newSxRig(t, sxOpts{})
-	for _, p := range []string{"/metrics", "/api/sync/last/try", "/api/sync/last/successful", certsPath, ccdPath} {
+	for _, p := range []string{"/metrics", "/api/sync/last/try", "/api/sync/last/successful", "/api/sync/last/applied", certsPath, ccdPath} {
 		for _, m := range []string{http.MethodGet, http.MethodHead} {
 			if rec := r.do(sxBasic(sxReq(m, p, remoteNet, nil))); rec.Code != http.StatusOK {
 				t.Errorf("%s %s with Basic: %d, want 200", m, p, rec.Code)
@@ -988,11 +988,13 @@ func syncRig(t *testing.T) (*sxRig, *adminAuditLog) {
 	a := useAdminAudit(t, "")
 	oAdmin := syncMaster(t)
 	oAdmin.lastSuccessfulSyncTime = "2026-12-01 11:59:00"
+	oAdmin.lastAppliedSyncTime = "2026-12-01 11:58:00"
 	oAdmin.lastSyncTime = "2026-12-01 12:00:00"
 	mux := http.NewServeMux()
 	mux.HandleFunc(certsPath, oAdmin.downloadCertsHandler)
 	mux.HandleFunc(ccdPath, oAdmin.downloadCcdHandler)
 	mux.HandleFunc("/api/sync/last/successful", oAdmin.lastSuccessfulSyncTimeHandler)
+	mux.HandleFunc("/api/sync/last/applied", oAdmin.lastAppliedSyncTimeHandler)
 	mux.HandleFunc("/api/sync/last/try", oAdmin.lastSyncTimeHandler)
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("metrics")) })
 	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("pong")) })
@@ -1025,14 +1027,16 @@ func TestAutomationStillWorksInSessionMode(t *testing.T) {
 		t.Errorf("T-N4: %d sync.export records, want 2", exports)
 	}
 	// T-N4b: the slave's wait loop over loopback, and HEAD
-	for _, p := range []string{"/api/sync/last/successful", "/api/sync/last/try"} {
+	for _, p := range []string{"/api/sync/last/applied", "/api/sync/last/successful", "/api/sync/last/try"} {
 		rec := syncGet(p, loopback)
 		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Body.String(), "2026-12-01 1") {
 			t.Errorf("T-N4b %s: %d %q", p, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := r.do(sxBasic(sxReq(http.MethodHead, "/api/sync/last/successful", loopback, nil))); rec.Code != http.StatusOK {
-		t.Errorf("T-N4b HEAD: %d", rec.Code)
+	for _, p := range []string{"/api/sync/last/applied", "/api/sync/last/successful"} {
+		if rec := r.do(sxBasic(sxReq(http.MethodHead, p, loopback, nil))); rec.Code != http.StatusOK {
+			t.Errorf("T-N4b HEAD %s: %d", p, rec.Code)
+		}
 	}
 	// T-N4c, T-N4d
 	if rec := syncGet("/metrics", loopback); rec.Code != http.StatusOK || rec.Body.String() != "metrics" {

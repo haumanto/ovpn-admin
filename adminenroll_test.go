@@ -365,7 +365,7 @@ func TestClosedBootstrapServesOnlyTheLoginPageAndTheD4List(t *testing.T) {
 	r := newEnRig(t, false)
 	panel := registerPanelRoutes(http.NewServeMux(), new(OvpnAdmin), "/", http.NotFoundHandler(), "/metrics", http.NotFoundHandler())
 	d4 := map[string]bool{
-		"/ping": true, "/metrics": true, "/api/sync/last/try": true, "/api/sync/last/successful": true,
+		"/ping": true, "/metrics": true, "/api/sync/last/try": true, "/api/sync/last/successful": true, "/api/sync/last/applied": true,
 		"/api/data/certs/download": true, "/api/data/ccd/download": true,
 	}
 	if len(panel) < 30 {
@@ -1206,7 +1206,7 @@ func TestNoRemoteResetExists(t *testing.T) {
 	wantPanel := []string{
 		"/", "/api/address-plan", "/api/alerts", "/api/alerts/baseline", "/api/alerts/downloads", "/api/alerts/signal", "/api/audit/admin", "/api/audit/verify", "/api/ban/manual", "/api/bans",
 		"/api/certs/expiry", "/api/data/ccd/download", "/api/data/certs/download", "/api/hash-cost", "/api/selftest",
-		"/api/server/confirm-renew", "/api/server/renew", "/api/server/settings", "/api/sync/last/successful", "/api/sync/last/try",
+		"/api/server/confirm-renew", "/api/server/renew", "/api/server/settings", "/api/sync/last/applied", "/api/sync/last/successful", "/api/sync/last/try",
 		"/api/unban", "/api/user/audit", "/api/user/ccd", "/api/user/ccd/apply", "/api/user/change-password",
 		"/api/user/config/show", "/api/user/create", "/api/user/delete", "/api/user/disconnect", "/api/user/renew",
 		"/api/user/revoke", "/api/user/rotate", "/api/user/statistic", "/api/user/unrevoke", "/api/users/list",
@@ -1270,6 +1270,7 @@ func TestNoRemoteResetExists(t *testing.T) {
 		"GET /ping": true, "HEAD /ping": true, "POST /ping": true, "PUT /ping": true, "PATCH /ping": true, "DELETE /ping": true,
 		"GET /metrics": true, "HEAD /metrics": true, "GET /api/sync/last/try": true, "HEAD /api/sync/last/try": true,
 		"GET /api/sync/last/successful": true, "HEAD /api/sync/last/successful": true,
+		"GET /api/sync/last/applied": true, "HEAD /api/sync/last/applied": true,
 		"GET /api/data/certs/download": true, "HEAD /api/data/certs/download": true,
 		"GET /api/data/ccd/download": true, "HEAD /api/data/ccd/download": true,
 	}

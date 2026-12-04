@@ -602,7 +602,7 @@ func TestCeilingRule1BasicSuccessMovesNothing(t *testing.T) {
 			t.Fatalf("%s: the ceiling moved: %+v, was %+v", when, got, snap)
 		}
 	}
-	for _, path := range []string{"/metrics", "/api/sync/last/try", "/api/sync/last/successful"} {
+	for _, path := range []string{"/metrics", "/api/sync/last/try", "/api/sync/last/successful", "/api/sync/last/applied"} {
 		if rec := r.do(sxBasic(sxReq(http.MethodGet, path, a, nil))); rec.Code != http.StatusOK {
 			t.Fatalf("right Basic on %s: %d", path, rec.Code)
 		}

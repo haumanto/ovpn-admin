@@ -475,9 +475,18 @@ func applyMasterSnapshot(certsArchive, ccdArchive string) error {
 	}
 	// the rebuild is asked for outside the lock: a panel save must not wait for the answer of the VPN server
 	if reason := importConfirmSync(serial); reason != "" {
-		return fmt.Errorf("the files and certificates are applied and verified, the VPN server did not confirm the rebuild: %s. The next import asks again", reason)
+		return &importUnconfirmedError{reason: reason}
 	}
 	return nil
+}
+
+// importUnconfirmedError is the one error of applyMasterSnapshot that leaves a whole import behind: the files and certificates
+// are applied and verified (importSwap returned nil) and only the VPN server's confirmation of the rule rebuild is missing. The
+// caller records that the import was applied and still does not count it as a success (F5).
+type importUnconfirmedError struct{ reason string }
+
+func (e *importUnconfirmedError) Error() string {
+	return fmt.Sprintf("the files and certificates are applied and verified, the VPN server did not confirm the rebuild: %s. The next import asks again", e.reason)
 }
 
 // importSwap stages, checks, swaps and verifies under ccdMutex and the per-user locks. It returns the manifest serial that was
