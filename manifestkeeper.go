@@ -19,13 +19,18 @@ package main
 //     guard (a current user's block going from non-empty to empty without a request is refused), same refusal when the
 //     manifest on disk cannot be read. Nothing here bypasses a guard; a refused retry stays pending and says so.
 //   - A permanent failure is never silent: the first retries are logged, then every tenth one says how long the manifest
-//     has been missing and what that means: nothing new is published meanwhile, so a sync now will not bring the change.
-//     The line adds only what holds in every state, because what a slave gets otherwise depends on the state. The master
-//     keeps serving its archives while a publish is pending, so a slave can reach it and fetch them, but an import is
-//     all-or-nothing: if any part is refused (an archive without a manifest, a ccd file the older manifest does not
-//     authorise, an index that cannot be read) nothing is applied and the slave keeps what it had. So the line must claim
-//     neither that a slave imports the last manifest (QA's fresh slave imports were refused whole in both states they
-//     built) nor that no slave can sync. The loop does not give up, because giving up is the defect.
+//     has been missing: nothing new is published meanwhile, so the policy this master serves has not changed.
+//     The line speaks only about the master, because every sentence about what a slave gets has been measured false in
+//     some configuration: what a slave gets depends on the slave. The master keeps serving its archives while a publish
+//     is pending, and the manifest on disk is byte-identical, so "nothing new is published" and "the policy this master
+//     serves has not changed" hold in every state (older manifest, none yet, or one that cannot be read). The one
+//     slave clause is scoped to a slave that checks the manifest (client-config-dir on): it refuses the archive whole
+//     (an archive without a manifest, a ccd file the older manifest does not authorise, an index that cannot be read),
+//     so it imports nothing new. A slave without client-config-dir does not check it, and the line says nothing about
+//     what that slave gets (with no manifest ever published there is nothing to refuse, QA's OVPN_CCD=false slave took
+//     the change). So the line must not claim what a slave receives, that a slave imports the last manifest, that no
+//     slave can sync, or that a sync now will not bring the change. The loop does not give up, because giving up is the
+//     defect.
 //   - Nothing is published on a timer when nothing failed. A steady master writes nothing here, and publishPolicyManifest
 //     itself returns the serial in force without a write when nothing but the serial would change.
 //
@@ -128,7 +133,7 @@ func (k *manifestKeeper) retryUntilPublished() bool {
 		if _, err := k.publish(); err != nil {
 			if retries <= 3 || retries%10 == 0 {
 				since := time.Unix(0, k.pendingSince.Load())
-				log.Errorf("policy manifest still not published after %d retries over %s: %v; nothing new is published until it is, so a sync now will not bring the change; a slave only gets what this master already serves, and an import that is refused leaves the slave as it was",
+				log.Errorf("policy manifest still not published after %d retries over %s: %v; nothing new is published until it is, so the policy this master serves has not changed, and a slave that checks it imports nothing new",
 					retries, time.Since(since).Round(time.Second), err)
 			}
 			if delay *= 2; delay > k.max {

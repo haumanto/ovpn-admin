@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -95,24 +96,46 @@ func collectLogs(t *testing.T) *logCollector {
 	return c
 }
 
-// assertKeeperLineIsTrue checks the periodic "still not published" line: it says the change is not published and that a
-// sync now will not bring it, and it carries none of the sentences QA measured to be false.
+// slaveOutcomeClaim matches a sentence that says what a slave gets: "a slave gets", "a slave imports", "the slave is
+// left", "slaves receive". What a slave gets depends on the slave (a panel without client-config-dir does not check the
+// manifest and took the change in QA's run), so such a claim has been false in some configuration every time it was
+// made. A claim scoped by a qualifier ("a slave that checks it imports nothing new") does not match: the verb must
+// follow the noun directly.
+var slaveOutcomeClaim = regexp.MustCompile(`\bslaves? (only |never |also |still |then )?(gets?|imports?|receives?|takes?|applies|keeps|is left|are left)\b|\bleaves the slave\b`)
+
+// assertKeeperLineIsTrue checks the periodic "still not published" line. It speaks only about the master: nothing new
+// is published and the policy it serves has not changed. The one slave clause is scoped to a slave that checks the
+// manifest. The line carries none of the sentences QA measured to be false, and no unqualified claim about what a
+// slave receives.
 func assertKeeperLineIsTrue(t *testing.T, logs *logCollector) {
 	t.Helper()
-	if !logs.has("nothing new is published until it is, so a sync now will not bring the change") {
-		t.Errorf("the log does not say that the change is not published and a sync now will not bring it: %v", logs.dump())
+	if !logs.has("nothing new is published until it is") {
+		t.Errorf("the log does not say that nothing new is published until the manifest is: %v", logs.dump())
 	}
-	if !logs.has("a slave only gets what this master already serves, and an import that is refused leaves the slave as it was") {
-		t.Errorf("the log does not say what a slave gets meanwhile: %v", logs.dump())
+	if !logs.has("so the policy this master serves has not changed") {
+		t.Errorf("the log does not say that the policy this master serves has not changed: %v", logs.dump())
+	}
+	if !logs.has("and a slave that checks it imports nothing new") {
+		t.Errorf("the log does not carry the scoped slave clause: %v", logs.dump())
 	}
 	for _, bad := range []string{
-		"imports the last manifest", // fresh slave imports were refused whole (QA, F-G)
-		"no slave can sync",         // the master still serves its archives
-		"nothing is authorised",     // true in one state only
-		"never published one",       // same
+		"imports the last manifest",                         // fresh slave imports were refused whole (QA, F-G)
+		"a slave that syncs now imports the last manifest",  // the 45403f3 sentence, whole
+		"no slave can sync",                                 // the master still serves its archives
+		"nothing is authorised",                             // true in one state only
+		"never published one",                               // same
+		"a slave only gets what this master already serves", // the eaf21cd sentence: false for a slave without client-config-dir
+		"a sync now will not bring the change",              // same: a slave without client-config-dir took the change
+		"leaves the slave as it was",                        // same
 	} {
 		if logs.has(bad) {
 			t.Errorf("the log says %q, which is not true in every state it is logged in: %v", bad, logs.dump())
+		}
+	}
+	// the class, not the instance: no sentence may say what a slave gets unless it names which slave
+	for _, line := range logs.dump() {
+		if m := slaveOutcomeClaim.FindString(line); m != "" {
+			t.Errorf("the log claims what a slave receives (%q) without saying which slave; it depends on the slave, so say only what holds for the master or scope the claim (\"a slave that checks it\"): %s", m, line)
 		}
 	}
 }
@@ -251,9 +274,9 @@ func TestPolicyDropGuardStillRefusesOnCreateAndOnRetry(t *testing.T) {
 		return logs.has("policy manifest still not published after 3 retries") && logs.has("nothing new is published")
 	})
 	// F-G (QA, report of t_b737323f): the line must be true with and without an older manifest on disk. It says that
-	// this change is not published and that a sync now will not bring it. It must not say that a slave imports the last
-	// manifest (QA ran fresh slave imports in that state, both were refused whole), nor that no slave can sync (the
-	// master still serves its archives; the slave fetches them and is then refused).
+	// nothing new is published and that the policy this master serves has not changed. It must not say what a slave
+	// receives: not that it imports the last manifest, not that no slave can sync, not that a sync will not bring the
+	// change (a slave without client-config-dir does not check the manifest and took the change in QA's run).
 	assertKeeperLineIsTrue(t, logs)
 	if !logs.has("would go from non-empty to empty and no request asked for it") {
 		t.Errorf("the refusal is not in the log: %v", logs.dump())

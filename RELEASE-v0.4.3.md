@@ -62,7 +62,7 @@ The manifest is now published **on every user creation**, in the same call that 
 - With no user ever created, the retry published after 4 attempts, and a slave starting afterwards synced in 25.38 s.
 - A healthy master writes nothing and does not rewrite the manifest.
 - A **slave never publishes**. Its manifest is the master's bytes.
-- While a publish keeps failing, the retry line says only what holds in every state: nothing new is published, so a sync now will not bring the change; a slave gets only what the master already serves, and a refused import leaves it as it was. It does **not** promise that a slave imports the last manifest, and it does not claim that no slave can reach this master. A test fails if either claim comes back.
+- While a publish keeps failing, the retry line speaks only about the master: nothing new is published until the manifest is, so the policy this master serves has not changed, and a slave that checks it (client-config-dir on) imports nothing new. It does not say what any slave receives, because that depends on the slave: a panel without client-config-dir does not check the manifest and is not covered. It does **not** promise that a slave imports the last manifest, that no slave can sync, or that a sync now will not bring the change. A test fails if any of those claims, or any unqualified claim about what a slave receives, comes back.
 
 ### `scripts/upgrade.sh` refuses a master that runs the sync proxy `[C] scripts/upgrade.sh`
 
