@@ -197,9 +197,10 @@ func TestApplied_ConfigureShWaitsOnTheAppliedFact(t *testing.T) {
 	if strings.Contains(text, "/api/sync/last/successful") {
 		t.Error("configure.sh or slave-wait.sh still names /api/sync/last/successful: the first-start wait releases on an import the VPN server confirmed, which a fresh slave never gets")
 	}
-	poll := regexp.MustCompile(`(?m)^\s+last_sync="\$\(wget .*/api/sync/last/applied -O - (2>"\$\{err_file\}" )?\|\| true\)"\s*$`)
-	if !poll.MatchString(string(lib)) {
-		t.Error(`slave-wait.sh has no wait poll line of the form last_sync="$(wget ... /api/sync/last/applied -O - || true)"`)
+	// the poll is one GET of the applied route, made by bash itself over /dev/tcp (nothing is executed to send it, so the panel login
+	// has no argv to sit in: slave_wait_test.go proves that with a real wait)
+	if !strings.Contains(string(lib), `GET /api/sync/last/applied HTTP/1.0`) || !strings.Contains(string(lib), `/dev/tcp/127.0.0.1/`) {
+		t.Error(`slave-wait.sh does not send "GET /api/sync/last/applied" over /dev/tcp/127.0.0.1/<port>`)
 	}
 	// the release condition is the one of 8104cff: not empty and not "unknown"
 	if !regexp.MustCompile(`(?m)^\s+if \[ -n "\$\{out\}" \] && \[ "\$\{out\}" != "unknown" \]; then\s*$`).MatchString(string(lib)) {

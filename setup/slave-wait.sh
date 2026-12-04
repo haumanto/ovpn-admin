@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The slave's first-start wait, sourced by configure.sh (not run on its own). It is a file of functions so that a test can run the real
-# loop with a fake wget and a sleep that only records its argument (slave_wait_test.go).
+# loop against a stub panel with a sleep that only records its argument (slave_wait_test.go).
 #
 # configure.sh calls slave_wait_first_sync on a fresh slave (no server certificate yet), with BASIC_USERNAME and BASIC_PASSWORD set as
 # plain shell variables (the hand-over block at the top of configure.sh reads them; they are not in the environment). ovpn-admin shares
@@ -9,11 +9,17 @@
 # (the strict sync fact, lastSuccessfulSyncTime): that confirm is answered by OpenVPN's own watcher, which does not run before this wait ends, so waiting for it
 # never ends. ovpn-acl.sh sync --boot builds the rules from the same manifest before OpenVPN starts.
 #
+# The request is made by bash itself over /dev/tcp: nothing is executed to send it, so the panel login (the Basic header) never is in the
+# argument vector of any process (/proc/<pid>/cmdline is readable by every user of the host; QA read it from the wget this wait used to run),
+# never in an environment block, and never in a file. The one process that touches the encoded login is the pipeline that encodes it, once,
+# before the loop: base64 and tr get it on a pipe (stdin), not as an argument. The request goes over plain HTTP to 127.0.0.1, the namespace
+# the panel shares with this container, exactly as before; no TLS, no flag, no second path.
+#
 # The release condition is the one of 8104cff and does not change: the answer is not empty and is not "unknown". Everything else is a
 # reason to poll again, and the reason decides how long to sleep and whether to say something:
 #
-#   notready      the panel does not answer yet (connection refused), answers nothing, or says "unknown": poll every 5 s. This is the
-#                 ordinary start of a healthy slave (QA measured 20 s) and it costs the panel nothing.
+#   notready      the panel does not answer yet (connection refused), answers nothing, answers something that is not HTTP, or says "unknown":
+#                 poll every 5 s. This is the ordinary start of a healthy slave (QA measured 20 s) and it costs the panel nothing.
 #   unauthorized  HTTP 401: the openvpn service's BASIC_USERNAME/BASIC_PASSWORD are not the panel's. Not "not ready yet": every poll is one
 #                 more failed login, and the panel (authguard.go) locks the source address when the --auth.max-failures-th (default 5)
 #                 failure falls into --auth.fail-window (default 15 m), for 15 min, then 1 h, 4 h, 24 h for repeats within 24 h. The lock is
@@ -30,23 +36,117 @@
 
 SLAVE_WAIT_AUTH_HOLD=450
 
+# Seconds one poll may take, from the connect to the last byte of the answer. A panel that accepts the connection and then says nothing
+# (or one byte a minute) costs one poll this long and then counts as "notready"; it cannot hold the wait. Every read below is bounded by
+# what is left of it.
+SLAVE_WAIT_POLL_TIMEOUT=10
+
 # seconds to sleep; a function of its own so that the test can replace it
 slave_wait_sleep() {
   sleep "$1"
 }
 
-# slave_wait_classify OUT ERR: one word for what one poll saw. OUT is the standard output of wget, ERR its standard error. The release
-# condition looks at OUT only, as before.
+# slave_wait_get PORT BASIC: one GET of /api/sync/last/applied on 127.0.0.1:PORT, with the Authorization header "Basic BASIC" when BASIC is
+# not empty. Prints the HTTP status code (0: no HTTP answer: refused, reset, silent, not HTTP) on the first line and, for a 2xx answer
+# only, the body after it (what wget -q printed on its standard output: nothing for an error status). Always returns 0.
+#
+# HTTP/1.0 with Connection: close: the answer has no chunked framing and the server closes after it, so a body without a
+# Content-Length ends at the end of the stream; with a Content-Length exactly that many bytes are read and the wait does not depend on the
+# close. The function body is a subshell (a fork of this shell, not an exec: same argument vector as the script, not the login), so the
+# descriptor is closed and SIGPIPE is ignored for this one poll only.
+slave_wait_get() (
+  local port="$1" basic="$2" fd line status="" clen="" body="" n=0 rc deadline left
+  trap '' PIPE
+  deadline=$((SECONDS + SLAVE_WAIT_POLL_TIMEOUT))
+  if ! { exec {fd}<>"/dev/tcp/127.0.0.1/${port}"; } 2>/dev/null; then
+    echo 0
+    exit 0
+  fi
+  {
+    printf 'GET /api/sync/last/applied HTTP/1.0\r\nHost: 127.0.0.1:%s\r\n' "${port}"
+    if [ -n "${basic}" ]; then
+      printf 'Authorization: Basic %s\r\n' "${basic}"
+    fi
+    printf 'Connection: close\r\n\r\n'
+  } >&"${fd}" 2>/dev/null || true
+  # one bounded read: 0 when it got what it asked for, 142 when the time of the poll is up, another status at the end of the stream or on a
+  # read error. After a failure the variable holds what was read so far: only the caller knows if that can be used.
+  slave_wait_read() {
+    left=$((deadline - SECONDS))
+    [ "${left}" -ge 1 ] || return 142
+    IFS= read -r -t "${left}" -u "${fd}" "$@" 2>/dev/null
+  }
+  if ! slave_wait_read line; then
+    echo 0
+    exit 0
+  fi
+  line="${line%$'\r'}"
+  if [[ "${line}" =~ ^HTTP/1\.[01]\ ([0-9]{3})(\ .*)?$ ]]; then
+    status="${BASH_REMATCH[1]}"
+  else
+    echo 0
+    exit 0
+  fi
+  # the headers, to the blank line (at most 100 of them); a cut-off or endless header block keeps the status it already gave and has no body
+  while :; do
+    n=$((n + 1))
+    if [ "${n}" -gt 100 ] || ! slave_wait_read line; then
+      echo "${status}"
+      exit 0
+    fi
+    line="${line%$'\r'}"
+    [ -n "${line}" ] || break
+    line="${line,,}"
+    if [[ "${line}" =~ ^content-length:[\ $'\t']*([0-9]+)[\ $'\t']*$ ]]; then
+      clen="${BASH_REMATCH[1]}"
+    fi
+  done
+  # a body only counts for a 2xx answer, as it did for wget; at most 4 KiB of it
+  if [[ "${status}" != 2* ]]; then
+    echo "${status}"
+    exit 0
+  fi
+  if [ -n "${clen}" ]; then
+    # exactly Content-Length bytes, or no body: a short read (the stream ended or the time ran out) is a cut-off answer, not an answer
+    if [ "${#clen}" -le 4 ] && [ "${clen}" -gt 0 ] && [ "${clen}" -le 4096 ]; then
+      slave_wait_read -N "${clen}" body && rc=0 || rc=$?
+      [ "${rc}" -eq 0 ] || body=""
+    fi
+  else
+    # no Content-Length: the body is what comes until the server closes the connection
+    n=0
+    while [ "${n}" -lt 64 ] && [ "${#body}" -lt 4096 ]; do
+      n=$((n + 1))
+      line=""
+      slave_wait_read line && rc=0 || rc=$?
+      if [ "${rc}" -eq 0 ]; then
+        body+="${line}"$'\n'
+      else
+        # the end of the stream: the last line, when it has no newline, is in line already; a timeout: what is there is cut off, drop it
+        if [ "${rc}" -le 128 ]; then
+          body+="${line}"
+        fi
+        break
+      fi
+    done
+  fi
+  body="${body//$'\r'/}"
+  printf '%s\n%s\n' "${status}" "${body}"
+  exit 0
+)
+
+# slave_wait_classify OUT STATUS: one word for what one poll saw. OUT is the body of a 2xx answer (empty for anything else), STATUS the HTTP
+# status code (0 for no answer). The release condition looks at OUT only, as before.
 slave_wait_classify() {
-  local out="$1" err="$2"
+  local out="$1" status="$2"
   if [ -n "${out}" ] && [ "${out}" != "unknown" ]; then
     echo ready
     return 0
   fi
-  case "${err}" in
-    *" 401 "* | *" 401") echo unauthorized ;;
-    *" 404 "* | *" 404") echo skew ;;
-    *" 429 "* | *" 429") echo locked ;;
+  case "${status}" in
+    401) echo unauthorized ;;
+    404) echo skew ;;
+    429) echo locked ;;
     *) echo notready ;;
   esac
 }
@@ -68,17 +168,22 @@ slave_wait_interval() {
 }
 
 # slave_wait_first_sync: returns when the panel has applied and verified the first import; the answer is left in last_sync.
-# The caller switches the trace off around it (the Basic header carries the panel password).
+# The caller switches the trace off around it (the Basic value is the panel password).
 slave_wait_first_sync() {
-  local auth_args=() port="${OVPN_LISTEN_PORT:-8080}" err_file err class interval auth_n=0 skew_n=0 lock_n=0
+  local basic="" port="${OVPN_LISTEN_PORT:-8080}" reply status out class interval auth_n=0 skew_n=0 lock_n=0
   if [ -n "${BASIC_USERNAME:-}" ] && [ -n "${BASIC_PASSWORD:-}" ]; then
-    auth_args=(--header "Authorization: Basic $(printf '%s:%s' "${BASIC_USERNAME}" "${BASIC_PASSWORD}" | base64 | tr -d '\n')")
+    basic="$(printf '%s:%s' "${BASIC_USERNAME}" "${BASIC_PASSWORD}" | base64 | tr -d '\n')"
   fi
-  err_file="$(mktemp)"
   while :; do
-    last_sync="$(wget -q "${auth_args[@]}" http://127.0.0.1:"${port}"/api/sync/last/applied -O - 2>"${err_file}" || true)"
-    err="$(cat "${err_file}")"
-    class="$(slave_wait_classify "${last_sync}" "${err}")"
+    reply="$(slave_wait_get "${port}" "${basic}")"
+    status="${reply%%$'\n'*}"
+    out=""
+    case "${reply}" in
+      *$'\n'*) out="${reply#*$'\n'}" ;;
+    esac
+    [[ "${status}" =~ ^[0-9]+$ ]] || status=0
+    last_sync="${out}"
+    class="$(slave_wait_classify "${out}" "${status}")"
     case "${class}" in
       ready)
         break
@@ -105,5 +210,4 @@ slave_wait_first_sync() {
     interval="$(slave_wait_interval "${class}" "${auth_n}")"
     slave_wait_sleep "${interval}"
   done
-  rm -f "${err_file}"
 }
