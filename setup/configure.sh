@@ -1,6 +1,31 @@
 #!/usr/bin/env bash
 set -ex
 
+# --- panel login hand-over: begin ---
+# A slave's compose file gives this container the panel's own login (BASIC_USERNAME, BASIC_PASSWORD) for one purpose: the wait for the
+# first sync below logs in to the panel with it. Unsetting them later is not enough to keep them from the processes this script forks
+# (supervise_ban_control, the log rotation): a forked bash keeps the environment block of its own execve in /proc/<pid>/environ. So the
+# script re-executes itself once, here, before it has forked anything, without the two variables in its environment. The login is passed
+# to the second run through a descriptor (a here-string: a pipe, or a file that is unlinked on opening, never a name on disk and never
+# in argv) and read into plain shell variables that are not exported. _OVPN_LOGIN_HANDED=1 is what the second run looks for: it reads the
+# descriptor and goes on, it never executes again, so there is no loop. A restart starts the container's command afresh, with the login
+# in the environment again, and takes the same single re-execution. A container without the login (a master) is not re-executed.
+# Tracing is off here: set -x would print the login into the container log.
+{ set +x; } 2>/dev/null
+if [ "${_OVPN_LOGIN_HANDED:-}" = "1" ]; then
+  IFS= read -r BASIC_USERNAME <&3 || BASIC_USERNAME=""
+  IFS= read -r BASIC_PASSWORD <&3 || BASIC_PASSWORD=""
+  exec 3<&-
+  unset _OVPN_LOGIN_HANDED
+elif [ -n "${BASIC_USERNAME:-}" ] || [ -n "${BASIC_PASSWORD:-}" ]; then
+  exec 3<<<"${BASIC_USERNAME:-}"$'\n'"${BASIC_PASSWORD:-}"
+  unset BASIC_USERNAME BASIC_PASSWORD
+  export _OVPN_LOGIN_HANDED=1
+  exec "${BASH}" "$0" "$@"
+fi
+set -x
+# --- panel login hand-over: end ---
+
 EASY_RSA_LOC="/etc/openvpn/easyrsa"
 SERVER_CERT="${EASY_RSA_LOC}/pki/issued/server.crt"
 
@@ -303,24 +328,12 @@ if [ -e "${SERVER_CERT}" ]; then
 else
   if [ "${OVPN_ROLE:-master}" = "slave" ]; then
     echo "Waiting for initial sync data from master"
-    # ovpn-admin shares the network namespace of this container and listens on port ${OVPN_LISTEN_PORT:-8080};
-    # wait until it has applied and verified the first import from the master. Not until the VPN server has confirmed the rebuild
-    # of the access rules: that confirm is answered by OpenVPN's own watcher, which does not run before this wait ends, so waiting
-    # for it never ends. ovpn-acl.sh sync --boot builds the rules from the same manifest before OpenVPN starts.
-    # with BASIC_USERNAME/BASIC_PASSWORD set on ovpn-admin the endpoint needs the same credentials;
-    # tracing is off while they are handled so that they do not end up in the container log
+    # slave_wait_first_sync (setup/slave-wait.sh) polls the panel's api/sync/last/applied until it has applied and verified the first
+    # import from the master; it logs in with BASIC_USERNAME/BASIC_PASSWORD, which the hand-over block at the top of this script left as
+    # plain shell variables. Tracing is off while they are handled so that they do not end up in the container log.
+    . "$(dirname "${BASH_SOURCE[0]}")/slave-wait.sh"
     set +x
-    WGET_AUTH_ARGS=()
-    if [ -n "${BASIC_USERNAME:-}" ] && [ -n "${BASIC_PASSWORD:-}" ]; then
-      WGET_AUTH_ARGS=(--header "Authorization: Basic $(printf '%s:%s' "${BASIC_USERNAME}" "${BASIC_PASSWORD}" | base64 | tr -d '\n')")
-    fi
-    while :; do
-      last_sync="$(wget -q "${WGET_AUTH_ARGS[@]}" http://127.0.0.1:"${OVPN_LISTEN_PORT:-8080}"/api/sync/last/applied -O - || true)"
-      if [ -n "${last_sync}" ] && [ "${last_sync}" != "unknown" ]; then
-        break
-      fi
-      sleep 5
-    done
+    slave_wait_first_sync
     set -x
     echo "Initial sync data from master is applied and verified (panel reported ${last_sync}); the panel confirms the rebuild of the access rules on a later sync"
   else
@@ -333,8 +346,9 @@ else
     openvpn --genkey secret ./pki/ta.key
   fi
 fi
-# The slave panel's own login, passed in only for the wait above. Outside the slave branch, so a restart (which skips the wait) drops it too.
-# Before the first child process, so that no later process (fail2ban, the log tails, openvpn and its nobody hooks) inherits it.
+# The slave panel's own login (plain shell variables since the hand-over at the top, never in the environment of this process or of any
+# process it starts), used only by the wait above. Outside the slave branch, so a restart (which skips the wait) drops it too. Before the
+# first child process: whatever this script forks or executes from here on never saw it, in its variables or in /proc/<pid>/environ.
 unset BASIC_USERNAME BASIC_PASSWORD
 if [ "${OVPN_ROLE:-master}" = "slave" ]; then
   # The sync archive of the master does not carry the CA private key (audit H3), and gen-crl needs it. A slave never issues or

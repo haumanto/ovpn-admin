@@ -185,23 +185,31 @@ func TestApplied_RouteAndItsPlaceOnThePasswordOnlyList(t *testing.T) {
 
 // T7: the wait polls the applied fact. The strict one is not named in the script: the wait must not be able to fall back on it.
 func TestApplied_ConfigureShWaitsOnTheAppliedFact(t *testing.T) {
-	data, err := os.ReadFile("setup/configure.sh")
+	cfg, err := os.ReadFile("setup/configure.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(data)
+	lib, err := os.ReadFile("setup/slave-wait.sh") // the wait loop lives here since the F1/F3/F4 change; configure.sh calls it
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(cfg) + "\n" + string(lib)
 	if strings.Contains(text, "/api/sync/last/successful") {
-		t.Error("configure.sh still names /api/sync/last/successful: the first-start wait releases on an import the VPN server confirmed, which a fresh slave never gets")
+		t.Error("configure.sh or slave-wait.sh still names /api/sync/last/successful: the first-start wait releases on an import the VPN server confirmed, which a fresh slave never gets")
 	}
-	poll := regexp.MustCompile(`(?m)^\s+last_sync="\$\(wget .*/api/sync/last/applied -O - \|\| true\)"\s*$`)
-	if !poll.MatchString(text) {
-		t.Error(`configure.sh has no wait poll line of the form last_sync="$(wget ... /api/sync/last/applied -O - || true)"`)
+	poll := regexp.MustCompile(`(?m)^\s+last_sync="\$\(wget .*/api/sync/last/applied -O - (2>"\$\{err_file\}" )?\|\| true\)"\s*$`)
+	if !poll.MatchString(string(lib)) {
+		t.Error(`slave-wait.sh has no wait poll line of the form last_sync="$(wget ... /api/sync/last/applied -O - || true)"`)
 	}
-	// the poll is inside the slave's first-start branch, before the unset of the panel login
-	lines := strings.Split(text, "\n")
+	// the release condition is the one of 8104cff: not empty and not "unknown"
+	if !regexp.MustCompile(`(?m)^\s+if \[ -n "\$\{out\}" \] && \[ "\$\{out\}" != "unknown" \]; then\s*$`).MatchString(string(lib)) {
+		t.Error(`slave-wait.sh does not release on [ -n "${out}" ] && [ "${out}" != "unknown" ]`)
+	}
+	// the poll is called from the slave's first-start branch, before the unset of the panel login
+	lines := strings.Split(string(cfg), "\n")
 	poll1, unset := -1, -1
 	for i, l := range lines {
-		if strings.Contains(l, "/api/sync/last/applied") && poll1 < 0 {
+		if strings.HasPrefix(strings.TrimSpace(l), "slave_wait_first_sync") && poll1 < 0 {
 			poll1 = i
 		}
 		if l == "unset BASIC_USERNAME BASIC_PASSWORD" {
@@ -209,7 +217,7 @@ func TestApplied_ConfigureShWaitsOnTheAppliedFact(t *testing.T) {
 		}
 	}
 	if poll1 < 0 || unset < 0 || poll1 > unset {
-		t.Errorf("the poll (line %d) must come before the unset (line %d)", poll1+1, unset+1)
+		t.Errorf("the wait (line %d) must come before the unset (line %d)", poll1+1, unset+1)
 	}
 	// the compose comment names the path the wait really polls
 	comp, err := os.ReadFile("docker-compose-slave.yaml")

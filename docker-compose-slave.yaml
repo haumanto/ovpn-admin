@@ -8,8 +8,11 @@ services:
     environment:
       OVPN_ROLE: "slave"
       # The slave panel's own login (the same values as the ovpn-admin service below, not OVPN_MASTER_USER/OVPN_MASTER_PASSWORD): the
-      # wait for the first sync in configure.sh polls the panel's /api/sync/last/applied with it. configure.sh unsets both before
-      # OpenVPN and its hooks start. Compose refuses to start if they are unset.
+      # wait for the first sync in configure.sh polls the panel's /api/sync/last/applied with it. configure.sh takes both out of its
+      # environment before it starts anything else, so no later process (OpenVPN and its hooks included) carries them. Compose
+      # refuses to start if they are unset. They must be the panel's: the panel locks 127.0.0.1 (the address this wait comes from)
+      # after OVPN_AUTH_MAX_FAILURES failed logins (default 5, within OVPN_AUTH_FAIL_WINDOW, 15 min) and a corrected password does not
+      # clear the lock, so a wrong value stops the wait from making progress; it says why in the container log and tries once every 450 s.
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"
       # the slave receives CCD files (static client addresses) from the master, so the pools must match docker-compose.yaml

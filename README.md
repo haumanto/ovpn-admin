@@ -204,6 +204,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 - Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up `easyrsa_master/`, `ccd_master/` and `audit_master/` first, but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
+- A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
 - Latest release: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 

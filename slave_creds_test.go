@@ -68,14 +68,21 @@ func TestSlaveCreds_ConfigureShDropsThePanelLoginBeforeAnyChildProcessOutsideThe
 	if unset > firstChild || unset > exec {
 		t.Errorf("the unset (line %d) comes after the first child process (line %d) or the exec (line %d)", unset+1, firstChild+1, exec+1)
 	}
-	// the wait loop still reads the variables, and sits before the unset
-	use := -1
+	// the wait still reads the variables (setup/slave-wait.sh, called from configure.sh), and the call sits before the unset
+	call := -1
 	for i, l := range lines {
-		if strings.Contains(l, `-n "${BASIC_USERNAME:-}"`) {
-			use = i
+		if strings.HasPrefix(strings.TrimSpace(l), "slave_wait_first_sync") {
+			call = i
 		}
 	}
-	if use < 0 || use > unset {
-		t.Errorf("the wait loop's use of BASIC_USERNAME (line %d) must come before the unset (line %d)", use+1, unset+1)
+	if call < 0 || call > unset {
+		t.Errorf("the wait (call at line %d) must come before the unset (line %d)", call+1, unset+1)
+	}
+	lib, err := os.ReadFile("setup/slave-wait.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(lib), `-n "${BASIC_USERNAME:-}"`) {
+		t.Error("setup/slave-wait.sh does not use BASIC_USERNAME: the wait would poll without the panel login and get 401")
 	}
 }
