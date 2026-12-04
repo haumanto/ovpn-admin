@@ -14,6 +14,12 @@
 
 ## What changed
 
+### The `openvpn` container no longer leaks a zombie process a minute `[C] docker-compose.yaml, docker-compose-slave.yaml`
+
+**Found in production after v0.4.2.** `setup/configure.sh` ends in `exec openvpn`, so OpenVPN is PID 1 of the container and never reaps a child. The standing write probe added in v0.4.2 (`setup/rehash-probe.sh`) runs `timeout -s KILL … openvpn-user rehash-probe` every 60 seconds; busybox `timeout` leaves an orphaned child behind each time, it is re-parented to PID 1 and stays a zombie. One host showed 501 of them after eight hours and its process-count check went CRITICAL; with no `pids_limit` on the container the host runs out of PIDs in about three months.
+
+The fix is `init: true` on the `openvpn` service in both compose files, so Docker's init (`tini`) is PID 1 and reaps them. The probe, its `timeout` guard and `configure.sh` are unchanged. **Because this changes the container's own definition, the `openvpn` container must be recreated; see step 3 of the upgrade notes.** A test fails if either file loses the line.
+
 ### A fresh slave now starts `[C] setup/configure.sh, setup/slave-wait.sh, import.go, main.go, panelroutes.go`
 
 The first-start wait used to release only on a fully confirmed sync. A new master has nothing to confirm until a slave asks for it, and the slave would not ask until the wait released, so a fresh slave waited forever.
@@ -81,6 +87,14 @@ The README names the two separate causes: an old libseccomp needs Alpine 3.23, a
    ```bash
    docker compose -p openvpn-master build ovpn-admin openvpn
    docker compose -p openvpn-master up -d
+   ```
+   **If you recreate only part of the stack, recreate `ovpn-admin` together with `openvpn`.** This release changes the `openvpn` container (`init: true`, the zombie fix), so it is recreated, and `ovpn-admin` shares its network namespace (`network_mode: service:openvpn`). Recreated alone, `openvpn` leaves the panel in a dead namespace with only `lo`, and port 8080 resets connections:
+   ```bash
+   docker compose -p openvpn-master up -d openvpn ovpn-admin
+   ```
+   A master that runs the sync proxy must name all three, with both compose files, because `sync-proxy` shares that namespace too:
+   ```bash
+   docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml up -d openvpn ovpn-admin sync-proxy
    ```
 4. **Check the version and the fence:**
    ```bash
