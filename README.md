@@ -26,7 +26,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 - Telegram messages for bans, three anomaly alerts, self-test failures and certificate expiry.
 
 **Operations**
-- Master/slave: a read-only slave syncs certificates and CCD from the master (does not start as shipped in v0.4.2, see [Slave mode](#slave-mode)).
+- Master/slave: a read-only slave syncs certificates and CCD from the master over TLS, through the master's sync proxy. A fresh master and a fresh slave work together and the slave starts in about 20 seconds; the two-host path is not measured (see [Slave mode](#slave-mode)).
 - Static IPv4 and IPv6 addresses and routes per user (CCD), an IPv6 pool, and an automatic/fixed split of the address range.
 - Light, Dark and System themes. Cards on phones, a table on larger screens.
 
@@ -55,7 +55,7 @@ Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No user
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
 - **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file.
-- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the result is PASS with WARN lines. `admin_fence`, `ban_jail` and `rehash_drain` always WARN there, each with a known cause; other checks WARN only in the cases listed under [Health and observability](#health-and-observability). Do not add `CAP_NET_ADMIN` to the web-facing container to clear the first two.
+- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the result is PASS with WARN lines: 4 on a stock master with password authentication on, 5 until the first client has connected. Each has a known cause, listed under [Expected WARN](#health-and-observability). Do not add `CAP_NET_ADMIN` to the web-facing container to clear `admin_fence` and `ban_jail`.
 
 ## Other setups
 
@@ -70,7 +70,31 @@ Full tunnel is off. [templates/client.conf.tpl](templates/client.conf.tpl) has `
 
 ### Slave mode
 
-**Slave mode does not start as shipped in v0.4.2.** A fresh slave waits forever for its first sync and cannot be made to work by editing [the compose file](docker-compose-slave.yaml). Do not deploy it until that is fixed.
+A slave is a read-only replica: it copies the PKI and the CCD files from a master and serves VPN clients with them. A fresh master and a fresh slave now work together. A fresh slave leaves its wait for the first sync in **about 20 seconds** and serves clients. A new master publishes its policy manifest by itself, after each user is created, and retries a failed publish, so the master does not need a restart before the first sync.
+
+**What is measured.** One Docker host: a master with the sync proxy in its network namespace, and a slave on the master's network. **The two-host path has not been measured**: a slave on another machine that reaches the master across a network, with a real certificate. This section does not claim that a remote deployment works. Try it on a test pair before you rely on it.
+
+**The master must run the sync proxy.** The master's panel hands out the sync archives (every client key is in the PKI archive) only over TLS or to a loopback caller. The slave syncs over TLS on port 8443, through the nginx in [docker-compose.sync-proxy.yaml](docker-compose.sync-proxy.yaml). Setting the master address on the slave is not enough. Start the master with both files (it needs `OVPN_MASTER_TOKEN`, `OVPN_SYNC_PROXY_CONF`, your copy of [nginx-ovpn-sync.conf.example](docs/hardening/nginx-ovpn-sync.conf.example), and `OVPN_SYNC_TLS_DIR`):
+
+```bash
+docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml up -d
+```
+
+Three rules make the proxy safe. Each one, when broken, hands out every client key or stops the sync:
+
+1. **TLS only.** Every listener has `ssl`. A listener without it that proxies to the panel would serve the archive over plain HTTP.
+2. **Only the two sync paths.** `/api/data/certs/download` and `/api/data/ccd/download`; everything else answers 404.
+3. **The upstream is loopback inside the master's network namespace.** The proxy runs with `network_mode: service:openvpn` and proxies to `127.0.0.1:8080`, so the panel sees a loopback caller. A proxy on the host or in its own network is a non-loopback caller and gets `426`.
+
+Also list each slave's address with `allow` and keep `deny all`. `docker-compose.sync-proxy.yaml` closes port 8443 to tunnel clients (`admin_fence` checks it).
+
+**On the slave** ([docker-compose-slave.yaml](docker-compose-slave.yaml)):
+
+- **`OVPN_MASTER_HOST` is required.** Set it to `https://<name in the master's certificate>:8443`. A slave without it refuses to start: compose stops with `required variable OVPN_MASTER_HOST is missing a value`, naming the variable. Set `OVPN_MASTER_TOKEN`, `OVPN_MASTER_USER` and `OVPN_MASTER_PASSWORD` too.
+- **Both slave images must come from the same release.** A panel older than the `openvpn` image has no `api/sync/last/applied`. The wait names that in the container log and keeps waiting; it does not fix it. Rebuild both: `docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --build`.
+- **The wait logs in to the slave's own panel.** `BASIC_USERNAME` and `BASIC_PASSWORD` of the `openvpn` service must be the ones of the `ovpn-admin` service. The login is not in the arguments of any process, in the environment, or on disk. A wrong login is named in the container log; it can lock the address, so the wait slows down instead of retrying.
+
+**In the master's audit trail,** the source of every sync through the proxy is the proxy's own address, `127.0.0.1`. The address the proxy saw reaches the login lock and the alerts. For a served archive it is also written in the record's detail, as `(forwarded for <address>)`: read that to tell a listed slave from anyone else.
 
 ### No IPv6 on the Docker host
 
@@ -116,12 +140,16 @@ The top bar has the theme button (Light, Dark, System; kept per browser) and Ref
 
 With `--selftest.enabled` (default on; `OVPN_SELFTEST_ENABLED=false` turns it off) the panel runs the checks 10 minutes after start and every 24 hours, and sends a Telegram message and an error log line on a FAIL. A fixed address inside the automatic range adds `address_plan` WARN lines.
 
-**Expected WARN.** WARN never changes the exit code. Run through `docker compose exec`, three checks always WARN on compose:
+**Expected WARN.** WARN never changes the exit code. Run through `docker compose exec` on a stock compose master (password authentication on, the shipped default), **4 checks WARN**, and **5 until the first client has connected**:
 
-- `admin_fence` and `ban_jail`: the panel container has no `CAP_NET_ADMIN`, so it cannot read the firewall (`admin_fence` also for each port in `OVPN_ADMIN_FENCE_EXTRA_PORTS`). `ban_jail` also WARNs when the ban engine is off (`OVPN_BAN_ENABLED=false`), when `bans.tsv` does not exist yet (no ban was ever written), and when it was not written for 30 days.
-- `rehash_drain`: the command line is a second process and cannot ask the panel's re-hash applier. `GET /api/selftest` and the scheduled run can, and report PASS or FAIL. It stays PASS when password authentication is off.
+- `admin_fence` and `ban_jail`: the panel container has no `CAP_NET_ADMIN` (only the `openvpn` container is granted `NET_ADMIN`), so the panel cannot read the firewall (`admin_fence` also for each port in `OVPN_ADMIN_FENCE_EXTRA_PORTS`). `ban_jail` also WARNs when the ban engine is off (`OVPN_BAN_ENABLED=false`), when `bans.tsv` does not exist yet (no ban was ever written), and when it was not written for 30 days.
+- `rehash_drain`: the command line is a second process and cannot ask the panel's re-hash applier. `GET /api/selftest` and the scheduled run can, and report PASS or FAIL.
+- `key_modes`: `users.db has mode 0644`. That is the shipped state. The login hook runs as `nobody` and must read the file, and `configure.sh` leaves the file as `openvpn-user` made it. It WARNs for as long as `users.db` is readable by everybody.
+- `control_channel`, the fifth, only until a client connects: no client has connected since the OpenVPN log started (it also WARNs when the log is missing).
 
-Other checks WARN only in one configuration each. `key_modes`: `users.db` is readable by everybody (the login hook runs as `nobody` and must read it). `control_channel`: no client has connected since the OpenVPN log started, or the log is missing. `credentials`: `--insecure-no-auth` with empty credentials. `crl_age` and `cert_expiry`: under 30 days left. `audit_chain`: an `audit.gap` record, or records not written since the start. `versions`: OpenVPN or easy-rsa version unknown. `hash_cost`: see below. With `--storage.backend=kubernetes.secrets` the file checks (`crl_age`, `cert_expiry`, `key_modes`, `pki_readable`) WARN "not checked". Do not expect a fixed number of WARN lines.
+With password authentication off (`OVPN_AUTH` and `OVPN_PASSWD_AUTH` false), `rehash_drain` is PASS (there is no re-hash applier) and `key_modes` is PASS while `users.db` does not exist. That leaves `admin_fence` and `ban_jail`: 2 WARN, and 3 until the first client connects.
+
+Other checks WARN only in one configuration each. `credentials`: `--insecure-no-auth` with empty credentials. `crl_age` and `cert_expiry`: under 30 days left. `audit_chain`: an `audit.gap` record, or records not written since the start. `versions`: OpenVPN or easy-rsa version unknown. `hash_cost`: see below. With `--storage.backend=kubernetes.secrets` the file checks (`crl_age`, `cert_expiry`, `key_modes`, `pki_readable`) WARN "not checked". Do not expect a fixed number of WARN lines.
 
 **Password re-hash (`hash_cost`).** A password hash below bcrypt cost 12 is raised at that user's next successful VPN login with a password. **WARN** means old hashes exist and the re-hash can still happen: nothing to do. **FAIL** means it cannot happen (the login hook cannot write, the write test is silent, a re-hash failed) or a login proved it did not. The panel sends a Telegram reminder every `OVPN_SELFTEST_HASH_REMINDER_DAYS` days (default 7). The same verdict is at `GET /api/hash-cost`. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 
@@ -154,7 +182,7 @@ Step-by-step guide with an nginx config and fail2ban jails: [docs/hardening/READ
 - **Source allowlist.** `--admin.allow-cidr` (repeatable; the environment variable is comma separated). Other sources get `403` before authentication. Listed sources are never locked.
 - **Reverse proxy.** Set `--admin.trust-proxy` (compose sets it) only behind a proxy that overwrites `X-Forwarded-For`; the panel reads the last value.
 - **Admin audit trail.** Every admin action is written to `--admin-audit.file` (hash-chained, 10 MiB per file, 5 generations). `--admin-audit.webhook` posts each line to a URL, `--admin-audit.sentinel` proves a trail existed, and `--admin-audit.required` makes an action answer `500` when its line cannot be written. Read it at `GET /api/audit/admin`, verify the chain at `GET /api/audit/verify`.
-- **Sync.** The master serves no archive without `OVPN_MASTER_TOKEN`, and answers `426` to plain HTTP from a non-loopback address unless `--master.allow-insecure-http` is set. Put a TLS proxy in front of a master that slaves reach across hosts.
+- **Sync.** The master serves no archive without `OVPN_MASTER_TOKEN`, and answers `426` to plain HTTP from a non-loopback address unless `--master.allow-insecure-http` is set. A master that slaves reach runs the TLS sync proxy of [docker-compose.sync-proxy.yaml](docker-compose.sync-proxy.yaml) (see [Slave mode](#slave-mode)).
 - **TLS is the proxy's job.** The panel has no TLS listener. Basic Auth over plain HTTP exposes the password, and `session-totp` answers `426` to a login that is not secure (the proxy must send `X-Forwarded-Proto: https`). Compose binds the panel to `127.0.0.1:8080`: keep it there and publish it only through the proxy.
 
 ## Configuration
@@ -182,7 +210,7 @@ To set any other one, add it to that block, unless you run the binary directly. 
 | `--ovpn.network`, `--ovpn.network.ipv6`, `--ovpn.pool-range` | `OVPN_NETWORK`, `OVPN_NETWORK_IPV6`, `OVPN_POOL_RANGE` | `172.16.100.0/24`, empty, empty | VPN pools. Must match the `openvpn` container. |
 | `--ccd`, `--ccd.path` | `OVPN_CCD`, `OVPN_CCD_PATH` | `false`, `./ccd` | Per-user static addresses and routes. |
 | `--auth.password`, `--auth.db` | `OVPN_AUTH`, `OVPN_AUTH_DB_PATH` | `false`, `./easyrsa/pki/users.db` | Second secret per user. |
-| `--role`, `--master.host`, `--master.sync-token` | `OVPN_ROLE`, `OVPN_MASTER_HOST`, `OVPN_MASTER_TOKEN` | `master`, `http://127.0.0.1`, empty | Master/slave sync. |
+| `--role`, `--master.host`, `--master.sync-token` | `OVPN_ROLE`, `OVPN_MASTER_HOST`, `OVPN_MASTER_TOKEN` | `master`, `http://127.0.0.1`, empty | Master/slave sync. A slave needs `OVPN_MASTER_HOST`: its compose file refuses to start without it. |
 | `--state.dir`, `--audit.path` | `OVPN_STATE_DIR`, `OVPN_AUDIT_PATH` | empty, `/var/log/openvpn-audit/audit.tsv` | State files and the connection log. |
 | `--cert.days` | `OVPN_CERT_DAYS` | `825` | Validity of certificates the panel issues (1 to 3650). |
 | `--listen.host`, `--listen.port` | `OVPN_LISTEN_HOST`, `OVPN_LISTEN_PORT` | all interfaces, `8080` | Panel listener. |
@@ -213,7 +241,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 - **One panel per state directory.** Sessions, the login lock and alert state are local to the panel. A slave is a separate read-only replica, not a second master.
 - **No TLS in the panel.** Terminate TLS in a reverse proxy.
 - **`--storage.backend=kubernetes.secrets` is experimental** and not supported (the Helm chart is gone, see [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md)). It cannot be combined with `--auth.password`: the panel exits at start. Master/slave sync is not supported with it.
-- **Slave mode does not start** as shipped in v0.4.2: a fresh slave waits forever for its first sync. The release notes call it untested end to end ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)). A slave also lags the master by `--master.sync-frequency` (600 s by default).
+- **Slave mode: the two-host path is not measured.** A fresh master and a fresh slave work together on one host, with the sync proxy in the master's network namespace; a slave on another machine has not been tried ([Slave mode](#slave-mode)). The master must run the sync proxy, and the slave needs `OVPN_MASTER_HOST`. A slave also lags the master by `--master.sync-frequency` (600 s by default).
 - **No 32-bit builds.** Images and release binaries are `amd64` and `arm64` only.
 - **Retention of `audit.tsv` is manual.** Nothing rotates the connection log; rotate it yourself ([docs/hardening/README.md](docs/hardening/README.md)). `openvpn.log` and `fail2ban.log` are rotated in the container.
 - **A user without an access list is unrestricted** inside the tunnel ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)).

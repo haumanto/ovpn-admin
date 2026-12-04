@@ -41,9 +41,13 @@ server {
     proxy_max_temp_file_size 0;
     client_max_body_size 1k;
 
-    # The panel reads these with --admin.trust-proxy (compose sets it): the last X-Forwarded-For value is the source it
-    # locks, alerts on and writes to the audit trail. They are SET here, so a caller cannot choose them. The sync gate
-    # itself does not read them.
+    # The panel reads these with --admin.trust-proxy (compose sets it): the last X-Forwarded-For value is the address its
+    # login lock and its anomaly alerts (a sync archive handed to a new source) go by. They are SET here, so a caller cannot
+    # choose them. The sync gate itself does not read them.
+    # The admin audit trail does NOT take its "source" from them: it records the TCP peer, which is this proxy (127.0.0.1)
+    # for every sync, a listed slave or not. A served sync archive adds "(forwarded for <address>)" to the detail of its
+    # record, so read the detail, not the source, to tell a listed slave from anyone else. A sync that the panel refuses
+    # (a wrong token, or plain HTTP) is recorded with the proxy's address and no forwarded address.
     proxy_http_version 1.1;
     proxy_set_header Host              $http_host;
     proxy_set_header X-Forwarded-For   $remote_addr;

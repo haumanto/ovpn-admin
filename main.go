@@ -554,6 +554,22 @@ func (oAdmin *OvpnAdmin) lastAppliedSyncTimeHandler(w http.ResponseWriter, r *ht
 	fmt.Fprint(w, oAdmin.lastAppliedSyncTime)
 }
 
+// syncExportDetail is the detail of a sync export record. The record's source is the TCP peer (auditSource never reads
+// X-Forwarded-For: a direct caller could write anything into it), and behind the sync proxy that peer is the proxy itself,
+// 127.0.0.1, for every slave and for anyone else. So when --admin.trust-proxy is on and the address the lock and the alerts
+// use (the last X-Forwarded-For value) differs from the peer, the detail names it. A direct caller, or a request with no
+// header, gets the detail unchanged.
+func syncExportDetail(r *http.Request, detail string) string {
+	fwd, ok := clientAddr(r, panelAlerts.trustProxy())
+	if !ok {
+		return detail
+	}
+	if peer, ok := peerAddr(r); ok && peer == fwd {
+		return detail
+	}
+	return detail + " (forwarded for " + fwd.String() + ")"
+}
+
 func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Request) {
 	log.Info(r.RemoteAddr, " ", r.URL.Path)
 	if oAdmin.role == "slave" {
@@ -572,7 +588,7 @@ func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Req
 	// and users.db, so it must not sit in /tmp afterwards
 	archive, err := archiveCerts()
 	if err != nil {
-		adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, false, "the archive could not be built")
+		adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, false, syncExportDetail(r, "the archive could not be built"))
 		log.Errorf("downloadCertsHandler: no archive is served: %s", err)
 		http.Error(w, `{"status":"error","msg":"the sync archive cannot be built: the identity of the CA signing key is not usable, see the admin log"}`, http.StatusInternalServerError)
 		return
@@ -582,7 +598,7 @@ func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Req
 	cw := &alertsCountingWriter{ResponseWriter: w}
 	http.ServeFile(cw, r, archive)
 	panelAlerts.syncServed(alertArchivePKI, sessionSource(r, panelAlerts.trustProxy()), r.Method, cw.outcome())
-	adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, true, "PKI archive served to the caller")
+	adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, true, syncExportDetail(r, "PKI archive served to the caller"))
 }
 
 func (oAdmin *OvpnAdmin) downloadCcdHandler(w http.ResponseWriter, r *http.Request) {
@@ -601,7 +617,7 @@ func (oAdmin *OvpnAdmin) downloadCcdHandler(w http.ResponseWriter, r *http.Reque
 
 	archive, err := archiveCcd()
 	if err != nil {
-		adminAudit.fromRequest(r, auditActSyncExport, ccdArchiveFileName, false, "the archive could not be built")
+		adminAudit.fromRequest(r, auditActSyncExport, ccdArchiveFileName, false, syncExportDetail(r, "the archive could not be built"))
 		log.Errorf("downloadCcdHandler: %s", err)
 		http.Error(w, `{"status":"error"}`, http.StatusInternalServerError)
 		return
@@ -611,7 +627,7 @@ func (oAdmin *OvpnAdmin) downloadCcdHandler(w http.ResponseWriter, r *http.Reque
 	cw := &alertsCountingWriter{ResponseWriter: w}
 	http.ServeFile(cw, r, archive)
 	panelAlerts.syncServed(alertArchiveCCD, sessionSource(r, panelAlerts.trustProxy()), r.Method, cw.outcome())
-	adminAudit.fromRequest(r, auditActSyncExport, ccdArchiveFileName, true, "client-config-dir archive served to the caller")
+	adminAudit.fromRequest(r, auditActSyncExport, ccdArchiveFileName, true, syncExportDetail(r, "client-config-dir archive served to the caller"))
 }
 
 var app OpenVPNPKI
