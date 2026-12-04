@@ -142,6 +142,8 @@ services:
       # master/slave sync token, shared with the slave (docker-compose-slave.yaml). Optional: unset or empty = sync off, the master
       # serves no PKI or CCD archive (/api/data/certs/download and /api/data/ccd/download answer 403 to every request).
       # To run a slave, set it (generate with: openssl rand -hex 32); the example values TOKEN and VerySecureToken are refused at start.
+      # A slave cannot sync through the published port 8080 or through a proxy on the host. Start the master with
+      # docker-compose.sync-proxy.yaml as a second file: it adds the TLS sync proxy that slaves use.
       OVPN_MASTER_TOKEN: "${OVPN_MASTER_TOKEN:-}"
       OVPN_AUDIT_PATH: "/mnt/audit/audit.tsv"
       # the ban list (bans.tsv) and the manual ban queue (control/) are in the state tree the ban engine writes, not next to the event file
@@ -200,7 +202,8 @@ networks:
     enable_ipv6: true
     ipam:
       config:
-        # 172.20.0.1 (the Docker host on this network) is the master.host address used by docker-compose-slave.yaml
+        # 172.20.0.1 is the Docker host on this network. Every caller that comes in through the published port 127.0.0.1:8080, nginx on
+        # the host included, reaches the panel with this address. It is not loopback, so the panel answers 426 to a sync request from it.
         - subnet: 172.20.0.0/24
           gateway: 172.20.0.1
         - subnet: fd00:172:20::/64

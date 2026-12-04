@@ -112,7 +112,7 @@ services:
       context: .
       dockerfile: Dockerfile.ovpn-admin
     image: ovpn-admin:local
-    command: /app/ovpn-admin --log.level="${LOG_LEVEL:-info}" --ovpn.network="192.168.100.0/24" --ovpn.network.ipv6="fd00:192:168:100::/64" --master.host="http://172.20.0.1:8080" --role="slave" --ovpn.server="127.0.0.1:7777:tcp" --ovpn.server="127.0.0.1:7778:tcp" --easyrsa.path="/mnt/easyrsa" --easyrsa.index-path="/mnt/easyrsa/pki/index.txt" --ccd.path="/mnt/ccd"
+    command: /app/ovpn-admin --log.level="${LOG_LEVEL:-info}" --ovpn.network="192.168.100.0/24" --ovpn.network.ipv6="fd00:192:168:100::/64" --master.host="${OVPN_MASTER_HOST:?set OVPN_MASTER_HOST to the https:// sync address of the master, for example https://vpn-master.example.com:8443}" --role="slave" --ovpn.server="127.0.0.1:7777:tcp" --ovpn.server="127.0.0.1:7778:tcp" --easyrsa.path="/mnt/easyrsa" --easyrsa.index-path="/mnt/easyrsa/pki/index.txt" --ccd.path="/mnt/ccd"
     environment:
       # Generate the sync token with: openssl rand -hex 32 (same value as OVPN_MASTER_TOKEN of docker-compose.yaml).
       # The slave panel serves every user's private key and the tls-auth key: keep it behind a TLS reverse proxy.
@@ -125,10 +125,19 @@ services:
       # HTTP Basic Auth of this slave's web UI and API (/ping stays open), compose refuses to start if they are unset
       BASIC_USERNAME: "${BASIC_USERNAME:?set BASIC_USERNAME}"
       BASIC_PASSWORD: "${BASIC_PASSWORD:?set BASIC_PASSWORD}"
+      # The master answers this slave only over HTTPS, and only through its sync proxy (docker-compose.sync-proxy.yaml on the master).
+      # Set OVPN_MASTER_HOST to that address, for example https://vpn-master.example.com:8443: the name must be the one in the master's
+      # certificate, with no path after the port. A plain http:// address gets 426 from the master, and so does the master's panel proxy.
+      # The master must also list this slave's address in its sync proxy config, or the answer is 403.
       OVPN_MASTER_TOKEN: "${OVPN_MASTER_TOKEN:?set OVPN_MASTER_TOKEN}"
       # Basic Auth credentials of the master, used by the slave to sync from it
       OVPN_MASTER_USER: "${OVPN_MASTER_USER:?set OVPN_MASTER_USER}"
       OVPN_MASTER_PASSWORD: "${OVPN_MASTER_PASSWORD:?set OVPN_MASTER_PASSWORD}"
+      # Only when the master's certificate comes from your own CA: mount the CA certificate and name it. The panel then trusts
+      # this file instead of the public CA list.
+      #   SSL_CERT_FILE: "/run/secrets/master-ca.crt"
+      #   volumes:
+      #     - /path/on/host/master-ca.crt:/run/secrets/master-ca.crt:ro
       # login history comes from the audit directory, active bans (/api/bans) from the state directory (OVPN_STATE_DIR) of the openvpn service
       OVPN_AUDIT_PATH: "/mnt/audit/audit.tsv"
       # the ban list (bans.tsv) and the manual ban queue (control/) are in the state tree the ban engine writes, not next to the event file

@@ -1,0 +1,28 @@
+# docker-compose.sync-proxy.yaml: master side, only for a master that serves slaves. Adds the TLS sync proxy that slaves use.
+# Use together with the base file:
+#   docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml up -d
+# Needs OVPN_SYNC_PROXY_CONF and OVPN_SYNC_TLS_DIR (compose refuses to start without them). See docs/hardening/nginx-ovpn-sync.conf.example.
+services:
+  openvpn:
+    ports:
+      # the sync door for slaves. The listener is the sync-proxy service below: it shares this container's network namespace,
+      # so its port is published here (a service with network_mode cannot publish ports itself).
+      - "8443:8443"
+  sync-proxy:
+    # nginx 1.30.8, pinned by tag and by the digest of the multi-arch index (resolved with: docker buildx imagetools inspect nginx:1.30-alpine).
+    # A bump changes the tag and the digest together.
+    image: nginx:1.30-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    # REQUIRED: the proxy must live in the master's network namespace. Only then is its connection to 127.0.0.1:8080 a loopback
+    # peer for the panel, and only a loopback peer (or TLS in the panel itself) passes the sync gate. Do not give this service
+    # its own network.
+    network_mode: service:openvpn
+    volumes:
+      # your copy of docs/hardening/nginx-ovpn-sync.conf.example, mounted as default.conf so that the image's own port 80 server is gone
+      - "${OVPN_SYNC_PROXY_CONF:?set OVPN_SYNC_PROXY_CONF to your copy of docs/hardening/nginx-ovpn-sync.conf.example}:/etc/nginx/conf.d/default.conf:ro"
+      # fullchain.pem and privkey.pem (real files, not symlinks). Keep the directory outside this repository: the build context is "."
+      - "${OVPN_SYNC_TLS_DIR:?set OVPN_SYNC_TLS_DIR to the directory with fullchain.pem and privkey.pem}:/etc/nginx/tls:ro"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

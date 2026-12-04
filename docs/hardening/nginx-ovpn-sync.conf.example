@@ -1,0 +1,59 @@
+# nginx sync proxy for an ovpn-admin MASTER that serves slaves (derived from nginx-ovpn-admin.conf.example in this directory).
+#
+# What it is: a TLS door for the two sync downloads only. It is NOT the proxy of the web panel; that one stays as the
+# hardening guide describes it (nginx on the host in front of 127.0.0.1:8080).
+#
+# Where it runs: INSIDE the master's network namespace (docker-compose.sync-proxy.yaml, network_mode: service:openvpn).
+# The panel refuses a sync request that is plain HTTP from a non-loopback address (426) and does not read forwarded
+# headers for that decision. A proxy in the same network namespace reaches the panel on 127.0.0.1, so the panel sees a
+# loopback peer and serves it. A proxy on the Docker host, or in a container of its own, is seen as 172.20.0.x and gets 426.
+#
+# Install: copy this file out of the repository, edit the CHANGE-ME lines, set OVPN_SYNC_PROXY_CONF to the copy.
+#
+# Three rules. Each one, when broken, hands out every client key or stops the sync:
+#   1. TLS listeners only. Never add a "listen" without "ssl" that proxies to the panel: the panel cannot tell it from this
+#      one and serves the archive over plain HTTP. The master's self-test does not see it.
+#   2. The upstream is 127.0.0.1:8080, literally. Not the service name and not the container's address: both are a
+#      non-loopback peer for the panel and get 426.
+#   3. Keep "deny all" and list each slave. VPN clients can reach this port through the tunnel (the panel's tunnel fence
+#      covers port 8080 only), and the host firewall does not see that path. This list is the only thing in their way.
+
+server_tokens off;
+
+server {
+    listen 8443 ssl;
+    listen [::]:8443 ssl;             # remove on a host without IPv6
+    server_name vpn-master.example.com;   # CHANGE-ME: the name in the certificate and in the slave's OVPN_MASTER_HOST
+
+    ssl_certificate     /etc/nginx/tls/fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    # Who may sync: one "allow" line per slave, by the address this proxy sees. Everything else gets 403.
+    # Check the access log of this container for the address your slave really arrives with before you list it: a caller on the
+    # Docker host itself, or one that Docker's userland proxy forwards, is seen as the bridge gateway (172.20.0.1 in
+    # docker-compose.yaml), and listing that address lets every such caller through to the token check.
+    # allow 203.0.113.10;             # CHANGE-ME: the slave's public address
+    deny all;
+
+    # the archive holds every client key: never spool it to a temp file in this container
+    proxy_max_temp_file_size 0;
+    client_max_body_size 1k;
+
+    # The panel reads these with --admin.trust-proxy (compose sets it): the last X-Forwarded-For value is the source it
+    # locks, alerts on and writes to the audit trail. They are SET here, so a caller cannot choose them. The sync gate
+    # itself does not read them.
+    proxy_http_version 1.1;
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection        "";
+    proxy_connect_timeout 5s;
+    proxy_read_timeout    60s;
+
+    # the two downloads a slave makes (main.go: api/data/certs/download, api/data/ccd/download), nothing else
+    location = /api/data/certs/download { proxy_pass http://127.0.0.1:8080; }
+    location = /api/data/ccd/download   { proxy_pass http://127.0.0.1:8080; }
+    location / { return 404; }
+}
