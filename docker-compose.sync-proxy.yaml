@@ -4,10 +4,20 @@
 # Needs OVPN_SYNC_PROXY_CONF and OVPN_SYNC_TLS_DIR (compose refuses to start without them). See docs/hardening/nginx-ovpn-sync.conf.example.
 services:
   openvpn:
+    environment:
+      # Tunnel fence for the proxy port (see OVPN_ADMIN_FENCE_EXTRA_PORTS in docker-compose.yaml). The proxy shares this container's
+      # network namespace, so without this rule every connected VPN client reaches 8443 through the tunnel; the allow list in the
+      # nginx config is then the only barrier. Set here, so a master that runs the proxy is fenced without knowing the variable.
+      # It replaces a value of the same name from your shell or env file: to fence more ports, add them to this list.
+      OVPN_ADMIN_FENCE_EXTRA_PORTS: "8443"
     ports:
       # the sync door for slaves. The listener is the sync-proxy service below: it shares this container's network namespace,
       # so its port is published here (a service with network_mode cannot publish ports itself).
       - "8443:8443"
+  ovpn-admin:
+    environment:
+      # the self-test of the panel checks the same list as the openvpn service above
+      OVPN_ADMIN_FENCE_EXTRA_PORTS: "8443"
   sync-proxy:
     # nginx 1.30.8, pinned by tag and by the digest of the multi-arch index (resolved with: docker buildx imagetools inspect nginx:1.30-alpine).
     # A bump changes the tag and the digest together.

@@ -12,7 +12,8 @@ package main
 //
 // The checks, in this order (each one independent: a failure never hides another):
 //
-//	admin_fence      iptables -C INPUT -i tun+ -p tcp --dport PANEL_PORT -j DROP (and ip6tables with IPv6 on)
+//	admin_fence      iptables -C INPUT -i tun+ -p tcp --dport PANEL_PORT -j DROP (and ip6tables with IPv6 on); the same rule for every port of
+//	                 OVPN_ADMIN_FENCE_EXTRA_PORTS (empty = none), FAIL naming each port without one
 //	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on), and for every active row of
 //	                 bans.tsv of that family a "-A CHAIN -s SRC -j DROP" rule, compared source by source (FAIL names the missing ones;
 //	                 a rule without a row is the ban engine's business); bans.tsv readable
@@ -105,10 +106,11 @@ const (
 var (
 	selfTestCLI = kingpin.Flag("selftest", "run the self-test (the protections of v0.1.11 and v0.1.12 are in place) and exit: 0 no check failed (WARN is allowed), 1 a check failed, 2 internal error; run it with the environment of the panel").Default("false").Bool()
 	// a string and not a Bool: the contract is "not false", so any other value (empty, true, 1) leaves it on
-	selfTestEnabledFlag  = kingpin.Flag("selftest.enabled", "run the self-test 10 minutes after the start and every 24 hours (Telegram message and error log on a FAIL; on a master also Telegram notices about password hashes below bcrypt cost 12); only the value false switches it off").Default("true").Envar("OVPN_SELFTEST_ENABLED").String()
-	selfTestIptablesBin  = kingpin.Flag("selftest.iptables-bin", "iptables binary of the self-test (the openvpn container's OVPN_IPTABLES_BIN)").Default("iptables").Envar("OVPN_IPTABLES_BIN").String()
-	selfTestIp6tablesBin = kingpin.Flag("selftest.ip6tables-bin", "ip6tables binary of the self-test (the openvpn container's OVPN_IP6TABLES_BIN)").Default("ip6tables").Envar("OVPN_IP6TABLES_BIN").String()
-	selfTestOpenvpnLog   = kingpin.Flag("selftest.openvpn-log", "OpenVPN log read by the self-test (control channel check); empty = openvpn.log in the state directory (--state.dir), else next to --audit.path").Default("").Envar("OVPN_SELFTEST_OPENVPN_LOG").String()
+	selfTestEnabledFlag     = kingpin.Flag("selftest.enabled", "run the self-test 10 minutes after the start and every 24 hours (Telegram message and error log on a FAIL; on a master also Telegram notices about password hashes below bcrypt cost 12); only the value false switches it off").Default("true").Envar("OVPN_SELFTEST_ENABLED").String()
+	selfTestIptablesBin     = kingpin.Flag("selftest.iptables-bin", "iptables binary of the self-test (the openvpn container's OVPN_IPTABLES_BIN)").Default("iptables").Envar("OVPN_IPTABLES_BIN").String()
+	selfTestIp6tablesBin    = kingpin.Flag("selftest.ip6tables-bin", "ip6tables binary of the self-test (the openvpn container's OVPN_IP6TABLES_BIN)").Default("ip6tables").Envar("OVPN_IP6TABLES_BIN").String()
+	selfTestFenceExtraPorts = kingpin.Flag("selftest.fence-extra-ports", "comma separated extra TCP ports that configure.sh fences from the tunnel like the panel port (the openvpn container's OVPN_ADMIN_FENCE_EXTRA_PORTS); admin_fence FAILs for every one without a rule; empty = the panel port only").Default("").Envar("OVPN_ADMIN_FENCE_EXTRA_PORTS").String()
+	selfTestOpenvpnLog      = kingpin.Flag("selftest.openvpn-log", "OpenVPN log read by the self-test (control channel check); empty = openvpn.log in the state directory (--state.dir), else next to --audit.path").Default("").Envar("OVPN_SELFTEST_OPENVPN_LOG").String()
 
 	selfTestControlRe = regexp.MustCompile(`Control Channel: ([A-Za-z0-9._-]+), cipher ([A-Za-z0-9._ -]+?)(?:,|$)`)
 	selfTestIndexRe   = regexp.MustCompile(`^[VRE]$`)
@@ -439,11 +441,78 @@ func (s *selfTest) checkAdminFence() (string, string) {
 		return selfTestFail, fmt.Sprintf("the panel port %q (--listen.port) is not a port number", port)
 	}
 	st, detail := s.fenceOne(*selfTestIptablesBin, port)
-	if !selfTestIPv6() {
-		return st, detail
+	if selfTestIPv6() {
+		st6, d6 := s.fenceOne(*selfTestIp6tablesBin, port)
+		st, detail = mergeFamilies(st, detail, st6, d6)
 	}
-	st6, d6 := s.fenceOne(*selfTestIp6tablesBin, port)
-	return mergeFamilies(st, detail, st6, d6)
+	return s.addExtraFence(st, detail, port)
+}
+
+// fenceExtraOne is fenceOne for a port of OVPN_ADMIN_FENCE_EXTRA_PORTS: the same question, and an answer that names the port.
+func (s *selfTest) fenceExtraOne(bin, port string) (string, string) {
+	state, _, why := s.firewall(bin, "-C", "INPUT", "-i", "tun+", "-p", "tcp", "--dport", port, "-j", "DROP")
+	switch state {
+	case "ok":
+		return selfTestPass, fmt.Sprintf("%s: INPUT drops tcp/%s from tun+", bin, port)
+	case "bad":
+		return selfTestFail, fmt.Sprintf("%s: INPUT has no rule \"-i tun+ -p tcp --dport %s -j DROP\" for the extra port %s (OVPN_ADMIN_FENCE_EXTRA_PORTS): VPN clients can reach tcp/%s through the tunnel", bin, port, port, port)
+	case "missing":
+		return selfTestFail, why
+	}
+	return selfTestWarn, why
+}
+
+// addExtraFence adds the extra ports to the answer for the panel port. With an empty list the answer is returned as it came in. A port
+// without its rule is a FAIL that names it; an answer that is the same as one already given (cannot read the firewall, no binary) is
+// not said twice; a list that configure.sh would refuse is a FAIL that names the value.
+func (s *selfTest) addExtraFence(st, detail, panelPort string) (string, string) {
+	ports, err := parseFenceExtraPorts(*selfTestFenceExtraPorts, panelPort)
+	if err != nil {
+		return selfTestFail, detail + "; OVPN_ADMIN_FENCE_EXTRA_PORTS is not valid: " + err.Error()
+	}
+	for _, p := range ports {
+		est, ed := s.fenceExtraOne(*selfTestIptablesBin, p)
+		if selfTestIPv6() {
+			est6, ed6 := s.fenceExtraOne(*selfTestIp6tablesBin, p)
+			est, ed = mergeFamilies(est, ed, est6, ed6)
+		}
+		st = worstStatus(st, est)
+		if !strings.Contains(detail, ed) {
+			detail += "; " + ed
+		}
+	}
+	return st, detail
+}
+
+var fenceExtraPortRe = regexp.MustCompile(`^[1-9][0-9]{0,4}$`)
+
+// parseFenceExtraPorts reads OVPN_ADMIN_FENCE_EXTRA_PORTS the way fence_extra_parse of setup/configure.sh does (same rules, same
+// refusals): comma separated TCP ports, blanks around an entry ignored; empty list = no extra port. Refused, naming the value: an empty
+// entry, anything but a port number from 1 to 65535 (no sign, no leading zero), the panel port (it has its own rule) and a port named twice.
+func parseFenceExtraPorts(list, panelPort string) ([]string, error) {
+	if strings.TrimSpace(list) == "" {
+		return nil, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(list, ",") {
+		e := strings.Join(strings.Fields(raw), "")
+		if e == "" {
+			return nil, fmt.Errorf("empty entry in %q", list)
+		}
+		if n, _ := strconv.Atoi(e); !fenceExtraPortRe.MatchString(e) || n > 65535 {
+			return nil, fmt.Errorf("entry %q is not a TCP port number from 1 to 65535 (list: %q)", e, list)
+		}
+		if e == strings.TrimSpace(panelPort) {
+			return nil, fmt.Errorf("entry %q is the admin panel port, which has its own fence rule", e)
+		}
+		if seen[e] {
+			return nil, fmt.Errorf("%q is listed more than once (list: %q)", e, list)
+		}
+		seen[e] = true
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 // mergeFamilies joins the IPv4 and the IPv6 answer; two warnings that say the same thing are said once.

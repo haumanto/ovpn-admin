@@ -108,7 +108,7 @@ The top bar has the theme button (Light, Dark, System; kept per browser) and Ref
 
 | Group | Checks |
 |---|---|
-| Firewall | `admin_fence` (tunnel clients cannot reach the panel port), `ban_jail` (every active ban has a DROP rule). Without `CAP_NET_ADMIN` these two report WARN. |
+| Firewall | `admin_fence` (tunnel clients cannot reach the panel port, nor any port listed in `OVPN_ADMIN_FENCE_EXTRA_PORTS`, which `docker-compose.sync-proxy.yaml` sets to 8443; FAIL names a listed port without its rule), `ban_jail` (every active ban has a DROP rule). Without `CAP_NET_ADMIN` these two report WARN. |
 | Certificates | `crl_age`, `cert_expiry` (clients, server, CA: FAIL under 7 days, WARN under 30), `key_modes` (`ca.key`, `server.key`, `index.txt`, `users.db`). |
 | Configuration | `credentials`, `control_channel` (TLS 1.2 or 1.3), `sync`, `versions`, `pki_readable`. |
 | Audit | `audit_chain` (the admin audit trail is intact). |

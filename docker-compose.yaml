@@ -19,6 +19,13 @@ services:
       OVPN_PASSWD_AUTH: "true"
       # IPv4 firewall backend; older Docker hosts set iptables-legacy
       OVPN_IPTABLES_BIN: "${OVPN_IPTABLES_BIN:-iptables}"
+      # Tunnel fence for more ports than the panel's. The panel port 8080 is always fenced: VPN clients cannot reach it through the
+      # tunnel. A listener on another port in this network namespace (the sync proxy on 8443, docker-compose.sync-proxy.yaml) would be
+      # reachable by every connected VPN client, so list its port here: comma separated TCP ports, each gets the same IPv4 and IPv6
+      # DROP rule for traffic that arrives on a tun device. Empty (default) = no extra rule. A bad entry (not a port number, a port
+      # twice, 8080) or a rule that cannot be set stops the container at start. docker-compose.sync-proxy.yaml sets it to 8443.
+      # The ovpn-admin service below gets the same value, so that the self-test (admin_fence) checks the same list.
+      OVPN_ADMIN_FENCE_EXTRA_PORTS: "${OVPN_ADMIN_FENCE_EXTRA_PORTS:-}"
       # connection audit log written by the OpenVPN hooks, read by ovpn-admin through the shared ./audit_master mount. Besides it
       # the tree holds only rehash-failed/, the reports of the login hook (owned by nobody, the user the hooks run as). Everything else, the OpenVPN log, the ban list and history, the
       # ban control queue, the admin audit trail and the ban event log, lives in the root-only ./state_master mount (/var/lib/ovpn-admin).
@@ -164,6 +171,10 @@ services:
       # authentication. A source on the list is trusted: it is never locked and never counted, so with a list set the lock has nothing
       # left to do (only listed sources get that far). Empty = no restriction, and the lock applies to every source.
       OVPN_ADMIN_ALLOW_CIDR: "${OVPN_ADMIN_ALLOW_CIDR:-}"
+      # Must match OVPN_ADMIN_FENCE_EXTRA_PORTS of the openvpn service (the same shell variable feeds both): the self-test reports
+      # a FAIL for every listed port that has no tunnel fence rule. Empty = only the panel port is checked. On compose the check
+      # reports WARN here whatever the list is, because this container has no CAP_NET_ADMIN (it must not get it).
+      OVPN_ADMIN_FENCE_EXTRA_PORTS: "${OVPN_ADMIN_FENCE_EXTRA_PORTS:-}"
       # Days between the Telegram reminders while an account still holds a password hash below bcrypt cost 12 (the panel names this
       # variable in the reminder). 0 never reminds; the first warning, the recovery line and every FAIL are not affected.
       OVPN_SELFTEST_HASH_REMINDER_DAYS: "${OVPN_SELFTEST_HASH_REMINDER_DAYS:-7}"

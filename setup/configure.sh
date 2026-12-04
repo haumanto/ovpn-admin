@@ -97,6 +97,43 @@ if [ "${OVPN_SRV_PORT}" = "${ADMIN_PORT}" ] || [ "${OVPN_SRV_PORT}" = "8989" ]; 
   echo "ERROR: OVPN_SERVER_PORT ${OVPN_SRV_PORT} is the ovpn-admin or OpenVPN management port; the OpenVPN listener needs its own port" >&2
   exit 1
 fi
+# Extra fenced ports (OVPN_ADMIN_FENCE_EXTRA_PORTS): comma separated TCP ports that get the same tunnel fence as the panel port, for a
+# listener that shares this network namespace and must not be reached by VPN clients (the TLS sync proxy on 8443, see
+# docker-compose.sync-proxy.yaml, which sets it). Default empty: no extra rule, an install without the variable starts as before.
+# Validated here, before anything is changed: a bad entry stops the container at startup, it is never skipped. Refused: an entry that is
+# not a port number (1 to 65535, no sign, no leading zero), an empty entry ("8443,,"), a port named twice, and the panel port (it has
+# its own rule above). The result is FENCE_EXTRA_PORTS, one port per element.
+FENCE_EXTRA_PORTS=()
+fence_extra_parse() {
+  local list="$1" rest entry
+  FENCE_EXTRA_PORTS=()
+  [ -n "${list//[[:space:]]/}" ] || return 0
+  rest="${list},"
+  while [ -n "${rest}" ]; do
+    entry="${rest%%,*}"
+    rest="${rest#*,}"
+    entry="${entry//[[:space:]]/}"
+    if [ -z "${entry}" ]; then
+      echo "ERROR: OVPN_ADMIN_FENCE_EXTRA_PORTS has an empty entry in \"${list}\"; give comma separated TCP port numbers from 1 to 65535, or leave it empty" >&2
+      exit 1
+    fi
+    if ! [[ "${entry}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${entry}" -gt 65535 ]; then
+      echo "ERROR: OVPN_ADMIN_FENCE_EXTRA_PORTS entry \"${entry}\" is not a TCP port number from 1 to 65535 (list: \"${list}\")" >&2
+      exit 1
+    fi
+    if [ "${entry}" = "${ADMIN_PORT}" ]; then
+      echo "ERROR: OVPN_ADMIN_FENCE_EXTRA_PORTS entry \"${entry}\" is the admin panel port, which has its own fence rule; list other ports only" >&2
+      exit 1
+    fi
+    if [[ " ${FENCE_EXTRA_PORTS[*]} " == *" ${entry} "* ]]; then
+      echo "ERROR: OVPN_ADMIN_FENCE_EXTRA_PORTS lists \"${entry}\" more than once (list: \"${list}\")" >&2
+      exit 1
+    fi
+    FENCE_EXTRA_PORTS+=("${entry}")
+  done
+}
+fence_extra_parse "${OVPN_ADMIN_FENCE_EXTRA_PORTS:-}"
+
 # transport and family of the listener, from OVPN_PROTO (the openvpn --proto value): the ban jumps cover exactly these
 case "${OVPN_SRV_PROTO}" in
   tcp | tcp4 | tcp6 | tcp-server | tcp4-server | tcp6-server) BAN_PROTOS="tcp" ;;
@@ -345,6 +382,27 @@ admin_fence_ok() {
 }
 admin_fence_add "$IPTABLES_BIN"
 
+# The same rule for every extra port (FENCE_EXTRA_PORTS, from OVPN_ADMIN_FENCE_EXTRA_PORTS, see fence_extra_parse above): a parallel
+# list, the panel rule above is not touched. Same pattern: inserted at position 1 only when it is not there yet (restart safe), a failed
+# insert stops the container (set -e). admin_fence_extra_check is the startup check, called next to admin_fence_ok below.
+admin_fence_extra_add() {
+  local port
+  for port in ${FENCE_EXTRA_PORTS[@]+"${FENCE_EXTRA_PORTS[@]}"}; do
+    "$1" -C INPUT -i "tun+" -p tcp --dport "${port}" -j DROP >/dev/null 2>&1 || "$1" -I INPUT 1 -i "tun+" -p tcp --dport "${port}" -j DROP
+  done
+}
+admin_fence_extra_fail() {
+  echo "ERROR: admin panel fence missing: $1 INPUT has no rule \"-i tun+ -p tcp --dport $2 -j DROP\" for the extra port $2 of OVPN_ADMIN_FENCE_EXTRA_PORTS; VPN clients could reach it. Stopping the container." >&2
+  exit 1
+}
+admin_fence_extra_check() {
+  local port
+  for port in ${FENCE_EXTRA_PORTS[@]+"${FENCE_EXTRA_PORTS[@]}"}; do
+    "$1" -C INPUT -i "tun+" -p tcp --dport "${port}" -j DROP >/dev/null 2>&1 || admin_fence_extra_fail "$1" "${port}"
+  done
+}
+admin_fence_extra_add "$IPTABLES_BIN"
+
 # IPv6 counterpart of the selector above (default ip6tables; ip6tables-legacy together with iptables-legacy)
 IP6TABLES_BIN="${OVPN_IP6TABLES_BIN:-ip6tables}"
 
@@ -355,6 +413,7 @@ if [ -z "${OVPN_SRV_NET6}" ] && [[ "${OVPN_SRV_PROTO}" == *6* ]]; then
     exit 1
   }
   admin_fence_add "$IP6TABLES_BIN"
+  admin_fence_extra_add "$IP6TABLES_BIN"
 fi
 if [ -n "${OVPN_SRV_NET6}" ]; then
   command -v "$IP6TABLES_BIN" >/dev/null 2>&1 || {
@@ -364,6 +423,7 @@ if [ -n "${OVPN_SRV_NET6}" ]; then
   "$IP6TABLES_BIN" -t nat -D POSTROUTING -s "${OVPN_SRV_NET6}" ! -d "${OVPN_SRV_NET6}" -j MASQUERADE || true
   "$IP6TABLES_BIN" -t nat -A POSTROUTING -s "${OVPN_SRV_NET6}" ! -d "${OVPN_SRV_NET6}" -j MASQUERADE
   admin_fence_add "$IP6TABLES_BIN"
+  admin_fence_extra_add "$IP6TABLES_BIN"
 
   if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" != "1" ]; then
     if ! sysctl -w net.ipv6.conf.all.forwarding=1; then
@@ -885,8 +945,10 @@ admin_fence_fail() {
   exit 1
 }
 admin_fence_ok "$IPTABLES_BIN" || admin_fence_fail "$IPTABLES_BIN"
+admin_fence_extra_check "$IPTABLES_BIN"
 if [ "${BAN_IPV6}" = "true" ]; then
   admin_fence_ok "$IP6TABLES_BIN" || admin_fence_fail "$IP6TABLES_BIN"
+  admin_fence_extra_check "$IP6TABLES_BIN"
 else
   # IPv6 off: no IPv6 packet enters the tunnel; still fence it when ip6tables works, never fail on it. When it does not work
   # the container still starts (same verdict as before), but the operator is told so: one line, which says why.
@@ -898,7 +960,13 @@ else
     fi
     echo "NOTICE: IPv6 firewall rules are NOT enforced: $IP6TABLES_BIN cannot be used (${ip6_skip_why}), so the IPv6 admin panel fence was skipped. IPv6 is off for this container (OVPN_PROTO=${OVPN_SRV_PROTO}, OVPN_SERVER_NET6=<empty>), so no IPv6 traffic enters the tunnel; the container starts without IPv6 rules." >&2
   fi
+  # the extra ports follow the panel rule: fenced when ip6tables works, never a reason to stop (the NOTICE above says it was skipped)
+  admin_fence_extra_add "$IP6TABLES_BIN" >/dev/null 2>&1 || true
 fi
 echo "admin panel fence: verified, tcp/${ADMIN_PORT} from tun+ is dropped"
+if [ "${#FENCE_EXTRA_PORTS[@]}" -gt 0 ]; then
+  fence_extra_listing="$(printf 'tcp/%s ' "${FENCE_EXTRA_PORTS[@]}")"
+  echo "admin panel fence: extra ports verified (OVPN_ADMIN_FENCE_EXTRA_PORTS), ${fence_extra_listing% } from tun+ is dropped"
+fi
 
 exec openvpn "${OPENVPN_ARGS[@]}"
