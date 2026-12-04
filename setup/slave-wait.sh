@@ -15,11 +15,16 @@
 # before the loop: base64 and tr get it on a pipe (stdin), not as an argument. The request goes over plain HTTP to 127.0.0.1, the namespace
 # the panel shares with this container, exactly as before; no TLS, no flag, no second path.
 #
-# The release condition is the one of 8104cff and does not change: the answer is not empty and is not "unknown". Everything else is a
+# The release condition is exact: the answer is a 2xx whose body is a time in the panel's own format, YYYY-MM-DD HH:MM:SS (main.go
+# stringDateFormat "2006-01-02 15:04:05"), and nothing else. Why: the panel writes one of two things, that time or "unknown", so anything
+# else is not an answer of the panel (an HTML page, a word, another time format: whatever else listens on the port, or a proxy in front
+# of it) and must not satisfy a slave. 8104cff released on "not empty and not unknown"; that let those through. A chunked answer (a
+# Transfer-Encoding header that contains "chunked") is refused as well: its body is the chunk framing ("7\nunknown\n0"), the wait does
+# not de-chunk, and a panel that answers chunked is not one that answers like this one. No body is read for it. Everything else is a
 # reason to poll again, and the reason decides how long to sleep and whether to say something:
 #
-#   notready      the panel does not answer yet (connection refused), answers nothing, answers something that is not HTTP, or says "unknown":
-#                 poll every 5 s. This is the ordinary start of a healthy slave (QA measured 20 s) and it costs the panel nothing.
+#   notready      the panel does not answer yet (connection refused), answers nothing, answers something that is not HTTP, says "unknown",
+#                 answers chunked, or answers anything that is not the time above: poll every 5 s. This is the ordinary start of a healthy slave (QA measured 20 s) and it costs the panel nothing.
 #   unauthorized  HTTP 401: the openvpn service's BASIC_USERNAME/BASIC_PASSWORD are not the panel's. Not "not ready yet": every poll is one
 #                 more failed login, and the panel (authguard.go) locks the source address when the --auth.max-failures-th (default 5)
 #                 failure falls into --auth.fail-window (default 15 m), for 15 min, then 1 h, 4 h, 24 h for repeats within 24 h. The lock is
@@ -55,7 +60,7 @@ slave_wait_sleep() {
 # close. The function body is a subshell (a fork of this shell, not an exec: same argument vector as the script, not the login), so the
 # descriptor is closed and SIGPIPE is ignored for this one poll only.
 slave_wait_get() (
-  local port="$1" basic="$2" fd line status="" clen="" body="" n=0 rc deadline left
+  local port="$1" basic="$2" fd line status="" clen="" chunked="" body="" n=0 rc deadline left
   trap '' PIPE
   deadline=$((SECONDS + SLAVE_WAIT_POLL_TIMEOUT))
   if ! { exec {fd}<>"/dev/tcp/127.0.0.1/${port}"; } 2>/dev/null; then
@@ -100,7 +105,15 @@ slave_wait_get() (
     if [[ "${line}" =~ ^content-length:[\ $'\t']*([0-9]+)[\ $'\t']*$ ]]; then
       clen="${BASH_REMATCH[1]}"
     fi
+    if [[ "${line}" =~ ^transfer-encoding:.*chunked ]]; then
+      chunked=1
+    fi
   done
+  # a chunked answer is never trusted and never read: the status stands, there is no body (the wait does not de-chunk)
+  if [ -n "${chunked}" ]; then
+    echo "${status}"
+    exit 0
+  fi
   # a body only counts for a 2xx answer, as it did for wget; at most 4 KiB of it
   if [[ "${status}" != 2* ]]; then
     echo "${status}"
@@ -136,10 +149,12 @@ slave_wait_get() (
 )
 
 # slave_wait_classify OUT STATUS: one word for what one poll saw. OUT is the body of a 2xx answer (empty for anything else), STATUS the HTTP
-# status code (0 for no answer). The release condition looks at OUT only, as before.
+# status code (0 for no answer). The release condition looks at OUT only: it must be exactly a time in the panel's format. The anchors of
+# the pattern are the ends of the whole string, so a second line, a trailing word or another shape (2026-12-04T11:38:04Z) is not a match.
+# "unknown" and the empty string are not a match either, so they fall through to the status like any other non-answer.
 slave_wait_classify() {
   local out="$1" status="$2"
-  if [ -n "${out}" ] && [ "${out}" != "unknown" ]; then
+  if [[ "${out}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ ]]; then
     echo ready
     return 0
   fi

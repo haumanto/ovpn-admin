@@ -19,7 +19,10 @@ package main
 //     guard (a current user's block going from non-empty to empty without a request is refused), same refusal when the
 //     manifest on disk cannot be read. Nothing here bypasses a guard; a refused retry stays pending and says so.
 //   - A permanent failure is never silent: the first retries are logged, then every tenth one says how long the manifest
-//     has been missing and that no slave can sync meanwhile. The loop does not give up, because giving up is the defect.
+//     has been missing and what that means: nothing new is published meanwhile, and a slave that syncs now imports the last
+//     manifest this master published (when it never published one, nothing is authorised). The master keeps serving its
+//     archives while a publish is pending, so the line must not claim that no slave can sync. The loop does not give up,
+//     because giving up is the defect.
 //   - Nothing is published on a timer when nothing failed. A steady master writes nothing here, and publishPolicyManifest
 //     itself returns the serial in force without a write when nothing but the serial would change.
 //
@@ -122,7 +125,7 @@ func (k *manifestKeeper) retryUntilPublished() bool {
 		if _, err := k.publish(); err != nil {
 			if retries <= 3 || retries%10 == 0 {
 				since := time.Unix(0, k.pendingSince.Load())
-				log.Errorf("policy manifest still not published after %d retries over %s: %v; no slave can sync from this master until it is",
+				log.Errorf("policy manifest still not published after %d retries over %s: %v; nothing new is published until it is, and a slave that syncs now imports the last manifest this master published (if it never published one, nothing is authorised)",
 					retries, time.Since(since).Round(time.Second), err)
 			}
 			if delay *= 2; delay > k.max {

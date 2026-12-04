@@ -229,6 +229,16 @@ done
 
 [[ -d "$PROJECT_DIR" ]] || die "project dir does not exist: $PROJECT_DIR"
 PROJECT_DIR=$(realpath "$PROJECT_DIR")
+
+# A master that runs the TLS sync proxy is started from two compose files (docker-compose.yaml plus docker-compose.sync-proxy.yaml), and
+# this script names one. Recreating openvpn from the base file alone drops the 8443 publish and OVPN_ADMIN_FENCE_EXTRA_PORTS=8443 and leaves
+# the panel and the proxy in the old network namespace with only lo: the slave is refused and the panel's self-test still says PASS.
+# A multi-file upgrade is not in this version, so the script refuses before it runs any compose command, stops or recreates anything,
+# or writes a backup.
+SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
+if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" && ( -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ) ]]; then
+  die "found $PROJECT_DIR/$SYNC_PROXY_FILE: this master runs the sync proxy, which needs both compose files, and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+fi
 [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$PROJECT_DIR/backups"
 BACKUP_DIR=$(realpath -m "$BACKUP_DIR")
 
