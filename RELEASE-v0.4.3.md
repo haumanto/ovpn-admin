@@ -1,6 +1,6 @@
 # ovpn-admin v0.4.3 release notes
 
-**Status: not yet published.** This file is written ahead of the tag; the publishing step names the tag.
+**Status: released as `v0.4.3`.** Publishing a release does not upgrade any server; the upgrade step below is yours to run.
 
 **This release makes a fresh slave work, and it makes an old host able to upgrade.** Until now a slave container started from the shipped files waited forever for its first sync and could not be made to work by editing the compose file. It now starts and serves clients. Separately, an upgrade run on an older Docker host rebuilt the `openvpn` image on an Alpine version that host's kernel refuses, so the container died on start with no useful message; the upgrade script now keeps the pin that was chosen for that host.
 
