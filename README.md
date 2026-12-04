@@ -26,7 +26,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 - Telegram messages for bans, three anomaly alerts, self-test failures and certificate expiry.
 
 **Operations**
-- Master/slave: a read-only slave syncs certificates and CCD from the master over TLS, through the master's sync proxy. A fresh master and a fresh slave work together and the slave starts in about 20 seconds; the two-host path is not measured (see [Slave mode](#slave-mode)).
+- Master/slave: a read-only slave syncs certificates and CCD from the master over TLS, through the master's sync proxy. A fresh slave started once the master already answers leaves its first-sync wait in about 20 seconds; started together with the master, it waits 600 s by default; the two-host path is not measured (see [Slave mode](#slave-mode)).
 - Static IPv4 and IPv6 addresses and routes per user (CCD), an IPv6 pool, and an automatic/fixed split of the address range.
 - Light, Dark and System themes. Cards on phones, a table on larger screens.
 
@@ -70,7 +70,15 @@ Full tunnel is off. [templates/client.conf.tpl](templates/client.conf.tpl) has `
 
 ### Slave mode
 
-A slave is a read-only replica: it copies the PKI and the CCD files from a master and serves VPN clients with them. A fresh master and a fresh slave now work together. A fresh slave leaves its wait for the first sync in **about 20 seconds** and serves clients. A new master publishes its policy manifest by itself, after each user is created, and retries a failed publish, so the master does not need a restart before the first sync.
+A slave is a read-only replica: it copies the PKI and the CCD files from a master and serves VPN clients with them. A fresh master and a fresh slave now work together, if you start the slave **after the master answers**. A new master publishes its policy manifest by itself, after each user is created, and retries a failed publish, so the master does not need a restart before the first sync.
+
+**Start the slave after the master answers.** On the master's host, run `curl -fsS http://127.0.0.1:8080/ping`. It prints `pong` when the master's panel is serving (the sync proxy must be up too: `docker compose -p openvpn-master ps`). Then start the slave. A fresh slave started against a master that is already serving leaves its wait for the first sync in **about 20 seconds** (measured 20 to 25 s) and serves clients.
+
+**If you start them together, the slave waits 600 s.** `./start-with-slave.sh` does that: it runs the master's `up -d` and then the slave's, with no pause.
+
+- The slave's first sync reaches the proxy before the master's panel listens, so the proxy answers `502`.
+- The slave then waits one full `--master.sync-frequency` (environment variable `OVPN_MASTER_SYNC_FREQUENCY`, in seconds, 600 by default) before it tries again. Measured twice in that order: 601.53 s and 602.61 s. In that time the `openvpn` log shows only `Waiting for initial sync data from master`.
+- To shorten it on purpose, add `OVPN_MASTER_SYNC_FREQUENCY` to the `environment` block of the slave's `ovpn-admin` service in [docker-compose-slave.yaml](docker-compose-slave.yaml), which does not set it. It also sets how often the slave syncs afterwards.
 
 **What is measured.** One Docker host: a master with the sync proxy in its network namespace, and a slave on the master's network. **The two-host path has not been measured**: a slave on another machine that reaches the master across a network, with a real certificate. This section does not claim that a remote deployment works. Try it on a test pair before you rely on it.
 
@@ -84,7 +92,7 @@ Three rules make the proxy safe. Each one, when broken, hands out every client k
 
 1. **TLS only.** Every listener has `ssl`. A listener without it that proxies to the panel would serve the archive over plain HTTP.
 2. **Only the two sync paths.** `/api/data/certs/download` and `/api/data/ccd/download`; everything else answers 404.
-3. **The upstream is loopback inside the master's network namespace.** The proxy runs with `network_mode: service:openvpn` and proxies to `127.0.0.1:8080`, so the panel sees a loopback caller. A proxy on the host or in its own network is a non-loopback caller and gets `426`.
+3. **The upstream is loopback inside the master's network namespace.** The proxy runs with `network_mode: service:openvpn` and proxies to `127.0.0.1:8080`, so the panel sees a loopback caller. A proxy on the host or in its own network is a non-loopback caller and gets `426`. The proxy joins the network namespace of the `openvpn` container that is running: when `openvpn` is recreated, the proxy and the panel must be recreated with it (see [Known limits](#known-limits)).
 
 Also list each slave's address with `allow` and keep `deny all`. `docker-compose.sync-proxy.yaml` closes port 8443 to tunnel clients (`admin_fence` checks it).
 
@@ -92,9 +100,15 @@ Also list each slave's address with `allow` and keep `deny all`. `docker-compose
 
 - **`OVPN_MASTER_HOST` is required.** Set it to `https://<name in the master's certificate>:8443`. A slave without it refuses to start: compose stops with `required variable OVPN_MASTER_HOST is missing a value`, naming the variable. Set `OVPN_MASTER_TOKEN`, `OVPN_MASTER_USER` and `OVPN_MASTER_PASSWORD` too.
 - **Both slave images must come from the same release.** A panel older than the `openvpn` image has no `api/sync/last/applied`. The wait names that in the container log and keeps waiting; it does not fix it. Rebuild both: `docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --build`.
-- **The wait logs in to the slave's own panel.** `BASIC_USERNAME` and `BASIC_PASSWORD` of the `openvpn` service must be the ones of the `ovpn-admin` service. The login is not in the arguments of any process, in the environment, or on disk. A wrong login is named in the container log; it can lock the address, so the wait slows down instead of retrying.
+- **The wait logs in to the slave's own panel.** `BASIC_USERNAME` and `BASIC_PASSWORD` of the `openvpn` service must be the ones of the `ovpn-admin` service. The wait itself runs no program with the login in its arguments or its environment (the programs it runs are `base64`, `tr` and `sleep`), and it writes the login to no file. Two things outside the wait do hold it:
+  - the slave panel's own process has `BASIC_PASSWORD` in its environment, because compose passes it (only root can read that);
+  - the first `configure.sh` receives Docker's environment before it re-executes itself.
+
+  A wrong login is named in the container log; it can lock the address, so the wait slows down instead of retrying.
 
 **In the master's audit trail,** the source of every sync through the proxy is the proxy's own address, `127.0.0.1`. The address the proxy saw reaches the login lock and the alerts. For a served archive it is also written in the record's detail, as `(forwarded for <address>)`: read that to tell a listed slave from anyone else.
+
+The detail repeats the address the caller claims in `X-Forwarded-For` whenever the panel trusts a proxy, so it is only as trustworthy as the caller being that proxy: a process that reaches the panel directly, inside the master's network namespace, can put any address there. The `source` field is the TCP peer and is never a claim.
 
 ### No IPv6 on the Docker host
 
@@ -231,6 +245,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 ## Upgrading
 
 - Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up `easyrsa_master/`, `ccd_master/` and `audit_master/` first, but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
+- On a master that runs the sync proxy, do not use `scripts/upgrade.sh`: it recreates `openvpn` without the proxy. Upgrade by hand and recreate `openvpn`, `ovpn-admin` and `sync-proxy` together ([Known limits](#known-limits)).
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
@@ -241,7 +256,12 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 - **One panel per state directory.** Sessions, the login lock and alert state are local to the panel. A slave is a separate read-only replica, not a second master.
 - **No TLS in the panel.** Terminate TLS in a reverse proxy.
 - **`--storage.backend=kubernetes.secrets` is experimental** and not supported (the Helm chart is gone, see [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md)). It cannot be combined with `--auth.password`: the panel exits at start. Master/slave sync is not supported with it.
-- **Slave mode: the two-host path is not measured.** A fresh master and a fresh slave work together on one host, with the sync proxy in the master's network namespace; a slave on another machine has not been tried ([Slave mode](#slave-mode)). The master must run the sync proxy, and the slave needs `OVPN_MASTER_HOST`. A slave also lags the master by `--master.sync-frequency` (600 s by default).
+- **Slave mode: the two-host path is not measured.** A fresh master and a fresh slave work together on one host, with the sync proxy in the master's network namespace; a slave on another machine has not been tried ([Slave mode](#slave-mode)). The master must run the sync proxy, and the slave needs `OVPN_MASTER_HOST`. A slave also lags the master by `--master.sync-frequency` (600 s by default), and a slave started together with its master waits one full period for its first sync ([Slave mode](#slave-mode)).
+- **Recreating `openvpn` alone strands the panel and the sync proxy.**
+  - **What you see:** every container is Up, the slave is refused at the proxy and cannot sync, and the panel's `--selftest` still says PASS. Nothing in the output names the cause.
+  - **Why:** the panel (`ovpn-admin`) and the sync proxy (`sync-proxy`) run in the network namespace of `openvpn` (`network_mode: service:openvpn`). A new `openvpn` container gets a new namespace; the other two keep running in the old one, which has only `lo`.
+  - **What to do:** after you recreate `openvpn`, recreate `ovpn-admin` **and** `sync-proxy` as well, with both `-f` files, or recreate the whole stack. A panel from the old namespace does not notice.
+  - **The upgrade script:** `scripts/upgrade.sh` recreates `openvpn` and `ovpn-admin` and never the proxy. Do not use it on a master that runs the sync proxy; upgrade that master by hand.
 - **No 32-bit builds.** Images and release binaries are `amd64` and `arm64` only.
 - **Retention of `audit.tsv` is manual.** Nothing rotates the connection log; rotate it yourself ([docs/hardening/README.md](docs/hardening/README.md)). `openvpn.log` and `fail2ban.log` are rotated in the container.
 - **A user without an access list is unrestricted** inside the tunnel ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)).
