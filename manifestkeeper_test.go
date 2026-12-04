@@ -95,6 +95,28 @@ func collectLogs(t *testing.T) *logCollector {
 	return c
 }
 
+// assertKeeperLineIsTrue checks the periodic "still not published" line: it says the change is not published and that a
+// sync now will not bring it, and it carries none of the sentences QA measured to be false.
+func assertKeeperLineIsTrue(t *testing.T, logs *logCollector) {
+	t.Helper()
+	if !logs.has("nothing new is published until it is, so a sync now will not bring the change") {
+		t.Errorf("the log does not say that the change is not published and a sync now will not bring it: %v", logs.dump())
+	}
+	if !logs.has("a slave only gets what this master already serves, and an import that is refused leaves the slave as it was") {
+		t.Errorf("the log does not say what a slave gets meanwhile: %v", logs.dump())
+	}
+	for _, bad := range []string{
+		"imports the last manifest", // fresh slave imports were refused whole (QA, F-G)
+		"no slave can sync",         // the master still serves its archives
+		"nothing is authorised",     // true in one state only
+		"never published one",       // same
+	} {
+		if logs.has(bad) {
+			t.Errorf("the log says %q, which is not true in every state it is logged in: %v", bad, logs.dump())
+		}
+	}
+}
+
 // The timer path: a master with no index at start publishes by itself once the index exists, with nobody creating a user.
 func TestManifestKeeperPublishesWhenTheIndexAppears(t *testing.T) {
 	_, pki, ccd := manifestMaster(t)
@@ -115,6 +137,9 @@ func TestManifestKeeperPublishesWhenTheIndexAppears(t *testing.T) {
 		t.Errorf("the failure at start is not logged: %v", logs.dump())
 	}
 	time.Sleep(60 * time.Millisecond) // a few retries that fail
+	// no manifest was ever published here: the line must be true in this state too
+	waitUntilManifest(t, "the retry line", 5*time.Second, func() bool { return logs.has("policy manifest still not published after") })
+	assertKeeperLineIsTrue(t, logs)
 	if _, err := os.Stat(filepath.Join(ccd, aclManifestName)); err == nil {
 		t.Fatal("a manifest was written without an index")
 	}
@@ -225,14 +250,11 @@ func TestPolicyDropGuardStillRefusesOnCreateAndOnRetry(t *testing.T) {
 	waitUntilManifest(t, "a retry to be refused and logged", 5*time.Second, func() bool {
 		return logs.has("policy manifest still not published after 3 retries") && logs.has("nothing new is published")
 	})
-	// F-G (QA, report of t_58d6ecef): the line must be true in both states. While the keeper is pending a master with an older manifest on
-	// disk still serves its archives, so "no slave can sync" is false exactly when the operator needs the line to be right.
-	if logs.has("no slave can sync") {
-		t.Errorf("the log says no slave can sync, which is false while an older manifest is served: %v", logs.dump())
-	}
-	if !logs.has("a slave that syncs now imports the last manifest this master published") || !logs.has("never published one, nothing is authorised") {
-		t.Errorf("the log does not say what a slave gets meanwhile: %v", logs.dump())
-	}
+	// F-G (QA, report of t_b737323f): the line must be true with and without an older manifest on disk. It says that
+	// this change is not published and that a sync now will not bring it. It must not say that a slave imports the last
+	// manifest (QA ran fresh slave imports in that state, both were refused whole), nor that no slave can sync (the
+	// master still serves its archives; the slave fetches them and is then refused).
+	assertKeeperLineIsTrue(t, logs)
 	if !logs.has("would go from non-empty to empty and no request asked for it") {
 		t.Errorf("the refusal is not in the log: %v", logs.dump())
 	}
