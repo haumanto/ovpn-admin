@@ -32,7 +32,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 ## Quick start
 
-You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: see [No IPv6 on the Docker host](#no-ipv6-on-the-docker-host)).
+You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: that is a separate setup, see [No IPv6 on the Docker host](#no-ipv6-on-the-docker-host) under Other setups).
 
 ```bash
 git clone https://github.com/haumanto/ovpn-admin.git
@@ -92,7 +92,9 @@ The panel is a single page with two tabs. Everything an operator does is a butto
 | **Users** | Name, status, last login and address, certificate expiry with days left, active sessions. A server certificate card with days left. | Search, hide revoked and expired users, Add user, Download config, Renew, Disconnect, Edit routes (static address, routes, access list), Set password, Revoke, Unrevoke, Rotate, Delete, History. |
 | **Banned IPs** | Address, reason, attempts, banned since, expiry or **Permanent**. | Ban IP and Unban (master only). |
 
-The top bar has the theme button (Light, Dark, System; kept per browser) and Refresh. In TOTP mode it also has Log out and a new-authenticator button. A slave shows a **Read-only replica** banner and hides the buttons that change data. Up to 768 px wide each user is a card and dialogs are sheets; above that the users are a table. Alerts and the self-test have no tab: they arrive on Telegram and through `/api/alerts` and `/api/selftest`.
+The panel is mobile-first. Up to 768 px wide each user is a **card** with its actions; from 769 px up the users are a **table**. Dialogs are **sheets** on phones and centred dialogs on desktop.
+
+The top bar has the theme button (Light, Dark, System; kept per browser) and Refresh. In TOTP mode it also has Log out and a new-authenticator button. A slave shows a **Read-only replica** banner and hides the buttons that change data. Alerts and the self-test have no tab: they arrive on Telegram and through `/api/alerts` and `/api/selftest`.
 
 ## Health and observability
 
@@ -215,6 +217,12 @@ go test -count=1 -timeout 30m ./...           # needs bash, sqlite3, python3 and
 ```
 
 Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
+
+**Keeping the images patched.**
+
+- [COMPONENTS.md](COMPONENTS.md) lists every component in both images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages) and where each comes from.
+- [`security-scan.yaml`](.github/workflows/security-scan.yaml) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, and on pushes to master, tags and pull requests.
+- [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, `frontend/` npm packages, Docker base images and GitHub Actions. It does not see Alpine packages: bump those by hand.
 
 ## License
 
