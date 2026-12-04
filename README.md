@@ -32,7 +32,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 ## Quick start
 
-You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: see the last note in the list below).
+You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: see [No IPv6 on the Docker host](#no-ipv6-on-the-docker-host)).
 
 ```bash
 git clone https://github.com/haumanto/ovpn-admin.git
@@ -55,10 +55,33 @@ Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No user
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
 - **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file.
-- **Full tunnel** is off. [templates/client.conf.tpl](templates/client.conf.tpl) has `redirect-gateway def1` commented out (line 13; line 15 adds IPv6). Copy it, uncomment the line, mount it into the `ovpn-admin` container and set `OVPN_TEMPLATES_CC_PATH` (`--templates.clientconfig-path`). Compose passes neither.
-- **Slave.** Needs edits before it works. Set `OVPN_MASTER_TOKEN` (`openssl rand -hex 32`) on the master; without it the master serves no sync archive. [docker-compose-slave.yaml](docker-compose-slave.yaml) also needs `OVPN_MASTER_USER` and `OVPN_MASTER_PASSWORD` (the master's panel login). Its `command` sets `--master.host=http://172.20.0.1:8080`, but the master publishes the panel on `127.0.0.1` only and answers `426` to plain HTTP from another address. Change `--master.host` there to the master's `https://` address behind a TLS proxy; a flag on the command line beats `OVPN_MASTER_HOST`.
-- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the normal result is PASS plus WARN for `admin_fence` and `ban_jail`: the panel container has no `CAP_NET_ADMIN`. Do not add it to the web-facing container to clear them.
-- **No IPv6 on the Docker host.** In `docker-compose.yaml` remove `enable_ipv6: true` and the `fd00:172:20::/64` subnet under `networks`, remove the `sysctls` block of `openvpn`, remove `OVPN_SERVER_NET6` (`openvpn`) and `OVPN_NETWORK_IPV6` (`ovpn-admin`), and set `OVPN_PROTO` to `tcp`. `docker-compose-slave.yaml` has the same lines, plus `--ovpn.network.ipv6` in its `command`.
+- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the normal result is PASS with WARN lines; `admin_fence` and `ban_jail` always WARN on compose, because the panel container has no `CAP_NET_ADMIN`. Do not add it to the web-facing container to clear them.
+
+## Other setups
+
+### Full tunnel
+
+Full tunnel is off. [templates/client.conf.tpl](templates/client.conf.tpl) has `redirect-gateway def1` commented out (line 13; line 15 adds IPv6). Compose passes neither the template mount nor the variable below, so you add both.
+
+1. Copy the template.
+2. Uncomment the `redirect-gateway` line.
+3. Mount the copy into the `ovpn-admin` container.
+4. Set `OVPN_TEMPLATES_CC_PATH` (`--templates.clientconfig-path`) on the `ovpn-admin` service.
+
+### Slave mode
+
+**Slave mode does not start as shipped in v0.4.2.** A fresh slave waits forever for its first sync and cannot be made to work by editing [the compose file](docker-compose-slave.yaml). Do not deploy it until that is fixed.
+
+### No IPv6 on the Docker host
+
+The example network has IPv6 enabled. In `docker-compose.yaml`:
+
+1. Under `networks`, remove `enable_ipv6: true`.
+2. Under `networks`, remove the `fd00:172:20::/64` subnet.
+3. Remove the `sysctls` block of `openvpn`.
+4. Remove `OVPN_SERVER_NET6` from `openvpn`.
+5. Remove `OVPN_NETWORK_IPV6` from `ovpn-admin`.
+6. Set `OVPN_PROTO` to `tcp`.
 
 ## The panel
 
@@ -127,7 +150,19 @@ Step-by-step guide with an nginx config and fail2ban jails: [docs/hardening/READ
 
 ## Configuration
 
-Every flag except `--selftest` has an environment variable, but the shipped compose passes the panel only the 29 variables of the `ovpn-admin` service's `environment` block. To set any other one (`OVPN_SELFTEST_ENABLED`, `OVPN_NOTIFY_CERT_DAYS`, `OVPN_CERT_DAYS`, `OVPN_ADMIN_AUTH_MODE`, `OVPN_ROLE`, `OVPN_MASTER_HOST` and `OVPN_LISTEN_*` among them), add it to that block, unless you run the binary directly. `ovpn-admin --help-long` prints the full list for the running version (in Docker: `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --help-long`). The ones an operator usually sets:
+Every flag except `--selftest` has an environment variable, but the shipped compose passes the panel only the 29 variables of the `ovpn-admin` service's `environment` block.
+
+To set any other one, add it to that block, unless you run the binary directly. These seven are not in the block:
+
+- `OVPN_SELFTEST_ENABLED`
+- `OVPN_NOTIFY_CERT_DAYS`
+- `OVPN_CERT_DAYS`
+- `OVPN_ADMIN_AUTH_MODE`
+- `OVPN_ROLE`
+- `OVPN_MASTER_HOST`
+- `OVPN_LISTEN_*`
+
+`ovpn-admin --help-long` prints the full list for the running version. In Docker: `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --help-long`. The ones an operator usually sets:
 
 | Flag | Environment | Default | Purpose |
 |---|---|---|---|
@@ -143,7 +178,14 @@ Every flag except `--selftest` has an environment variable, but the shipped comp
 | `--cert.days` | `OVPN_CERT_DAYS` | `825` | Validity of certificates the panel issues (1 to 3650). |
 | `--listen.host`, `--listen.port` | `OVPN_LISTEN_HOST`, `OVPN_LISTEN_PORT` | all interfaces, `8080` | Panel listener. |
 
-The `openvpn` container reads its own variables (set in [docker-compose.yaml](docker-compose.yaml), which comments all but `OVPN_SERVER_NET`, `OVPN_SERVER_MASK` and `OVPN_PASSWD_AUTH`): `OVPN_SERVER_NET` and `OVPN_SERVER_MASK` (the IPv4 pool; must match the panel's `OVPN_NETWORK`), `OVPN_SERVER_NET6`, `OVPN_PROTO`, `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password), `OVPN_POOL_RANGE`, and the ban engine settings `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP`. Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
+The `openvpn` container reads its own variables, set in [docker-compose.yaml](docker-compose.yaml):
+
+- **IPv4 pool:** `OVPN_SERVER_NET` and `OVPN_SERVER_MASK` (must match the panel's `OVPN_NETWORK`), and `OVPN_POOL_RANGE`.
+- **IPv6 pool:** `OVPN_SERVER_NET6`.
+- **Protocol and password auth:** `OVPN_PROTO`, and `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password).
+- **Ban engine:** `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP`.
+
+Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 ## Upgrading
 
@@ -156,7 +198,7 @@ The `openvpn` container reads its own variables (set in [docker-compose.yaml](do
 - **One panel per state directory.** Sessions, the login lock and alert state are local to the panel. A slave is a separate read-only replica, not a second master.
 - **No TLS in the panel.** Terminate TLS in a reverse proxy.
 - **`--storage.backend=kubernetes.secrets` is experimental** and not supported (the Helm chart is gone, see [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md)). It cannot be combined with `--auth.password`: the panel exits at start. Master/slave sync is not supported with it.
-- **Slave mode is untested end to end** in the release notes ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)). A slave also lags the master by `--master.sync-frequency` (600 s by default).
+- **Slave mode does not start** as shipped in v0.4.2: a fresh slave waits forever for its first sync. The release notes call it untested end to end ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)). A slave also lags the master by `--master.sync-frequency` (600 s by default).
 - **No 32-bit builds.** Images and release binaries are `amd64` and `arm64` only.
 - **Retention of `audit.tsv` is manual.** Nothing rotates the connection log; rotate it yourself ([docs/hardening/README.md](docs/hardening/README.md)). `openvpn.log` and `fail2ban.log` are rotated in the container.
 - **A user without an access list is unrestricted** inside the tunnel ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)).
