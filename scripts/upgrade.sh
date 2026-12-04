@@ -8,6 +8,11 @@
 # wait until its management interface answers, only then ovpn-admin, then wait for /ping. It never
 # runs "down", never touches volumes, never deletes anything and never rolls back by itself: on a
 # failure it prints the rollback steps.
+#
+# Environment (optional): ALPINE_VERSION pins the Alpine base of the openvpn image (Dockerfile.openvpn ARG ALPINE_VERSION, default 3.24).
+# A host with an old libseccomp (CentOS 7, libseccomp 2.3.1) needs ALPINE_VERSION=3.23: see README.md, Configuration. Set, it is passed as
+# --build-arg to the build below and printed in the plan; unset or empty, the build command has no argument and is the same as in every
+# earlier release. Under sudo pass it on the command line (sudo ALPINE_VERSION=3.23 ...), because sudo usually drops exported variables.
 set -euo pipefail
 
 PROG=$(basename "$0")
@@ -26,6 +31,9 @@ PREVIOUS_REF=""
 DRY_RUN=0
 ASSUME_YES=0
 BACKUP_ONLY=0
+# optional pin of the Alpine base of the openvpn image, read from the environment the way OVPN_POOL_RANGE is (there is no flag for it);
+# empty = no build argument
+ALPINE_PIN="${ALPINE_VERSION:-}"
 
 # bind-mount sources (relative to the project dir) that are backed up; detected from the compose file
 SOURCES=()
@@ -71,6 +79,12 @@ Options:
   --dry-run               print the plan and every command, change nothing (no archive is written)
   --yes                   do not ask for confirmation
   -h, --help              this text
+
+Environment:
+  ALPINE_VERSION          optional; the Alpine base of the openvpn image, passed to the build as
+                          --build-arg ALPINE_VERSION=<value>. Needed on a host with an old libseccomp
+                          (for example CentOS 7): ALPINE_VERSION=3.23. Unset or empty: the image default
+                          (Alpine 3.24) and no build argument. Ignored when the compose file pulls images.
 EOF
 }
 
@@ -88,6 +102,11 @@ run() {
 
 compose() {
   "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
+}
+
+# the build argument of the Alpine pin as printed in a command line: " --build-arg ALPINE_VERSION=3.23", or nothing when no pin is set
+pin_text() {
+  [[ -z "$ALPINE_PIN" ]] || printf ' --build-arg ALPINE_VERSION=%s' "$ALPINE_PIN"
 }
 
 # V1 (docker-compose) lists stopped containers in "ps" by default and only got "ps -a" later; V2 needs -a
@@ -147,7 +166,11 @@ EOF
   git checkout ${prev}
   # 4. start the previous version
 EOF
-  if [[ $HAS_BUILD -eq 1 ]]; then
+  if [[ $HAS_BUILD -eq 1 && -n "$ALPINE_PIN" ]]; then
+    # "up -d --build" would build on the default Alpine and undo the pin: build with it first, then start without --build
+    printf '  %s -p %s -f %s build%s\n  %s -p %s -f %s up -d\n' \
+      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$(pin_text)" "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" >&2
+  elif [[ $HAS_BUILD -eq 1 ]]; then
     printf '  %s -p %s -f %s up -d --build\n' "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" >&2
   else
     printf '  %s -p %s -f %s pull\n  %s -p %s -f %s up -d\n' \
@@ -421,9 +444,10 @@ print_plan() {
     log "stop after the backup (--backup-only)"
   else
     if [[ $HAS_BUILD -eq 1 ]]; then
-      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE build --pull"
+      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE build --pull$(pin_text)"
     else
       log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE pull"
+      [[ -z "$ALPINE_PIN" ]] || warn "ALPINE_VERSION=$ALPINE_PIN is set but the compose file pulls registry images: nothing is built and the pin has no effect"
     fi
     log "start:         $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-deps openvpn"
     log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
@@ -487,7 +511,10 @@ upgrade() {
   log ""
   log "== Upgrade"
   if [[ $HAS_BUILD -eq 1 ]]; then
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build --pull
+    local -a pin=()
+    [[ -z "$ALPINE_PIN" ]] || pin=(--build-arg "ALPINE_VERSION=${ALPINE_PIN}")
+    # the +"${arr[@]}" form keeps an empty array safe under set -u on Bash < 4.4: no pin = the same command as before
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build --pull ${pin[@]+"${pin[@]}"}
   else
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull
   fi

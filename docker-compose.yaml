@@ -1,5 +1,7 @@
 services:
   openvpn:
+    # Alpine base of this image: build arg ALPINE_VERSION, default 3.24 (Dockerfile.openvpn). A host with an old libseccomp (for example
+    # CentOS 7, libseccomp 2.3.1) refuses the pwritev2 call of Alpine 3.24 and needs 3.23, built by hand: README.md, Configuration.
     build:
       context: .
       dockerfile: Dockerfile.openvpn
@@ -17,7 +19,8 @@ services:
       # tcp6 = dual-stack listener: accepts clients over IPv4 and IPv6
       OVPN_PROTO: "tcp6"
       OVPN_PASSWD_AUTH: "true"
-      # IPv4 firewall backend; older Docker hosts set iptables-legacy
+      # IPv4 firewall backend. iptables-legacy is for a host kernel without nf_tables support (old netfilter, for example CentOS 7 with
+      # kernel 3.10), not for an old Docker. The Alpine pin is a separate setting: see ALPINE_VERSION at the build above.
       OVPN_IPTABLES_BIN: "${OVPN_IPTABLES_BIN:-iptables}"
       # Tunnel fence for more ports than the panel's. The panel port 8080 is always fenced: VPN clients cannot reach it through the
       # tunnel. A listener on another port in this network namespace (the sync proxy on 8443, docker-compose.sync-proxy.yaml) would be

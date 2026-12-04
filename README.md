@@ -55,7 +55,7 @@ Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No user
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
 - **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file.
-- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the normal result is PASS with WARN lines; `admin_fence` and `ban_jail` always WARN on compose, because the panel container has no `CAP_NET_ADMIN`. Do not add it to the web-facing container to clear them.
+- **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the result is PASS with WARN lines. `admin_fence`, `ban_jail` and `rehash_drain` always WARN there, each with a known cause; other checks WARN only in the cases listed under [Health and observability](#health-and-observability). Do not add `CAP_NET_ADMIN` to the web-facing container to clear the first two.
 
 ## Other setups
 
@@ -115,6 +115,13 @@ The top bar has the theme button (Light, Dark, System; kept per browser) and Ref
 | Password re-hash | `rehash_spool`, `rehash_drain`, `hash_cost`. |
 
 With `--selftest.enabled` (default on; `OVPN_SELFTEST_ENABLED=false` turns it off) the panel runs the checks 10 minutes after start and every 24 hours, and sends a Telegram message and an error log line on a FAIL. A fixed address inside the automatic range adds `address_plan` WARN lines.
+
+**Expected WARN.** WARN never changes the exit code. Run through `docker compose exec`, three checks always WARN on compose:
+
+- `admin_fence` and `ban_jail`: the panel container has no `CAP_NET_ADMIN`, so it cannot read the firewall (`admin_fence` also for each port in `OVPN_ADMIN_FENCE_EXTRA_PORTS`). `ban_jail` also WARNs when the ban engine is off (`OVPN_BAN_ENABLED=false`), when `bans.tsv` does not exist yet (no ban was ever written), and when it was not written for 30 days.
+- `rehash_drain`: the command line is a second process and cannot ask the panel's re-hash applier. `GET /api/selftest` and the scheduled run can, and report PASS or FAIL. It stays PASS when password authentication is off.
+
+Other checks WARN only in one configuration each. `key_modes`: `users.db` is readable by everybody (the login hook runs as `nobody` and must read it). `control_channel`: no client has connected since the OpenVPN log started, or the log is missing. `credentials`: `--insecure-no-auth` with empty credentials. `crl_age` and `cert_expiry`: under 30 days left. `audit_chain`: an `audit.gap` record, or records not written since the start. `versions`: OpenVPN or easy-rsa version unknown. `hash_cost`: see below. With `--storage.backend=kubernetes.secrets` the file checks (`crl_age`, `cert_expiry`, `key_modes`, `pki_readable`) WARN "not checked". Do not expect a fixed number of WARN lines.
 
 **Password re-hash (`hash_cost`).** A password hash below bcrypt cost 12 is raised at that user's next successful VPN login with a password. **WARN** means old hashes exist and the re-hash can still happen: nothing to do. **FAIL** means it cannot happen (the login hook cannot write, the write test is silent, a re-hash failed) or a login proved it did not. The panel sends a Telegram reminder every `OVPN_SELFTEST_HASH_REMINDER_DAYS` days (default 7). The same verdict is at `GET /api/hash-cost`. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 
@@ -186,7 +193,10 @@ The `openvpn` container reads its own variables, set in [docker-compose.yaml](do
 - **IPv6 pool:** `OVPN_SERVER_NET6`.
 - **Protocol and password auth:** `OVPN_PROTO`, and `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password).
 - **Ban engine:** `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP` (replaces the default list `127.0.0.0/8 ::1 172.20.0.0/24`; keep `172.20.0.0/24`).
-- **Older Docker hosts:** set `OVPN_IPTABLES_BIN=iptables-legacy` and `OVPN_IP6TABLES_BIN=ip6tables-legacy` together (defaults `iptables`, `ip6tables`). To build the image on Alpine 3.23 instead of the default 3.24, run `docker compose -p openvpn-master build --build-arg ALPINE_VERSION=3.23 openvpn`, then `docker compose -p openvpn-master up -d` without `--build`, because `./start.sh` rebuilds with the default.
+- **Old kernel netfilter** (no nf_tables, for example CentOS 7 with kernel 3.10): set `OVPN_IPTABLES_BIN=iptables-legacy` and `OVPN_IP6TABLES_BIN=ip6tables-legacy` together (defaults `iptables`, `ip6tables`). The **kernel** decides this, not the Docker version.
+- **Old libseccomp** (CentOS 7 has 2.3.1), even with a current Docker (reported with Docker 26.1.4): build the `openvpn` image on Alpine 3.23, not the default 3.24. The **libseccomp** decides this, not the Docker version. The musl 1.2.6 of Alpine 3.24 calls `pwritev2`, which such a host refuses with `EPERM`; SQLite writes in that image then fail with `disk I/O error`.
+  - Build once, then start without `--build`: `docker compose -p openvpn-master build --build-arg ALPINE_VERSION=3.23 openvpn`, then `docker compose -p openvpn-master up -d`. Check the base: `docker compose -p openvpn-master exec openvpn cat /etc/alpine-release` prints `3.23.x`.
+  - **Each of these rebuilds on 3.24 and undoes the pin:** `./start.sh`, `./start-with-slave.sh`, any `up -d --build`, and `scripts/upgrade.sh` unless it gets the variable: `ALPINE_VERSION=3.23 scripts/upgrade.sh --project-dir .` (with sudo: `sudo ALPINE_VERSION=3.23 scripts/upgrade.sh --project-dir .`). The plan the script prints shows `--build-arg ALPINE_VERSION=3.23`.
 
 Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
@@ -194,6 +204,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 - Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up `easyrsa_master/`, `ccd_master/` and `audit_master/` first, but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
+- On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
 - Latest release: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 
 ## Known limits

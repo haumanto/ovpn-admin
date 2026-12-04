@@ -349,7 +349,7 @@ fi
 
 # Select iptables backend.
 # Default: system iptables
-# Older Docker hosts: iptables-legacy
+# iptables-legacy: for a host kernel without nf_tables support (old netfilter, for example CentOS 7 with kernel 3.10), not for an old Docker
 IPTABLES_BIN="${OVPN_IPTABLES_BIN:-iptables}"
 
 command -v "$IPTABLES_BIN" >/dev/null 2>&1 || {
