@@ -7,6 +7,9 @@ services:
       dockerfile: Dockerfile.openvpn
     image: openvpn:local
     command: /etc/openvpn/setup/configure.sh
+    # Docker's own init (tini) is PID 1 and reaps orphans. configure.sh ends in `exec openvpn`, so without it OpenVPN is PID 1 and
+    # reaps nothing; the busybox `timeout` in setup/rehash-probe.sh leaves one zombie per probe, one per minute, forever.
+    init: true
     environment:
       OVPN_SERVER_NET: "192.168.100.0"
       OVPN_SERVER_MASK: "255.255.255.0"
