@@ -62,6 +62,7 @@ The manifest is now published **on every user creation**, in the same call that 
 - With no user ever created, the retry published after 4 attempts, and a slave starting afterwards synced in 25.38 s.
 - A healthy master writes nothing and does not rewrite the manifest.
 - A **slave never publishes**. Its manifest is the master's bytes.
+- While a publish keeps failing, the retry line says only what holds in every state: nothing new is published, so a sync now will not bring the change; a slave gets only what the master already serves, and a refused import leaves it as it was. It does **not** promise that a slave imports the last manifest, and it does not claim that no slave can reach this master. A test fails if either claim comes back.
 
 ### `scripts/upgrade.sh` refuses a master that runs the sync proxy `[C] scripts/upgrade.sh`
 
@@ -112,7 +113,7 @@ The README names the two separate causes: an old libseccomp needs Alpine 3.23, a
 
 Measured on the release commit, not read from the diff.
 
-- **Root suite:** 1003 top-level tests passed, 0 failures, 26 skips (`go test -v ./...`, root package and `third_party/qr/gf256` both `ok`).
+- **Root suite:** 1004 top-level tests passed, 0 failures, 26 skips (`go test -v ./...`, root package and `third_party/qr/gf256` both `ok`). Two of those tests exist because of this release's own defects: one fails if either compose file loses `init: true` on the `openvpn` service, one fails if the keeper's pending-publish line claims anything true in only one state.
 - **The gate defect stays red:** the same fresh-master-and-slave order at the previous commit still ends with `the master's archive carries no policy manifest`, and never releases.
 - **The credential leak stays red:** a full exec trace at the previous commit catches the login in the arguments of nine `wget` calls; on this commit it appears in none of the 106 execs after the hand-over.
 - **The wait against a hostile panel:** a chunked answer, a page, a word, another time format, a silent port, a trickle, a truncated body and endless headers all fail to release it; it never hangs and writes no file.
