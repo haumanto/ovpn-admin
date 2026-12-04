@@ -202,9 +202,10 @@ func TestApplied_ConfigureShWaitsOnTheAppliedFact(t *testing.T) {
 	if !strings.Contains(string(lib), `GET /api/sync/last/applied HTTP/1.0`) || !strings.Contains(string(lib), `/dev/tcp/127.0.0.1/`) {
 		t.Error(`slave-wait.sh does not send "GET /api/sync/last/applied" over /dev/tcp/127.0.0.1/<port>`)
 	}
-	// the release condition is the one of 8104cff: not empty and not "unknown"
-	if !regexp.MustCompile(`(?m)^\s+if \[ -n "\$\{out\}" \] && \[ "\$\{out\}" != "unknown" \]; then\s*$`).MatchString(string(lib)) {
-		t.Error(`slave-wait.sh does not release on [ -n "${out}" ] && [ "${out}" != "unknown" ]`)
+	// the release condition: the panel's own time, exactly (8104cff said not empty and not "unknown"; F-F made it exact: the panel writes
+	// one of two things, so anything else is not an answer. slave_wait_test.go proves the behaviour with a real wait)
+	if !regexp.MustCompile(`(?m)^\s+if \[\[ "\$\{out\}" =~ \^\[0-9\]\{4\}-\[0-9\]\{2\}-\[0-9\]\{2\}\\ \[0-9\]\{2\}:\[0-9\]\{2\}:\[0-9\]\{2\}\$ \]\]; then\s*$`).MatchString(string(lib)) {
+		t.Error(`slave-wait.sh does not release on a body that is exactly YYYY-MM-DD HH:MM:SS`)
 	}
 	// the poll is called from the slave's first-start branch, before the unset of the panel login
 	lines := strings.Split(string(cfg), "\n")

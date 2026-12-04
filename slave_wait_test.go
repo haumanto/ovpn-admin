@@ -976,8 +976,9 @@ func TestSlaveWait_F4_ClassifyKeepsTheSuccessConditionAndNamesTheStatus(t *testi
 		status string
 		want   string
 	}{
-		// the success condition of 8104cff, unchanged: non-empty and not "unknown", whatever the status says
-		{readyStamp, "200", "ready"}, {"x", "200", "ready"}, {"x", "0", "ready"},
+		// the success condition: the panel's own time and nothing else (8104cff said "non-empty and not unknown"; F-F made it exact, see
+		// TestSlaveWait_FF_ClassifyIsExact), whatever the status says
+		{readyStamp, "200", "ready"}, {"x", "200", "notready"}, {"x", "0", "notready"},
 		{"", "200", "notready"}, {"unknown", "200", "notready"},
 		{"", "401", "unauthorized"}, {"", "404", "skew"}, {"", "429", "locked"},
 		{"", "0", "notready"}, {"", "502", "notready"}, {"", "500", "notready"}, {"", "204", "notready"},
@@ -1155,5 +1156,106 @@ func TestSlaveWait_F4_ALockAnswerIsSaidOnceAndDoesNotResetTheCount(t *testing.T)
 	}
 	if got := countLines(r.out, "cannot log in to its panel"); got != 1 {
 		t.Errorf("the 401 line was printed %d times, want once:\n%s", got, r.out)
+	}
+}
+
+// ---- F-F (QA, report of t_58d6ecef on 9de66cf): the release is exact ----
+//
+// The panel answers one of two things: "unknown", or a time in stringDateFormat (main.go:57, "2006-01-02 15:04:05"). Anything else is
+// not an answer, and a chunked transfer is never read (the wait does not de-chunk): its body would be the chunk framing, not the answer.
+
+const (
+	chunkedUnknown = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nunknown\r\n0\r\n\r\n"
+	chunkedStamp   = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n13\r\n2026-12-04 11:38:04\r\n0\r\n\r\n"
+	realStamp      = "2026-12-04 11:38:04"
+)
+
+// bodies a 200 can carry that are not an answer of the panel, and the one real answer
+var notAnAnswer = []struct{ name, body string }{
+	{"a single word", "OK"},
+	{"an html fragment", "<html><body><h1>It works</h1></body></html>"},
+	{"the ISO 8601 shape of the same time", "2026-12-04T11:38:04Z"},
+	{"unknown", "unknown"},
+	{"a time with trailing text", "2026-12-04 11:38:04 UTC"},
+	{"a time with leading text", "at 2026-12-04 11:38:04"},
+	{"a time cut short", "2026-12-04 11:38"},
+	{"two lines, the second a time", "unknown\n2026-12-04 11:38:04"},
+	{"digits in the wrong places", "2026/12/04 11:38:04"},
+	{"letters for digits", "20xx-12-04 11:38:04"},
+}
+
+func TestSlaveWait_FF_AChunkedAnswerIsRefusedAndNoBodyIsRead(t *testing.T) {
+	cases := []struct{ name, raw string }{
+		{"chunked unknown", chunkedUnknown},
+		{"chunked timestamp", chunkedStamp},
+		{"lower case name, spaces around the value", "HTTP/1.1 200 OK\r\ntransfer-encoding:   chunked  \r\n\r\n13\r\n" + realStamp + "\r\n0\r\n\r\n"},
+		{"upper case", "HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: CHUNKED\r\n\r\n13\r\n" + realStamp + "\r\n0\r\n\r\n"},
+		{"chunked is one of several codings", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n13\r\n" + realStamp + "\r\n0\r\n\r\n"},
+		{"the header is not the first", "HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nX-C: d\r\n\r\n13\r\n" + realStamp + "\r\n0\r\n\r\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			st, body, _ := runGet(t, waitResp{raw: c.raw}, "dXNlcjpwdw==", 10)
+			if st != 200 || body != "" {
+				t.Errorf("got status %d body %q, want status 200 and no body: a chunked answer is refused, whatever it carries", st, body)
+			}
+			r := runWait(t, seq([]waitResp{{raw: c.raw}}, []waitResp{rReady}))
+			if r.polls != 2 || r.result != readyStamp || !equalInts(r.sleeps, []int{5}) {
+				t.Errorf("%d polls, sleeps %v, result %q: the chunked answer released the wait (want notready: one 5 s sleep, then the real answer)", r.polls, r.sleeps, r.result)
+			}
+		})
+	}
+}
+
+func TestSlaveWait_FF_AChunkedAnswerThatNeverEndsCostsNoMoreThanItsHeaders(t *testing.T) {
+	// no body is read, so a chunked answer that is kept open after its headers does not hold the poll
+	st, body, el := runGet(t, waitResp{raw: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n13\r\n2026-", keepOpen: true}, "dXNlcjpwdw==", 10)
+	if st != 200 || body != "" || el.Seconds() > 3 {
+		t.Errorf("status %d body %q after %v, want 200, no body, at once", st, body, el)
+	}
+}
+
+func TestSlaveWait_FF_OnlyThePanelsOwnTimeReleasesTheWait(t *testing.T) {
+	for _, c := range notAnAnswer {
+		t.Run(c.name, func(t *testing.T) {
+			r := runWait(t, seq([]waitResp{{status: 200, body: c.body}}, []waitResp{rReady}))
+			if r.polls != 2 || r.result != readyStamp || !equalInts(r.sleeps, []int{5}) {
+				t.Errorf("200 %q: %d polls, sleeps %v, result %q: it released the wait", c.body, r.polls, r.sleeps, r.result)
+			}
+		})
+	}
+	// the real answer must still release, at the first poll, with no sleep and no line: this is what protects against over-tightening
+	for _, body := range []string{realStamp, realStamp + "\n", "2000-01-01 00:00:00", "2026-12-04 23:59:59"} {
+		r := runWait(t, []waitResp{{status: 200, body: body}})
+		if r.polls != 1 || len(r.sleeps) != 0 || r.result != strings.TrimRight(body, "\n") || strings.Contains(r.out, "WARNING") {
+			t.Errorf("200 %q: %d polls, sleeps %v, result %q: the real answer must release at once", body, r.polls, r.sleeps, r.result)
+		}
+	}
+}
+
+func TestSlaveWait_FF_ClassifyIsExact(t *testing.T) {
+	needBash(t)
+	lib, _ := filepath.Abs(waitLib)
+	cases := []struct{ out, status, want string }{
+		{realStamp, "200", "ready"}, {readyStamp, "200", "ready"},
+		{"unknown", "200", "notready"}, {"", "200", "notready"},
+		{"OK", "200", "notready"}, {"x", "200", "notready"}, {"x", "0", "notready"},
+		{"<html><body>hi</body></html>", "200", "notready"},
+		{"2026-12-04T11:38:04Z", "200", "notready"},
+		{"2026-12-04 11:38:04 ", "200", "notready"}, {" 2026-12-04 11:38:04", "200", "notready"},
+		{"2026-12-04 11:38:04\nx", "200", "notready"}, {"x\n2026-12-04 11:38:04", "200", "notready"},
+		{"7\nunknown\n0", "200", "notready"}, // what the chunked framing looked like to the old wait
+		{"2026-12-04 11:38:0", "200", "notready"}, {"2026-12-04 11:38:044", "200", "notready"},
+	}
+	for _, c := range cases {
+		cmd := exec.Command("bash", "-c", `. "$LIB"; slave_wait_classify "$1" "$2"`, "x", c.out, c.status)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LIB=" + lib}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != c.want {
+			t.Errorf("classify(%q, %q) = %q, want %q", c.out, c.status, got, c.want)
+		}
 	}
 }
