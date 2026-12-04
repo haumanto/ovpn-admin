@@ -738,15 +738,9 @@ func main() {
 	// takes the manifest of its master with the sync and never writes one of its own here. An error is logged and does
 	// not stop the panel: the VPN side then admits nobody until a manifest arrives, which is the intended fail-closed state.
 	if *ccdEnabled && *serverRole != "slave" {
-		var err error
-		if *storageBackend == "kubernetes.secrets" {
-			err = app.ccdPassAndPublish()
-		} else {
-			_, err = publishPolicyManifest(nil)
-		}
-		if err != nil {
-			log.Errorf("policy manifest not published at start: %v", err)
-		}
+		// a publish that fails here (a fresh master: easy-rsa has not made pki/index.txt yet) is retried by the keeper
+		// until it succeeds, and again after every user creation (manifestkeeper.go); it is not left for a restart
+		_, _ = masterManifest.Publish("at start")
 		// open journal entries are resumed, at start and every 30 s (SPEC.md 3.7, "Recovery"): a restart of the panel must not
 		// leave a user held for ever
 		startAclRecovery()
@@ -1393,6 +1387,15 @@ func (oAdmin *OvpnAdmin) userCreateStatus(username, password string) (bool, stri
 	if *storageBackend != "kubernetes.secrets" {
 		// what the admin can see: the lifetime that was asked of easy-rsa
 		ucErr = fmt.Sprintf("User \"%s\" created, certificate valid for %d days", username, effectiveCertDays())
+	}
+	if *ccdEnabled && *serverRole != "slave" {
+		// the ccd file of the name and the manifest that authorises it are published by the same call, so that a slave
+		// never imports a manifest that lacks a user whose file it receives. The certificate exists whatever this says:
+		// a failure is logged, retried by the keeper until it succeeds (manifestkeeper.go), and told to the admin; it
+		// is not turned into a failed creation.
+		if _, err := masterManifest.Publish("after the creation of " + username); err != nil {
+			ucErr += "; the policy manifest could not be published yet, so slaves cannot sync until it is. The panel keeps trying and logs each failure"
+		}
 	}
 
 	//oAdmin.clients = oAdmin.usersList()

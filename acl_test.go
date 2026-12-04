@@ -1002,8 +1002,9 @@ func TestDeleteUserDropsTheManifestEntry(t *testing.T) {
 		t.Fatalf("userDelete: %v (%s)", err, msg)
 	}
 	m, err = parseManifest([]byte(readT(t, filepath.Join(dir, aclManifestName))))
-	if err != nil || len(m.Entries) != 0 || len(m.Files) != 0 || m.Serial != 2 {
-		t.Errorf("manifest after the delete = %+v %v, want no file and no entry, serial 2", m, err)
+	// serial 3: the creation of alice published serial 1 (a creation publishes), the save serial 2, the delete serial 3
+	if err != nil || len(m.Entries) != 0 || len(m.Files) != 0 || m.Serial != 3 {
+		t.Errorf("manifest after the delete = %+v %v, want no file and no entry, serial 3", m, err)
 	}
 	if ok, msg := oAdmin.userCreate("alice", ""); !ok {
 		t.Fatal(msg)
