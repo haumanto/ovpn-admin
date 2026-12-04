@@ -293,6 +293,9 @@ else
     openvpn --genkey secret ./pki/ta.key
   fi
 fi
+# The slave panel's own login, passed in only for the wait above. Outside the slave branch, so a restart (which skips the wait) drops it too.
+# Before the first child process, so that no later process (fail2ban, the log tails, openvpn and its nobody hooks) inherits it.
+unset BASIC_USERNAME BASIC_PASSWORD
 if [ "${OVPN_ROLE:-master}" = "slave" ]; then
   # The sync archive of the master does not carry the CA private key (audit H3), and gen-crl needs it. A slave never issues or
   # revokes anything: its CRL is the pki/crl.pem it received from the master, which rebuilds it on every revoke and once a day.
