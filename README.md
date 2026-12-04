@@ -26,7 +26,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 - Telegram messages for bans, three anomaly alerts, self-test failures and certificate expiry.
 
 **Operations**
-- Master/slave: a read-only slave syncs certificates and CCD from the master.
+- Master/slave: a read-only slave syncs certificates and CCD from the master (does not start as shipped in v0.4.2, see [Slave mode](#slave-mode)).
 - Static IPv4 and IPv6 addresses and routes per user (CCD), an IPv6 pool, and an automatic/fixed split of the address range.
 - Light, Dark and System themes. Cards on phones, a table on larger screens.
 
@@ -50,7 +50,7 @@ docker compose -p openvpn-master ps      # openvpn and ovpn-admin are running
 curl -fsS http://127.0.0.1:8080/ping     # prints: pong (no login needed)
 ```
 
-Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No users yet.`). Use **Add user** (the dialog asks for a password of 12 or more characters), then **Download config**. With the shipped compose (`OVPN_AUTH` and `OVPN_PASSWD_AUTH` are `true`) a user needs both the `.ovpn` file and that password; a client with only the file stops with `can't ask for 'Enter Auth Username:'`.
+Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No users yet.`). Use **Add user** (the dialog asks for a password of 12 or more characters), then **Download config**, but set the public address first (first bullet below). With the shipped compose (`OVPN_AUTH` and `OVPN_PASSWD_AUTH` are `true`) a user needs both the `.ovpn` file and that password; a client with only the file stops with `can't ask for 'Enter Auth Username:'`.
 
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
@@ -185,7 +185,8 @@ The `openvpn` container reads its own variables, set in [docker-compose.yaml](do
 - **IPv4 pool:** `OVPN_SERVER_NET` and `OVPN_SERVER_MASK` (must match the panel's `OVPN_NETWORK`), and `OVPN_POOL_RANGE`.
 - **IPv6 pool:** `OVPN_SERVER_NET6`.
 - **Protocol and password auth:** `OVPN_PROTO`, and `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password).
-- **Ban engine:** `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP`.
+- **Ban engine:** `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP` (replaces the default list `127.0.0.0/8 ::1 172.20.0.0/24`; keep `172.20.0.0/24`).
+- **Older Docker hosts:** set `OVPN_IPTABLES_BIN=iptables-legacy` and `OVPN_IP6TABLES_BIN=ip6tables-legacy` together (defaults `iptables`, `ip6tables`). To build the image on Alpine 3.23 instead of the default 3.24, run `docker compose -p openvpn-master build --build-arg ALPINE_VERSION=3.23 openvpn`, then `docker compose -p openvpn-master up -d` without `--build`, because `./start.sh` rebuilds with the default.
 
 Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
@@ -216,13 +217,13 @@ GOARCH=arm64 ./build.sh                       # cross-compile
 go test -count=1 -timeout 30m ./...           # needs bash, sqlite3, python3 and flock installed
 ```
 
-Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
+Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. Build `openvpn-user` from [third_party/openvpn-user](third_party/openvpn-user/README.md): upstream hashes at bcrypt cost 4 and has no cost-12 re-hash. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
 
 **Keeping the images patched.**
 
 - [COMPONENTS.md](COMPONENTS.md) lists every component in both images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages) and where each comes from.
 - [`security-scan.yaml`](.github/workflows/security-scan.yaml) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, and on pushes to master, tags and pull requests.
-- [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, `frontend/` npm packages, Docker base images and GitHub Actions. It does not see Alpine packages: bump those by hand.
+- [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, `frontend/` npm packages, Docker base images and GitHub Actions. It does not see Alpine packages or the openvpn image's `ALPINE_VERSION`: bump those by hand.
 
 ## License
 
