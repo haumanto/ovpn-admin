@@ -100,8 +100,37 @@ func collectLogs(t *testing.T) *logCollector {
 // left", "slaves receive". What a slave gets depends on the slave (a panel without client-config-dir does not check the
 // manifest and took the change in QA's run), so such a claim has been false in some configuration every time it was
 // made. A claim scoped by a qualifier ("a slave that checks it imports nothing new") does not match: the verb must
-// follow the noun directly.
-var slaveOutcomeClaim = regexp.MustCompile(`\bslaves? (only |never |also |still |then )?(gets?|imports?|receives?|takes?|applies|keeps|is left|are left)\b|\bleaves the slave\b`)
+// follow the noun directly. The modals are in the class too: "slaves cannot sync" (the create answer before this
+// release) is a claim about what a slave can do, and a slave without client-config-dir did sync.
+var slaveOutcomeClaim = regexp.MustCompile(`\bslaves? (only |never |also |still |then )?(gets?|imports?|receives?|takes?|applies|keeps|is left|are left|cannot|can not|can't|can|could not|will not|won't|will|must not|is unable|are unable)\b|\bleaves the slave\b`)
+
+// assertCreateAnswerIsTrue checks what POST /api/user/create says when the manifest could not be published. Like the
+// keeper line it speaks for the master (nothing new is authorised) and, scoped, for a slave that checks the manifest.
+// It does not say what a slave in general can do: "slaves cannot sync until it is" was false for a slave without
+// client-config-dir, whose import completed 12 s after the answer (QA, t_300f4383).
+func assertCreateAnswerIsTrue(t *testing.T, msg string) {
+	t.Helper()
+	for _, want := range []string{
+		"so nothing new is authorised until it is",
+		", and a slave that checks it imports nothing new",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the create answer does not say %q: %q", want, msg)
+		}
+	}
+	for _, bad := range []string{
+		"slaves cannot sync", // false for a slave that does not check the manifest
+		"slaves can",
+		"no slave can",
+	} {
+		if strings.Contains(msg, bad) {
+			t.Errorf("the create answer says %q, which is false for a slave that does not check the manifest: %q", bad, msg)
+		}
+	}
+	if m := slaveOutcomeClaim.FindString(msg); m != "" {
+		t.Errorf("the create answer claims what a slave receives or can do (%q) without saying which slave: %q", m, msg)
+	}
+}
 
 // assertKeeperLineIsTrue checks the periodic "still not published" line. It speaks only about the master: nothing new
 // is published and the policy it serves has not changed. The one slave clause is scoped to a slave that checks the
@@ -262,6 +291,7 @@ func TestPolicyDropGuardStillRefusesOnCreateAndOnRetry(t *testing.T) {
 	if !strings.Contains(msg, "policy manifest could not be published") {
 		t.Errorf("the answer does not say that the manifest was not published: %q", msg)
 	}
+	assertCreateAnswerIsTrue(t, msg)
 	if !k.Pending() {
 		t.Error("a refused publish is not pending")
 	}

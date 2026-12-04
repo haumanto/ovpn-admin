@@ -1410,7 +1410,7 @@ func (oAdmin *OvpnAdmin) userCreateStatus(username, password string) (bool, stri
 		// a failure is logged, retried by the keeper until it succeeds (manifestkeeper.go), and told to the admin; it
 		// is not turned into a failed creation.
 		if _, err := masterManifest.Publish("after the creation of " + username); err != nil {
-			ucErr += "; the policy manifest could not be published yet, so slaves cannot sync until it is. The panel keeps trying and logs each failure"
+			ucErr += "; the policy manifest could not be published yet, so nothing new is authorised until it is, and a slave that checks it imports nothing new. The panel keeps trying and logs each failure"
 		}
 	}
 
