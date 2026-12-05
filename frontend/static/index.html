@@ -100,6 +100,24 @@
           </ul>
         </div>
       </div>
+      <!-- Password hash status (SPEC rehash-severity 4), from GET api/hash-cost: one request per page load and per refresh, no timer.
+           Always present, so an empty space is never read as "all clear". A failed reload adds its own line and leaves the last answer on screen.
+           All text is bound as text. The strings live in hashBlockFor() in main.js. -->
+      <div id="hash-cost-block">
+        <p class="ov-small ov-muted" id="hash-cost-error" role="status" v-if="hashCostError">{{ hashErrorText }}</p>
+        <div class="ov-banner ov-banner-warn ov-conflict" id="hash-cost-bar" role="status" v-if="hashBlock && hashBlock.warn">
+          <svg class="ov-icon" aria-hidden="true"><use href="#i-info"/></svg>
+          <div class="ov-banner-body">
+            <p class="ov-conflict-text" v-for="(text, i) in hashBlock.head" :key="'h' + i">{{ text }}</p>
+            <ul class="ov-conflict-list" tabindex="0" aria-label="Accounts with a password hash below bcrypt cost 12" v-if="hashBlock.list.length > 0">
+              <li class="ov-num" v-for="(b, i) in hashBlock.list" :key="i"><strong>{{ b.user }}</strong> (cost {{ b.cost }}<template v-if="b.note">, {{ b.note }}</template>)</li>
+            </ul>
+            <p class="ov-conflict-text" v-for="(text, i) in hashBlock.tail" :key="'t' + i">{{ text }}</p>
+          </div>
+        </div>
+        <p class="ov-small ov-muted" id="hash-cost-note" role="status" v-else-if="hashBlock">{{ hashBlock.head[0] }}</p>
+        <p class="ov-small ov-muted" id="hash-cost-loading" role="status" v-else-if="!hashCostError">Loading the password hash status.</p>
+      </div>
       <!-- server certificate: days left from GET api/certs/expiry -->
       <section class="ov-cert-card" id="server-cert-card" aria-labelledby="server-cert-h" v-if="showServerCard">
         <div class="ov-cert-main">

@@ -779,6 +779,85 @@ var validatePassword = function(password) {
   return new TextEncoder().encode(password).length > 72 ? 'Use at most 72 bytes (a non-ASCII character takes 2 to 4).' : '';
 };
 
+// ---- password hash status block (SPEC rehash-severity 4, "What the block shows") ----
+
+var HASH_STATES = ['never', 'clear', 'debt', 'fail', 'off'];
+
+// A span of seconds for '<age> ago': '5 minutes', '3 hours', '2 days'.
+var ageSpan = function(seconds) {
+  var s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) {
+    return 'less than a minute';
+  }
+  if (s < 3600) {
+    return plural(Math.floor(s / 60), 'minute');
+  }
+  if (s < 86400) {
+    return plural(Math.floor(s / 3600), 'hour');
+  }
+  return daysSpan(Math.floor(s / 86400));
+};
+
+// The block for one answer of GET api/hash-cost, first match wins:
+// {warn, head: [text], list: [{user, cost, note}], tail: [text]}. Every string is text, bound as text.
+var hashBlockFor = function(d, role) {
+  var applier = d.applier && typeof d.applier === 'object' ? d.applier : {};
+  var failing = applier.state === 'failing';
+  var below = Array.isArray(d.below) ? d.below : [];
+  var list = below.map(function(b) {
+    return { user: String(b && b.user), cost: b && b.cost, note: b && b.rehashFailed ? 're-hash failed at login' : '' };
+  });
+  var out = { warn: false, head: [], list: [], tail: [] };
+  var age = d.ageSeconds === undefined || d.ageSeconds === null ? '' : ageSpan(d.ageSeconds);
+  if (failing) {
+    var since = applier.since ? new Date(applier.since) : null;
+    var sinceText = since && !isNaN(since.getTime()) ? formatLocal(since, false) : 'an unknown time';
+    out.warn = true;
+    out.head.push('The password re-hash is failing since ' + sinceText + '. Hashes waiting to be raised stay below bcrypt cost 12. Run the self-test for the reason.');
+  }
+  if (d.state === 'fail') {
+    out.warn = true;
+    out.head.push('The last password hash check failed (' + age + ' ago): ' + (d.detail || ''));
+    out.list = list;
+    return out;
+  }
+  if (d.state === 'never') {
+    if (d.scheduled === false) {
+      out.warn = true;
+      out.head.push('Password hashes are not checked: the scheduled self-test is off (OVPN_SELFTEST_ENABLED=false). Run `ovpn-admin --selftest` to see them.');
+    } else {
+      out.head.push('Password hashes have not been checked on this panel yet. The first check runs 10 minutes after a start.');
+    }
+    return out;
+  }
+  // an old observation says so first, and its own line then speaks of "that time"
+  var atThat = d.stale === true;
+  if (atThat) {
+    out.warn = true;
+    out.head.push('Password hashes were last checked ' + age + ' ago. The result below may be out of date.');
+  }
+  if (d.state === 'debt') {
+    out.warn = true;
+    out.head.push(atThat
+      ? 'At that time ' + d.belowTotal + ' of ' + d.accounts + ' accounts held a password hash below bcrypt cost 12.'
+      : d.belowTotal + ' of ' + d.accounts + ' accounts hold a password hash below bcrypt cost 12 (checked ' + age + ' ago).');
+    out.list = list;
+    out.tail.push(role === 'slave'
+      ? 'Fix it on the master.'
+      : 'A hash is raised after that user\'s next successful password login. For an account that will not log in again, set a new password or delete it.');
+  } else if (d.state === 'off') {
+    out.head.push(atThat
+      ? 'At that time password authentication was off and there was no users.db: nothing to check.'
+      : 'Password authentication is off and there is no users.db: nothing to check.');
+  } else if (failing || atThat) {
+    // never the all-clear sentence while the record is old or the applier is failing
+    out.head.push('At that time all ' + d.accounts + ' accounts with a password held a hash of bcrypt cost 12 or more.');
+  } else {
+    out.head.push('All ' + d.accounts + ' accounts with a password hold a hash of bcrypt cost 12 or more (checked ' + age + ' ago).');
+  }
+  return out;
+};
+
 var trimPeriod = function(message) {
   return String(message).trim().replace(/\.+$/, '');
 };
@@ -1168,6 +1247,9 @@ const app = createApp({
       certsByName: {},
       serverCert: null,
       restartPending: false,
+      // password hash status (GET api/hash-cost): the last answer, or null before the first one, and why the last load failed
+      hashCost: null,
+      hashCostError: '',
       certsError: '',
       certsLoaded: false,
       serverBusy: false,
@@ -1221,6 +1303,7 @@ const app = createApp({
     }
     this.loadUsers();
     this.loadExpiry();
+    this.loadHashCost();
     this.getServerSetting();
     this.loadAddressPlan();
     new MutationObserver(function() { _this.syncAriaSort(); })
@@ -1444,6 +1527,14 @@ const app = createApp({
       var d = this.dialog;
       return !!(d && d.kind == 'routes' && d.loaded && d.savedAclCount > 0 && this.aclCount == 0);
     },
+    // row 1 of the password hash block: why the last load failed ('' when it did not)
+    hashErrorText: function() {
+      return this.hashCostError ? 'Password hash status could not be loaded: ' + this.hashCostError + '.' : '';
+    },
+    // the password hash block for the last answer of api/hash-cost, or null before the first one
+    hashBlock: function() {
+      return this.hashCost ? hashBlockFor(this.hashCost, this.serverRole) : null;
+    },
     updatedTime: function() {
       return this.updatedAt ? formatClock(this.updatedAt) : '';
     },
@@ -1633,6 +1724,7 @@ const app = createApp({
       } else {
         this.loadUsers();
         this.loadExpiry();
+        this.loadHashCost();
       }
     },
     primaryAction: function(row) {
@@ -2605,6 +2697,32 @@ const app = createApp({
         _this.expiryPromise = null;
       });
       return _this.expiryPromise;
+    },
+    // ---- password hash status ----
+    // GET api/hash-cost (admin only, read-only: it runs no check and writes nothing). One request per page load and per
+    // manual refresh, never on a timer. A failure keeps what is on screen and says why in its own line.
+    loadHashCost: function() {
+      var _this = this;
+      if (_this.hashCostPromise) {
+        return _this.hashCostPromise;
+      }
+      _this.hashCostPromise = axios.request(axios_cfg('api/hash-cost'))
+      .then(function(response) {
+        var data = response.data;
+        if (!data || typeof data !== 'object' || HASH_STATES.indexOf(data.state) < 0) {
+          throw new Error('unexpected response');
+        }
+        _this.hashCost = data;
+        _this.hashCostError = '';
+      })
+      .catch(function(error) {
+        // the answer on screen from an earlier load stays: an old warning must not vanish on a hiccup
+        _this.hashCostError = trimPeriod(errorMessage(error));
+      })
+      .then(function() {
+        _this.hashCostPromise = null;
+      });
+      return _this.hashCostPromise;
     },
     openServerRenew: function() {
       this.dialog = { kind: 'server-renew', busy: false, error: '' };
