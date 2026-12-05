@@ -34,7 +34,9 @@ Status: released as v0.4.2. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md). Not
 
 **The `hash_cost` check now separates "can still be fixed" from "cannot".** An old password hash with a working re-hash path is a **WARN**, not a FAIL: the hash is raised on that user's next successful login. A **FAIL** now means one of: the login hook cannot write the spool or its report directory, the standing write test has not reported for 5 minutes, the hook reported a failed re-hash that is still live, the witness cannot see logins, or a login proved that no re-hash happened. The cost stays 12; nothing is lowered.
 
-**Both images change.** `ovpn-admin` carries the check, the panel view, the route and the notice; `openvpn` carries the hook's failure report and the standing write test. **Restarting the `openvpn` container ends live VPN sessions.** Plan it for a quiet moment; clients reconnect on their own.
+**Both images change.** `ovpn-admin` carries the check, the route and the notice; `openvpn` carries the hook's failure report and the standing write test. **Restarting the `openvpn` container ends live VPN sessions.** Plan it for a quiet moment; clients reconnect on their own.
+
+**Where to read the check.** At `GET /api/hash-cost` (behind the panel's existing authentication) and on the command line with `--selftest` (step 4). **The panel page does not show it in this release:** the page has no block for the check, so opening the page tells you nothing about old hashes.
 
 **One new environment variable**, `OVPN_SELFTEST_HASH_REMINDER_DAYS` (default `7`), is read by both shipped compose files. If you keep your own, add the line in step 5.
 
