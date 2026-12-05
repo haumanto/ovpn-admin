@@ -4,7 +4,7 @@
 
 **This release makes the re-hash of old password hashes visible.** Until now a password hash below bcrypt cost 12 was either fixed silently on the next login or not fixed at all, and nothing said which. The `hash_cost` check now answers that: **WARN** while the re-hash can still happen, **FAIL** only when it cannot or when a login proved it did not. It also proves the hook can write before a login is needed, records a login that left no re-hash, and sends one message when the spool stops draining.
 
-- **Both images change.** `ovpn-admin` (the check, the panel view, the route, the notice, the alert) and `openvpn` (the hook's failure report and the standing write test). **Restarting the `openvpn` container ends live VPN sessions.** The upgrade step below is the one that costs downtime.
+- **Both images change.** `ovpn-admin` (the check, the route, the notice, the alert) and `openvpn` (the hook's failure report and the standing write test). **Restarting the `openvpn` container ends live VPN sessions.** The upgrade step below is the one that costs downtime.
 - **One new environment variable**, `OVPN_SELFTEST_HASH_REMINDER_DAYS` (default `7`), read by both shipped compose files. If you keep your own compose file, add the one line given below.
 - **No new flag, no migration.** `users.db` keeps its format; there is no schema change. Three new state files appear under `/var/lib/ovpn-admin/` and none is read by an older version.
 - `main.go` `version` is `0.4.2` (was `0.4.1`).
@@ -48,7 +48,7 @@ The panel watches for a login that left no re-hash, from three sources: OpenVPN'
 
 ### The panel and the route `[C] panelroutes.go`
 
-The same check is in the panel view and at `GET /api/hash-cost` (behind the panel's existing authentication), with the same verdict, the same reason and the accounts it names. Nothing new is exposed to the internet that the panel did not already expose.
+The same check is at `GET /api/hash-cost` (behind the panel's existing authentication), with the same verdict, the same reason and the accounts it names, and on the command line with `--selftest` (step 4 below shows the call). **The panel page does not show it in this release:** the page has no block for the check, so opening the page tells you nothing about old hashes. Nothing new is exposed to the internet that the panel did not already expose.
 
 ### The notice `[C] hashcost_notice.go`
 
