@@ -274,3 +274,51 @@ func TestUpgradeSh_HelpNamesTheFlag(t *testing.T) {
 		t.Errorf("%v\n%s", err, out)
 	}
 }
+
+// ---- the note of section 12 and the three sentences of the build list ----
+
+func TestUpgradingMd_TheV050NoteIsTheFirstSectionWithItsStep1AndItsNotTested(t *testing.T) {
+	b, err := os.ReadFile("UPGRADING.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	first := strings.Index(s, "\n## ")
+	if first < 0 || !strings.HasPrefix(s[first:], "\n## v0.4.4 → v0.5.0\n") {
+		t.Fatalf("the first section is not v0.4.4 → v0.5.0: %.60q", s[first:])
+	}
+	end := strings.Index(s[first+4:], "\n## ")
+	note := s[first : first+4+end]
+	for _, want := range []string{
+		"**Read step 1 before anything else. This release stops every client config you have handed out. Each user needs a new file, once.**",
+		"1. **Tell your users before you upgrade.**",
+		"--accept-client-reissue",
+		"docker compose -p openvpn-master run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn",
+		"`handshake_wrap` must say PASS",
+		"**Do not restore the data backup and do not delete `tls-crypt-v2-server.key`.**",
+		"Not tested: OpenVPN Connect and Tunnelblick, on any system",
+		"A client with OpenSSL 3.5 or newer already negotiated the hybrid key agreement `X25519MLKEM768` with a v0.4.4 server",
+	} {
+		if !strings.Contains(note, want) {
+			t.Errorf("the note lacks %q", want)
+		}
+	}
+	// the note must not name auth SHA256 as a reason for the re-issue, nor say post-quantum is added
+	if strings.Contains(note, "because of `auth SHA256`") || strings.Contains(note, "adds post-quantum") {
+		t.Errorf("the note overstates what the release does")
+	}
+	if !strings.Contains(s[:first], "[v0.4.4 → v0.5.0](#v044--v050)") {
+		t.Errorf("the index of sections does not list the new section")
+	}
+}
+
+func TestReadmeAndSlaveComposeSentencesOfV050(t *testing.T) {
+	readme, _ := os.ReadFile("README.md")
+	if !strings.Contains(string(readme), "**From v0.5.0 config downloads fail with it** (HTTP 503)") {
+		t.Errorf("README.md does not say that kubernetes.secrets downloads fail")
+	}
+	compose, _ := os.ReadFile("docker-compose-slave.yaml")
+	if strings.Contains(string(compose), "the tls-auth key") || !strings.Contains(string(compose), "tls-crypt-v2 client key") {
+		t.Errorf("docker-compose-slave.yaml still says the slave panel serves the tls-auth key")
+	}
+}

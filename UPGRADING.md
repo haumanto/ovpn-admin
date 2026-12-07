@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [v0.4.4 → v0.5.0](#v044--v050)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
 * [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
@@ -28,6 +29,46 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## v0.4.4 → v0.5.0
+
+**Read step 1 before anything else. This release stops every client config you have handed out. Each user needs a new file, once.**
+
+What changes: the VPN port now takes `tls-crypt-v2`. Every downloaded config carries a key of its own for the handshake packets, where before every config carried the same `ta.key`. That key is not a lock per user: the server does not check whose it is, and a revoked user is refused by the certificate, as before. The HMAC of the handshake packets is SHA-256 where it was SHA-1. The data channel is unchanged: it was AEAD and it is AEAD. Post-quantum key agreement is unchanged too: it was already on by default (step 12).
+
+1. **Tell your users before you upgrade.** From the moment the server restarts, a config made before v0.5.0 does not connect, and the client does not say why. What it shows depends on how your server listens and on the app. On TCP, the default of this project, the server closes the connection at once and the client tries again every few seconds, without end. On UDP the client waits, a minute by default, and then blames the network (`TLS key negotiation failed ... check your network connectivity`). Both were measured with the Linux `openvpn` client only. **What OpenVPN Connect or Tunnelblick shows was not tested.** The server cannot send a better text. Send this, with your time in it:
+
+   > On DAY at TIME the VPN gets a security upgrade. After that your current VPN profile stops working: it keeps trying to connect and never gets through, or it reports a connection or network error. That is this change, not your network. You will get a new profile file from me by HOW. Import it and connect with it. Keep the old profile until I tell you to delete it. The new profile needs an app built on OpenVPN 2.5 or newer. If it does not import or does not connect, tell me which app and which version you use.
+
+   Pick a channel for the new files that does not need the VPN. Each user is without the VPN from the upgrade until they import their new file.
+2. **Note your current version** (`git describe --tags --always`). You need it for a rollback.
+3. **Update the checkout**: `git fetch --tags && git checkout v0.5.0`.
+4. **If you mount your own `openvpn.conf`**: replace the `tls-auth` and `key-direction 0` lines by `tls-crypt-v2 /etc/openvpn/easyrsa/pki/tls-crypt-v2-server.key` and `auth SHA256`. The container refuses to start, and says why, with a `tls-auth` line left in, with a `tls-crypt` line, with no `tls-crypt-v2` line or more than one, and with an `auth` line that is missing, doubled or names anything but SHA256, SHA384 or SHA512. Write each of these options plainly: one per line, no `--` in front, no quotes. (The check takes one `--` in front; this advice is stricter on purpose.) The container also refuses, and names the line: a `config` line that includes another file; a `setenv opt` line, and any `setenv` line with a quote or a backslash in it; a quote, a backslash or an angle bracket in the first word of any line, so no quoted option name and no inline block such as `<ca>` (name the file by its path); a line longer than 255 bytes; and any character that is not a printable ASCII character, a tab or a line end, in a comment too. That last one refuses accented and other non-ASCII characters, and also control characters you cannot see: a form feed, a vertical tab, a carriage return in the middle of a line. A file saved with Windows line ends (CRLF) is fine. The invisible byte order mark some Windows editors put at the start of a file is not: save it as plain ASCII, or as UTF-8 without BOM.
+5. **If you use your own client template**: replace `key-direction 1` by `auth SHA256`, and the `<tls-auth>` block by
+   ```
+   <tls-crypt-v2>
+   {{ .TLSCryptV2 -}}
+   </tls-crypt-v2>
+   ```
+   With the old block left in, every download answers 503 and says so.
+6. **Upgrade every slave first, then the master. The master's step is the one that ends every old config.**
+   - *Every slave first, by hand* (the script does not upgrade a slave): on each slave update the checkout as in steps 2 and 3, build both images, start `openvpn` and then `ovpn-admin`. The slave's VPN port stays closed and its log says once a minute that it waits for the master's key. That is the plan: from now on the slave serves nobody, so no old config can go on working through it after the master has moved. Your users stay on the master. If you run UDP, a user whose config lists a waiting slave first may wait about a minute there before the client moves on (reasoned, not measured). Do not run the key command on a slave: the key comes from the master, and the command refuses.
+   - *With the script* (a master started from one compose file): `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.5.0 --accept-client-reissue`. It takes the backup, builds, creates the server key, and starts `openvpn` and then `ovpn-admin`. Without the flag it stops before it changes anything and tells you what step 1 told you.
+   - *By hand* (the script refuses a master that runs the sync proxy): take the backup, build both images with your usual compose files, then create the server key once:
+     `docker compose -p openvpn-master run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn`
+     It prints `tls-crypt-v2 server key created`. Then start `openvpn`, wait for it, and start `ovpn-admin`. **If you skip that command the new `openvpn` container does not start, and its log tells you to run it.**
+
+   The key is `easyrsa_master/pki/tls-crypt-v2-server.key`. Every tunnel drops at the restart.
+7. **Check it.** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest` shows 16 checks. `handshake_wrap` must say PASS. (`control_channel` is an older check with a similar name: it shows the TLS version, not this.) If it says `there is no record handshake-wrap`, the `openvpn` container was not recreated from the new image: rebuild and start it. If it says WARN for `a caller with no release marker`, a slave is still on the old version, or a script of yours fetches the sync archive: step 9.
+8. **Download a new config for every user** in the panel ("Download config", one user at a time) and send each to its user. Two downloads for one user give two different files; both work.
+9. **Check every slave.** After the master's first start on v0.5.0 each slave fetches the key with its next sync (at most 10 minutes with the default setting) and opens its VPN port by itself. Run the slave's self-test: `handshake_wrap` must say PASS. **If you upgraded the master before a slave:** that slave still takes the old configs and refuses the new ones, and it keeps the new key in a file that is readable beyond root. The master's self-test says WARN and names the address it saw; a day after the upgrade it says FAIL. Upgrade that slave now. If the address is not a slave but a script of your own that holds the sync token (a backup job), let it send the header `X-OVPN-Release` with a short word, for example `backup`: the warning is gone within the hour.
+10. **Look for users you missed.** Each attempt with an old config writes `TLS Error: could not determine wrapping from <address>` to the OpenVPN log. The server knows the address, not the user. The admin audit trail lists every config you downloaded, with the user and the time.
+11. **Keep the server key in your backups from now on.** It is in `easyrsa_master`, which the backup already covers. If it is lost or replaced, every config stops working again.
+12. **Post-quantum.** Nothing to do. A client with OpenSSL 3.5 or newer already negotiated the hybrid key agreement `X25519MLKEM768` with a v0.4.4 server and still does; an older client falls back to a classical one and still connects. v0.5.0 does not add this and does not enforce it.
+13. **Rollback.** Check out `v0.4.4`, rebuild both images, start `openvpn` and then `ovpn-admin`, on the master and on every slave. **Do not restore the data backup and do not delete `tls-crypt-v2-server.key`.** If `scripts/upgrade.sh` failed after it made the key, its own rollback text says the same. After a rollback the old configs work again, for every user who kept theirs. **A rollback cannot restore a user who has only a new config**, including every user created on v0.5.0: download a v0.4.4 config for them. If you do restore the backup and upgrade again later, you create a new server key and every v0.5.0 config already handed out stops working: you would re-issue a second time. The same holds if the key file is ever lost: the server then refuses to start, and the only way on is a new key and a new file for every user. When you are sure you will not roll back, delete `pki/ta.key` on the master and on every slave: nothing in v0.5.0 reads it, and from day 30 the master's self-test reminds you.
+14. **`--storage.backend=kubernetes.secrets`** (experimental, unsupported): config downloads fail on v0.5.0. Stay on v0.4.4.
+
+Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older than 2.6; what any app other than the Linux `openvpn` client shows a user whose old config is refused.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 

@@ -264,7 +264,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 - **One panel per state directory.** Sessions, the login lock and alert state are local to the panel. A slave is a separate read-only replica, not a second master.
 - **No TLS in the panel.** Terminate TLS in a reverse proxy.
-- **`--storage.backend=kubernetes.secrets` is experimental** and not supported (the Helm chart is gone, see [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md)). It cannot be combined with `--auth.password`: the panel exits at start. Master/slave sync is not supported with it.
+- **`--storage.backend=kubernetes.secrets` is experimental** and not supported (the Helm chart is gone, see [RELEASE-v0.2.1.md](RELEASE-v0.2.1.md)). It cannot be combined with `--auth.password`: the panel exits at start. Master/slave sync is not supported with it. **From v0.5.0 config downloads fail with it** (HTTP 503): it keeps no `tls-crypt-v2` server key, and the panel never makes one. Stay on v0.4.4 if you use it.
 - **Slave mode: the two-host path is not measured.** A fresh master and a fresh slave work together on one host, with the sync proxy in the master's network namespace; a slave on another machine has not been tried ([Slave mode](#slave-mode)). The master must run the sync proxy, and the slave needs `OVPN_MASTER_HOST`. A slave also lags the master by `--master.sync-frequency` (600 s by default), and a slave started together with its master waits one full period for its first sync ([Slave mode](#slave-mode)).
 - **Recreating `openvpn` alone strands the panel and the sync proxy.**
   - **What you see:** every container is Up, the slave is refused at the proxy and cannot sync, and the panel's `--selftest` still says PASS. Nothing in the output names the cause.

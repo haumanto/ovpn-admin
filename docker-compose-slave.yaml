@@ -121,7 +121,7 @@ services:
     command: /app/ovpn-admin --log.level="${LOG_LEVEL:-info}" --ovpn.network="192.168.100.0/24" --ovpn.network.ipv6="fd00:192:168:100::/64" --master.host="${OVPN_MASTER_HOST:?set OVPN_MASTER_HOST to the https:// sync address of the master, for example https://vpn-master.example.com:8443}" --role="slave" --ovpn.server="127.0.0.1:7777:tcp" --ovpn.server="127.0.0.1:7778:tcp" --easyrsa.path="/mnt/easyrsa" --easyrsa.index-path="/mnt/easyrsa/pki/index.txt" --ccd.path="/mnt/ccd"
     environment:
       # Generate the sync token with: openssl rand -hex 32 (same value as OVPN_MASTER_TOKEN of docker-compose.yaml).
-      # The slave panel serves every user's private key and the tls-auth key: keep it behind a TLS reverse proxy.
+      # The slave panel serves every user's private key, and makes the tls-crypt-v2 client key of every config download with the server key the sync brought: keep it behind a TLS reverse proxy.
       OVPN_SLAVE: "1"
       # automatic address range, must match OVPN_POOL_RANGE of the openvpn service above: the same shell variable feeds both (empty = the default split)
       OVPN_POOL_RANGE: "${OVPN_POOL_RANGE:-}"
