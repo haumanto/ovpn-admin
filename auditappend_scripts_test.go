@@ -473,6 +473,10 @@ func TestAuditT5_TheWriteFailureLineIsPrintedWhenItBeginsAndAtEverySixtiethRun(t
 	if len(got) != 3 || got[0] != want {
 		t.Errorf("%d lines %q, want 3 (runs 1, 60 and 120) of %q", len(got), got, want)
 	}
+	// nothing else is printed: the shell's own error text of a failed write must not come every minute beside the loop's line
+	if n, m := len(strings.Split(strings.TrimSpace(res.out), "\n")), len(auditProbeLines(res.out)); n != m {
+		t.Errorf("%d lines of output, %d of them the loop's own:\n%s", n, m, res.out)
+	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Errorf("the loop made the state directory: %v", err)
 	}

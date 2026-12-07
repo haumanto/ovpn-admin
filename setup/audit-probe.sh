@@ -48,16 +48,17 @@ audit_probe_record() {
   tmp="${rec}.tmp.$$"
   AUDIT_PROBE_CUT=""
   rm -f "${tmp}"
-  # a directory at the record's name would take the file in (mv into it) and report success: that is a failed write
+  # a directory at the record's name would take the file in (mv into it) and report success: that is a failed write. The shell's own
+  # error text of a failed write (it names the full disk every minute) is not printed: the loop says it once, in its own line.
   if ! [ -d "${rec}" ] && (
     umask 077
     printf '{"version": 1, "time": %s, "append": "%s", "space": "%s"}\n' "$(date +%s)" "$1" "$2" >"${tmp}"
-  ) && chmod 0600 "${tmp}" && mv -f "${tmp}" "${rec}"; then
+  ) 2>/dev/null && chmod 0600 "${tmp}" 2>/dev/null && mv -f "${tmp}" "${rec}" 2>/dev/null; then
     return 0
   fi
   rm -f "${tmp}"
   # one byte and not none: a file of one byte keeps its block, one cut to nothing gives it back (see the spec, "A full disk")
-  if [ -f "${rec}" ] && [ ! -L "${rec}" ] && truncate -s 1 "${rec}"; then
+  if [ -f "${rec}" ] && [ ! -L "${rec}" ] && truncate -s 1 "${rec}" 2>/dev/null; then
     AUDIT_PROBE_CUT=cut
   else
     AUDIT_PROBE_CUT=nocut
