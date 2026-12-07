@@ -22,7 +22,8 @@ import (
 
 const fakeServerKey = "-----BEGIN OpenVPN tls-crypt-v2 server key-----\nAAAA\n-----END OpenVPN tls-crypt-v2 server key-----\n"
 
-// the stand-in. FAKE_OPENVPN_MODE: "" a good key (random body), "exit1", "garbage", "extra" (text after the block), "two" (two blocks),
+// the stand-in. FAKE_OPENVPN_MODE: "" a good key (random body), "exit1", "keyexit1" (a good key on stdout, then exit 1), "stdouterr" (the errors on
+// stdout, as the daemon writes them, then exit 1), "garbage", "extra" (text after the block), "two" (two blocks),
 // "tlsauthtype" (a block of another type), "hang". FAKE_OPENVPN_LOG: where the arguments go, one per line.
 const fakeOpenvpnScript = `#!/bin/sh
 [ -n "$FAKE_OPENVPN_LOG" ] && { for a in "$@"; do printf '%s\n' "$a"; done >"$FAKE_OPENVPN_LOG"; }
@@ -31,6 +32,8 @@ body() { head -c 60 /dev/urandom | base64 -w 0 | fold -w 64; echo; }
 blk() { echo "-----BEGIN OpenVPN tls-crypt-v2 client key-----"; body; echo "-----END OpenVPN tls-crypt-v2 client key-----"; }
 case "$FAKE_OPENVPN_MODE" in
   exit1) echo "ERROR: invalid tls-crypt-v2 server key format" >&2; exit 1 ;;
+  keyexit1) blk; exit 1 ;;
+  stdouterr) echo "2026-12-07 13:40:14 crypto_pem_decode: PEM decode failed"; echo "2026-12-07 13:40:14 ERROR: OpenVPN tls-crypt-v2 server key pem decode failed"; exit 1 ;;
   garbage) echo "hello"; exit 0 ;;
   extra) blk; echo "trailing text"; exit 0 ;;
   two) blk; blk; exit 0 ;;
@@ -178,6 +181,8 @@ func TestMint_FailuresAreConfigUnavailableAndCarryNoKeyMaterial(t *testing.T) {
 			_ = os.Mkdir(p, 0o755)
 		}, "", configMsgNoServerKey},
 		{"openvpn exits 1", nil, "exit1", configMsgMintFailed},
+		{"openvpn writes a whole key to stdout and then exits 1 (F4: a failed run is never accepted)", nil, "keyexit1", configMsgMintFailed},
+		{"openvpn writes its errors to stdout and exits 1", nil, "stdouterr", configMsgMintFailed},
 		{"output is not a key", nil, "garbage", configMsgMintFailed},
 		{"no output at all", nil, "empty", configMsgMintFailed},
 		{"text after the block", nil, "extra", configMsgMintFailed},
@@ -444,6 +449,48 @@ func TestDownload_AtTraceLevelNothingOfTheConfigIsLogged(t *testing.T) {
 	}
 	if strings.Contains(string(src), `Rendered config for user`) {
 		t.Errorf("main.go still has the trace line that logs the whole rendered config")
+	}
+}
+
+// F3: the daemon writes its errors to stdout, so the log of a failed mint must carry the first ERROR line from there, and nothing else of stdout
+func TestMint_TheLogNamesTheCauseFromStdoutAndLogsNoKey(t *testing.T) {
+	for _, mode := range []string{"stdouterr", "keyexit1"} {
+		wantCause := mode == "stdouterr"
+		oAdmin, _, _ := tcvPanel(t)
+		t.Setenv("FAKE_OPENVPN_MODE", mode)
+		var buf bytes.Buffer
+		oldOut, oldLevel := log.StandardLogger().Out, log.GetLevel()
+		log.SetOutput(&buf)
+		log.SetLevel(log.TraceLevel)
+		if _, err := oAdmin.renderClientConfigChecked("alice"); err == nil {
+			t.Fatalf("%s: no error", mode)
+		}
+		log.SetOutput(oldOut)
+		log.SetLevel(oldLevel)
+		out := buf.String()
+		if wantCause && !strings.Contains(out, "exit status 1: ERROR: OpenVPN tls-crypt-v2 server key pem decode failed") {
+			t.Errorf("%s: the log does not name the cause that openvpn wrote to stdout:\n%s", mode, out)
+		}
+		if strings.Contains(out, "-----BEGIN") || strings.Contains(out, "crypto_pem_decode") {
+			t.Errorf("%s: the log holds more of stdout than the one ERROR line:\n%s", mode, out)
+		}
+	}
+}
+
+func TestOpenvpnErrorLine(t *testing.T) {
+	long := "ERROR: " + strings.Repeat("x", 500)
+	for in, want := range map[string]string{
+		"":                                      "",
+		"no cause here\n":                       "",
+		"a\n2026-12-07 13:40:14 ERROR: boom\nb": "ERROR: boom",
+		long:                                    long[:300],
+	} {
+		if got := openvpnErrorLine(in); got != want {
+			t.Errorf("%q: got %q, want %q", in[:min(len(in), 30)], got, want)
+		}
+	}
+	if got := openvpnErrorLine("x", "ERROR: from the second"); got != "ERROR: from the second" {
+		t.Errorf("second output: %q", got)
 	}
 }
 

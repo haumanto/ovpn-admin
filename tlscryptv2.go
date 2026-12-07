@@ -98,7 +98,13 @@ func mintTLSCryptV2ClientKey(username string) (string, error) {
 		case code >= 0:
 			why = fmt.Sprintf("exit status %d", code)
 		}
-		log.Errorf("tls-crypt-v2: no client key for %q: %s: %s", username, why, firstLine(strings.TrimSpace(stderr.String())))
+		// openvpn writes its errors to stdout (the log lines of the daemon, "<time> ERROR: ..."), not to stderr: the cause is the first of
+		// those lines. Only that one line is logged; the rest of stdout may hold a key and is never logged.
+		cause := openvpnErrorLine(stdout.String(), stderr.String())
+		if cause == "" {
+			cause = firstLine(strings.TrimSpace(stderr.String()))
+		}
+		log.Errorf("tls-crypt-v2: no client key for %q: %s: %s", username, why, cause)
 		return "", configUnavailableError{detail: "the tls-crypt-v2 key could not be produced: " + why, public: configMsgMintFailed}
 	}
 	if stdout.overflow {
@@ -111,6 +117,22 @@ func mintTLSCryptV2ClientKey(username string) (string, error) {
 		return "", configUnavailableError{detail: "the tls-crypt-v2 key could not be produced: unexpected output", public: configMsgMintFailed}
 	}
 	return key, nil
+}
+
+// openvpnErrorLine is the first line that holds "ERROR:" in the given outputs, from the word on and cut at 300 bytes; empty when there is none.
+func openvpnErrorLine(outputs ...string) string {
+	for _, out := range outputs {
+		for _, l := range strings.Split(out, "\n") {
+			if i := strings.Index(l, "ERROR:"); i >= 0 {
+				l = strings.TrimSpace(l[i:])
+				if len(l) > 300 {
+					l = l[:300]
+				}
+				return l
+			}
+		}
+	}
+	return ""
 }
 
 // tlsCryptV2ClientKeyPEM accepts the output of the mint only when it is exactly one PEM block of the type "OpenVPN tls-crypt-v2 client key",
