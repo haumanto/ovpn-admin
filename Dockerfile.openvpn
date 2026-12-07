@@ -65,4 +65,6 @@ RUN set -eu; \
     rm -rf /tmp/* /var/tmp/* /var/cache/apk/* /var/cache/distfiles/*
 COPY --from=openvpn-user-builder /out/openvpn-user /usr/local/bin/openvpn-user
 COPY setup/ /etc/openvpn/setup
-RUN chmod +x /etc/openvpn/setup/*.sh
+# the init command of v0.5.0 (setup/tls-crypt-v2-init.sh, with its functions in tls-crypt-v2.sh) comes with the other setup scripts by the COPY
+# above; the build fails when it is not there or not runnable, so that "docker compose run --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh" works
+RUN chmod +x /etc/openvpn/setup/*.sh && test -x /etc/openvpn/setup/tls-crypt-v2-init.sh && test -f /etc/openvpn/setup/tls-crypt-v2.sh

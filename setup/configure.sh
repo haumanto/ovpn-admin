@@ -323,6 +323,15 @@ set -x
 
 cd "${EASY_RSA_LOC}"
 
+# --- tls-crypt-v2 (v0.5.0, SPEC.md 1.2, 1.3 and 9) ---
+# The functions of the server key, the start gate and the record live in tls-crypt-v2.sh. The record of an earlier start goes first, before a
+# slave's wait and before anything else can stop this start: a start that waits, or stops at the gate, must leave no record (the self-test
+# reads the record as "this start passed its gate"). A record that cannot be removed stops the container, as ovpn-acl.sh does with its own
+# old state.
+# shellcheck source=tls-crypt-v2.sh
+. "$(dirname "${BASH_SOURCE[0]}")/tls-crypt-v2.sh"
+tcv2_remove_record || exit 1
+
 if [ -e "${SERVER_CERT}" ]; then
   echo "Found existing certs - reusing"
 else
@@ -343,7 +352,11 @@ else
     echo "ca" | easyrsa build-ca nopass
     easyrsa --batch build-server-full server nopass
     easyrsa gen-dh
-    openvpn --genkey secret ./pki/ta.key
+    # the server key of tls-crypt-v2, with the PKI. No ta.key is made: nothing in v0.5.0 reads it (SPEC.md D7)
+    if ! tcv2_create "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key"; then
+      echo "ERROR: the tls-crypt-v2 server key could not be created (openvpn --genkey tls-crypt-v2-server failed or wrote no key); stopping. The next start finds the PKI and no key, and stops with the command that creates it." >&2
+      exit 1
+    fi
   fi
 fi
 # The slave panel's own login (plain shell variables since the hand-over at the top, never in the environment of this process or of any
@@ -357,9 +370,22 @@ if [ "${OVPN_ROLE:-master}" = "slave" ]; then
     echo "ERROR: slave without pki/crl.pem: the sync from the master did not bring the CRL, OpenVPN would refuse every client" >&2
     exit 1
   fi
+  # A slave without the server key WAITS, with the VPN port closed, and never exits: its panel lives in the network namespace of this
+  # container, and an exited container leaves a panel that cannot sync, so the key could never arrive (SPEC.md 1.2). A plain poll of the file,
+  # not slave_wait_first_sync (it polls the panel with a login that is unset by now). Tracing is off around the loop: a traced look every
+  # 5 seconds would push the once-a-minute line out of a log capped by size.
+  { set +x; } 2>/dev/null
+  tcv2_slave_wait_key "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key"
+  set -x
 else
   easyrsa gen-crl
+  # A master: the key is made with the PKI (above) or by the init command and by nothing else. Missing, or present and not a key: stop.
+  # Never created here on an existing PKI, never replaced (SPEC.md 1.2).
+  tcv2_master_key_block "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key" || exit 1
 fi
+# the server key and private/server.key at 0600, on every start, master and slave, before the start gate. On a slave this also repairs a
+# file that a v0.4.4 panel wrote at 0644 (SPEC.md 1.2, 8)
+tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 
 # Select iptables backend.
 # Default: system iptables
@@ -989,5 +1015,16 @@ if [ "${#FENCE_EXTRA_PORTS[@]}" -gt 0 ]; then
   fence_extra_listing="$(printf 'tcp/%s ' "${FENCE_EXTRA_PORTS[@]}")"
   echo "admin panel fence: extra ports verified (OVPN_ADMIN_FENCE_EXTRA_PORTS), ${fence_extra_listing% } from tun+ is dropped"
 fi
+
+# Start gate (SPEC.md 1.3), on the final /etc/openvpn/openvpn.conf (the file copied above and the lines appended to it): it refuses what it
+# cannot read, and unless the file has exactly one tls-crypt-v2 option, no tls-auth, no tls-crypt, no config include and exactly one auth
+# option that names SHA256, SHA384 or SHA512, the container stops with one ERROR line. Only a start that passed writes the record that the
+# self-test reads (handshake_wrap): the sha256 is of the key file the daemon is about to load. The trace is off: the gate is a loop over the
+# lines of the file.
+{ set +x; } 2>/dev/null
+tcv2_gate /etc/openvpn/openvpn.conf || exit 1
+tcv2_write_record "${TCV2_GATE_KEY}" "${TCV2_GATE_AUTH}" || exit 1
+set -x
+echo "start gate: tls-crypt-v2 only, auth ${TCV2_GATE_AUTH}; record handshake-wrap written"
 
 exec openvpn "${OPENVPN_ARGS[@]}"
