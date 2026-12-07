@@ -6,6 +6,7 @@
 #   tcv2_key_ok FILE                 the ONE check of the server key, used at every call site (creation, the init command, the master's start,
 #                                    the slave's wait, the gate): layer 1 reads the whole key, layer 2 compares its sha256 with KEY.sha256.
 #                                    On failure TCV2_KEY_WHY holds the reason, a text that follows the path.
+#   tcv2_quiet CMD ARGS...           run CMD with tracing off, and put the caller's trace state back (K1: the key must never be traced)
 #   tcv2_remove_record               remove the record handshake-wrap of an earlier start; non-zero when it cannot be removed
 #   tcv2_master_key_block KEY        a master with no key, or with a key that is not one: ERROR text, non-zero. Never creates or replaces a key
 #   tcv2_slave_wait_key KEY          a slave without the key: waits, never exits, never creates
@@ -53,8 +54,29 @@ TCV2_KEY_LAYER=1
 # the one command that records the digest of a key the operator knows to be the good one (UPGRADING.md, v0.4.4 to v0.5.0)
 TCV2_RECORD_COMMAND="docker compose -p openvpn-master run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'"
 
+# ---- no trace of the key (K1) --------------------------------------------------------------------------------------------------------
+# configure.sh runs under "set -x". The key check builds the body of the server key in a shell variable (body="${body}${line}"), and a
+# traced run prints every expansion of that line: the whole 172-character body went into the container log, and so into every log
+# collected from it. The functions that hold the key, or the key's digest next to its name, run through tcv2_quiet: tracing is switched
+# off before the function starts and put back, as the caller had it, before the call returns. It sits in the functions and not at the call
+# sites, so that no caller can bring the leak back by wrapping a call in "set -x"; and one helper restores it on every return, the failures
+# included. What a quiet function prints itself (an echo, TCV2_KEY_WHY) is not trace and is not touched.
+#   tcv2_quiet CMD ARGS...   run CMD with tracing off; the trace state of the caller and CMD's return status come back unchanged
+tcv2_quiet() {
+  local _xt=""
+  case "$-" in *x*) _xt=1; { set +x; } 2>/dev/null ;; esac
+  "$@"
+  local _rc=$?
+  if [ -n "${_xt}" ]; then set -x; fi
+  return "${_rc}"
+}
+
 # tcv2_key_layer1 FILE: sets TCV2_KEY_WHY on failure
 tcv2_key_layer1() {
+  tcv2_quiet _tcv2_key_layer1 "$@"
+}
+
+_tcv2_key_layer1() {
   local LC_ALL=C f="$1" line n=0 body="" size nonul decoded b64re='^[A-Za-z0-9+/=]+$'
   TCV2_KEY_WHY=""
   if [ -L "${f}" ]; then
@@ -127,6 +149,10 @@ tcv2_key_layer1() {
 
 # tcv2_key_digest FILE: prints the sha256 of FILE in hex; non-zero when it cannot be taken
 tcv2_key_digest() {
+  tcv2_quiet _tcv2_key_digest "$@"
+}
+
+_tcv2_key_digest() {
   local sha
   sha="$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)" || return 1
   case "${sha}" in
@@ -138,6 +164,10 @@ tcv2_key_digest() {
 
 # tcv2_key_layer2 FILE: sets TCV2_KEY_WHY on failure. Never creates the digest file.
 tcv2_key_layer2() {
+  tcv2_quiet _tcv2_key_layer2 "$@"
+}
+
+_tcv2_key_layer2() {
   local f="$1" side="$1.sha256" got want
   TCV2_KEY_WHY=""
   if [ ! -e "${side}" ] && [ ! -L "${side}" ]; then
@@ -167,6 +197,15 @@ tcv2_key_ok() {
   tcv2_key_layer2 "$1"
 }
 
+# _tcv2_write_digest NEW KEY SIDENEW SIDE: the digest of NEW, in the form sha256sum prints for the name KEY has, into SIDENEW, then SIDE. Run
+# through tcv2_quiet by tcv2_create: the line that writes it holds the sha256 of the key and the key's name together.
+_tcv2_write_digest() {
+  local new="$1" key="$2" sidenew="$3" side="$4" sha
+  sha="$(_tcv2_key_digest "${new}")" || return 1
+  { printf '%s  %s\n' "${sha}" "${key##*/}" >"${sidenew}" && chmod 0644 "${sidenew}"; } || return 1
+  mv -f "${sidenew}" "${side}"
+}
+
 # Creation, exactly: umask 077, openvpn --genkey tls-crypt-v2-server KEY.new, layer 1 on KEY.new, the digest of those same bytes into
 # KEY.sha256, mv -f, and the whole check on the result. Not a fallback to tls-auth in any case; a failure leaves no half key (the .new
 # files and the key are removed) and returns non-zero.
@@ -182,9 +221,7 @@ tcv2_create() {
     rm -f "${new}"
     return 1
   fi
-  if ! sha="$(tcv2_key_digest "${new}")" ||
-    ! { printf '%s  %s\n' "${sha}" "${key##*/}" >"${sidenew}" && chmod 0644 "${sidenew}"; } ||
-    ! mv -f "${sidenew}" "${side}"; then
+  if ! tcv2_quiet _tcv2_write_digest "${new}" "${key}" "${sidenew}" "${side}"; then
     echo "ERROR: the digest of the new key cannot be written to ${side}" >&2
     rm -f "${new}" "${sidenew}" "${side}"
     return 1

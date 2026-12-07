@@ -353,7 +353,13 @@ else
     easyrsa --batch build-server-full server nopass
     easyrsa gen-dh
     # the server key of tls-crypt-v2, with the PKI. No ta.key is made: nothing in v0.5.0 reads it (SPEC.md D7)
-    if ! tcv2_create "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key"; then
+    # Tracing is off around the call (as around the slave's wait and the gate): the key's body and its digest are in variables in there.
+    # The library is quiet by itself (tcv2_quiet); this is the second lock. The status is kept with "|| tcv2_rc=$?" because this script runs
+    # under set -e: a bare failing call would stop it before tracing is back on and before the ERROR line below.
+    { set +x; } 2>/dev/null
+    tcv2_rc=0; tcv2_create "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key" || tcv2_rc=$?
+    set -x
+    if [ "${tcv2_rc}" -ne 0 ]; then
       echo "ERROR: the tls-crypt-v2 server key could not be created (openvpn --genkey tls-crypt-v2-server failed or wrote no key); stopping. The next start finds the PKI and no key, and stops with the command that creates it." >&2
       exit 1
     fi
@@ -381,7 +387,10 @@ else
   easyrsa gen-crl
   # A master: the key is made with the PKI (above) or by the init command and by nothing else. Missing, or present and not a key: stop.
   # Never created here on an existing PKI, never replaced (SPEC.md 1.2).
-  tcv2_master_key_block "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key" || exit 1
+  { set +x; } 2>/dev/null
+  tcv2_rc=0; tcv2_master_key_block "${EASY_RSA_LOC}/pki/tls-crypt-v2-server.key" || tcv2_rc=$?
+  set -x
+  [ "${tcv2_rc}" -eq 0 ] || exit 1
 fi
 # the server key and private/server.key at 0600, on every start, master and slave, before the start gate. On a slave this also repairs a
 # file that a v0.4.4 panel wrote at 0644 (SPEC.md 1.2, 8)
