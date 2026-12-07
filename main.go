@@ -801,6 +801,8 @@ func main() {
 	go ovpnAdmin.certLifecycleLoop(nil) // expiry notices (first scan after 5 minutes) and the end of renewal grace periods
 	// self-test: first run 10 minutes after the start, then every 24 hours, unless OVPN_SELFTEST_ENABLED=false
 	go ovpnAdmin.selfTestLoop(selfTestFirstDelay, selfTestInterval, nil)
+	// the fast alert for the connection hooks' event file: first look 5 minutes after the start, then every 30 seconds; master and slave
+	startAuditFaultWatcher()
 	loadHashSnapshot(time.Now()) // what the panel view shows after a restart, until the first check of this process
 
 	ovpnAdmin.modules = append(ovpnAdmin.modules, "core")
