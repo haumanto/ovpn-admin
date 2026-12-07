@@ -332,6 +332,7 @@ func (f *stFixture) st() *selfTest {
 		appVersion:    func() string { return "0.1.12" },
 		sleep:         func(time.Duration) {},
 		rehashApplier: func() *rehashSpoolApplier { return f.applier },
+		auditProbeFn:  auditProbeOKFn,
 	}
 }
 
@@ -377,7 +378,7 @@ func useSelfTest(t *testing.T, s *selfTest) {
 	t.Cleanup(func() { newSelfTestFor = old })
 }
 
-var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "sync", "versions", "pki_readable", "rehash_spool", "rehash_drain", "hash_cost"}
+var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "audit_append", "sync", "versions", "pki_readable", "rehash_spool", "rehash_drain", "hash_cost"}
 
 // ---------------------------------------------------------------------------------------------------------------
 // the report as a whole
@@ -401,7 +402,7 @@ func TestSelfTestHealthyFixtureIsAllPass(t *testing.T) {
 	if r.Verdict != selfTestPass || selfTestExitCode(r) != 0 {
 		t.Fatalf("verdict %s, exit %d", r.Verdict, selfTestExitCode(r))
 	}
-	if pass, warn, fail := r.counts(); pass != 14 || warn != 0 || fail != 0 {
+	if pass, warn, fail := r.counts(); pass != 15 || warn != 0 || fail != 0 {
 		t.Fatalf("counts %d/%d/%d", pass, warn, fail)
 	}
 	if _, err := time.Parse(time.RFC3339, r.GeneratedAt); err != nil {
@@ -422,7 +423,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	if len(lines) != 1+14+1 {
+	if len(lines) != 1+15+1 {
 		t.Fatalf("%d lines:\n%s", len(lines), out.String())
 	}
 	if !strings.HasPrefix(lines[0], "ovpn-admin ") || !strings.Contains(lines[0], "self-test") {
@@ -435,7 +436,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 			t.Errorf("line %d is not aligned: %q", i, line)
 		}
 	}
-	if lines[len(lines)-1] != "verdict: PASS (14 PASS, 0 WARN, 0 FAIL)" {
+	if lines[len(lines)-1] != "verdict: PASS (15 PASS, 0 WARN, 0 FAIL)" {
 		t.Fatalf("verdict line: %q", lines[len(lines)-1])
 	}
 }
@@ -2105,7 +2106,7 @@ func TestSelfTestEndpointShapeAndAuth(t *testing.T) {
 		} `json:"checks"`
 	}
 	stMust(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	if body.Verdict != "PASS" || len(body.Checks) != 14 {
+	if body.Verdict != "PASS" || len(body.Checks) != 15 {
 		t.Fatalf("%+v", body)
 	}
 	if _, err := time.Parse(time.RFC3339, body.GeneratedAt); err != nil {
@@ -2180,7 +2181,7 @@ func TestSelfTestEndpointRecordsTheRunInTheTrail(t *testing.T) {
 	}
 	recs := auditActions(t, a)
 	last := recs[len(recs)-1]
-	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=14 warn=0 fail=0") {
+	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=15 warn=0 fail=0") {
 		t.Fatalf("%+v", last)
 	}
 }
@@ -2222,7 +2223,7 @@ func TestSelfTestScheduledFailSendsOneMessageAndLogsAnError(t *testing.T) {
 		t.Fatalf("%d messages: %q", len(texts), texts)
 	}
 	msg := texts[0]
-	for _, want := range []string{"self-test FAILED: 2 of 14", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
+	for _, want := range []string{"self-test FAILED: 2 of 15", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q:\n%s", want, msg)
 		}

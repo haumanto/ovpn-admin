@@ -464,8 +464,9 @@ done
 echo "script-security 2" | tee -a /etc/openvpn/openvpn.conf
 echo "client-connect /etc/openvpn/scripts/client-connect.sh" | tee -a /etc/openvpn/openvpn.conf
 echo "client-disconnect /etc/openvpn/scripts/client-disconnect.sh" | tee -a /etc/openvpn/openvpn.conf
-# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file and the reports of the login hook
-# (rehash-failed/, see layout.sh) live in a tree nobody owns (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh).
+# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file, its transient .audit-probe (the write test of the
+# append probe, see audit-probe.sh) and the reports of the login hook (rehash-failed/, see layout.sh) live in a tree nobody owns
+# (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh).
 # Everything that drives bans, locks or the admin audit is
 # in the root-only tree /var/lib/ovpn-admin (0700): a compromised VPN process cannot rewrite it. layout.sh creates both trees, refuses
 # symbolic links, copies the ban state of an older deployment once, and does nothing on a second run (see the header of layout.sh).
@@ -476,6 +477,12 @@ ovpn_layout_prepare
 # the standing write probe (functions only; the loop is started below, beside the log rotation loop)
 # shellcheck source=rehash-probe.sh
 . "$(dirname "${BASH_SOURCE[0]}")/rehash-probe.sh"
+# the standing append probe: can the connection hooks append to their event file? Its first run is made here, in the foreground (the start
+# waits for it, at most 30 seconds, and goes on whatever it answers), then a loop of its own runs it every minute. Not gated on password
+# authentication, the role or the ban engine.
+# shellcheck source=audit-probe.sh
+. "$(dirname "${BASH_SOURCE[0]}")/audit-probe.sh"
+audit_probe_start
 
 if [ "${OVPN_PASSWD_AUTH:-false}" = "true" ]; then
   cp -f /etc/openvpn/setup/auth.sh /etc/openvpn/scripts/auth.sh

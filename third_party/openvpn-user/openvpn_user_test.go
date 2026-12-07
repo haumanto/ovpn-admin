@@ -387,3 +387,183 @@ func TestT55_AuthCommandWritesTheReportWhereTheFlagSays(t *testing.T) {
 		t.Errorf("no flag: stderr %q, want the one unchanged warning line", res.stderr)
 	}
 }
+
+// ---- audit-probe (the eighth modification): T1 and T4 of the audit-append design, the real command as a subprocess -------------
+
+var auditProbeLineRe = regexp.MustCompile(`^openvpn-user: audit probe user=([0-9]+) append=([a-z]+) space=([a-z]+)\n$`)
+
+// auditTree makes <base>/audit/ owned by uid:gid, mode 0700, and returns the event file's path in it.
+func auditTree(t *testing.T, uid, gid int) (dir, file string) {
+	t.Helper()
+	base := worldDir(t)
+	dir = filepath.Join(base, "audit")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(dir, uid, gid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, filepath.Join(dir, "audit.tsv")
+}
+
+func auditWords(t *testing.T, res cmdResult) (uid int, appendWord, spaceWord string) {
+	t.Helper()
+	m := auditProbeLineRe.FindStringSubmatch(res.stdout)
+	if res.code != 0 || m == nil {
+		t.Fatalf("exit %d, stdout %q, stderr %q: want exit 0 and the one line of the command", res.code, res.stdout, res.stderr)
+	}
+	uid, _ = strconv.Atoi(m[1])
+	return uid, m[2], m[3]
+}
+
+// T1: run as root, the command becomes the hook user, finds a healthy file and leaves the tree as it was.
+func TestAuditT1_ProbeAsRootBecomesTheHookUserAndSaysOkOk(t *testing.T) {
+	needRoot(t)
+	uid, gid := lookupIDs(t, "nobody", "nogroup")
+	dir, file := auditTree(t, uid, gid)
+	if err := os.WriteFile(file, []byte("auth_ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(file, uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	res := runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=nobody", "--as-group=nogroup")
+	gotUID, a, s := auditWords(t, res)
+	if gotUID != uid || a != "ok" || s != "ok" {
+		t.Errorf("user=%d append=%s space=%s, want user=%d ok ok", gotUID, a, s, uid)
+	}
+	if res.stderr != "" {
+		t.Errorf("stderr %q, want nothing when both fields are ok", res.stderr)
+	}
+	if b, _ := os.ReadFile(file); string(b) != "auth_ok\n" {
+		t.Errorf("the event file is %q", b)
+	}
+	if got := names(t, dir); len(got) != 1 || got[0] != "audit.tsv" {
+		t.Errorf("the directory holds %v", got)
+	}
+}
+
+// T1: the open creates an absent file, owned by the hook user, empty, mode 0600.
+func TestAuditT1_ProbeMakesAnAbsentFileAsTheHookUser(t *testing.T) {
+	needRoot(t)
+	uid, gid := lookupIDs(t, "nobody", "nogroup")
+	_, file := auditTree(t, uid, gid)
+	res := runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=nobody", "--as-group=nogroup")
+	if _, a, s := auditWords(t, res); a != "ok" || s != "ok" {
+		t.Fatalf("append=%s space=%s, want ok ok", a, s)
+	}
+	fi, err := os.Lstat(file)
+	if err != nil || fi.Size() != 0 || fi.Mode().Perm() != 0600 {
+		t.Fatalf("the made file: %v, %v", fi, err)
+	}
+	if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != uid || int(st.Gid) != gid {
+		t.Errorf("the made file belongs to %d:%d, want %d:%d", st.Uid, st.Gid, uid, gid)
+	}
+}
+
+// T1: an unwritable file (root's, 0600) and an unwritable directory, which need another user than root.
+func TestAuditT1_ProbeSaysEaccesForAFileAndADirectoryTheHookUserCannotWrite(t *testing.T) {
+	needRoot(t)
+	uid, gid := lookupIDs(t, "nobody", "nogroup")
+	t.Run("root's file in the hook user's directory", func(t *testing.T) {
+		_, file := auditTree(t, uid, gid)
+		if err := os.WriteFile(file, []byte("keep\n"), 0600); err != nil { // owned by root
+			t.Fatal(err)
+		}
+		res := runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=nobody", "--as-group=nogroup")
+		if _, a, s := auditWords(t, res); a != "eacces" || s != "ok" {
+			t.Errorf("append=%s space=%s, want eacces ok", a, s)
+		}
+		if !strings.Contains(res.stderr, "permission denied") {
+			t.Errorf("stderr %q does not carry the error text", res.stderr)
+		}
+		if b, _ := os.ReadFile(file); string(b) != "keep\n" {
+			t.Errorf("the file changed: %q", b)
+		}
+	})
+	t.Run("an absent file in root's directory", func(t *testing.T) {
+		dir, file := auditTree(t, 0, 0)
+		if err := os.Chmod(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		res := runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=nobody", "--as-group=nogroup")
+		if _, a, s := auditWords(t, res); a != "eacces" || s != "eacces" {
+			t.Errorf("append=%s space=%s, want eacces eacces", a, s)
+		}
+		if got := names(t, dir); len(got) != 0 {
+			t.Errorf("the directory holds %v", got)
+		}
+	})
+}
+
+// T1: the three flags are required.
+func TestAuditT1_ProbeRequiresItsFlags(t *testing.T) {
+	d := worldDir(t)
+	for _, args := range [][]string{
+		{"audit-probe", "--as-user=root", "--as-group=root"},
+		{"audit-probe", "--audit-log=" + filepath.Join(d, "a.tsv"), "--as-group=root"},
+		{"audit-probe", "--audit-log=" + filepath.Join(d, "a.tsv"), "--as-user=root"},
+	} {
+		if res := runMain(t, nil, "", args...); res.code == 0 || !strings.Contains(res.stderr, "required flag") {
+			t.Errorf("%v: exit %d, stderr %q; want a non-zero exit that names the missing flag", args, res.code, res.stderr)
+		}
+	}
+	if got := names(t, d); len(got) != 0 {
+		t.Errorf("a command refused for its flags left %v", got)
+	}
+}
+
+// T1: a process that already is the user and the group needs no privilege.
+func TestAuditT1_ProbeAsTheSameUserNeedsNoPrivilege(t *testing.T) {
+	u, err := user.Current()
+	if err != nil {
+		t.Skip(err)
+	}
+	g, err := user.LookupGroupId(strconv.Itoa(os.Getegid()))
+	if err != nil {
+		t.Skip(err)
+	}
+	_, file := auditTree(t, os.Geteuid(), os.Getegid())
+	res := runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user="+u.Username, "--as-group="+g.Name)
+	gotUID, a, s := auditWords(t, res)
+	if gotUID != os.Geteuid() || a != "ok" || s != "ok" {
+		t.Errorf("user=%d append=%s space=%s", gotUID, a, s)
+	}
+}
+
+// T4: started by a user that cannot become the hook user, or asked for one that does not exist: a non-zero exit, no line,
+// nothing opened and nothing written.
+func TestAuditT4_ProbeThatCannotBecomeTheUserOpensAndWritesNothing(t *testing.T) {
+	var cred *syscall.Credential
+	asUser, asGroup := "root", "root"
+	var uid, gid int
+	if os.Geteuid() == 0 {
+		uid, gid = lookupIDs(t, "nobody", "nogroup")
+		cred = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+		lookupIDs(t, "daemon", "daemon")
+		asUser, asGroup = "daemon", "daemon"
+	} else {
+		uid, gid = os.Geteuid(), os.Getegid()
+	}
+	dir, file := auditTree(t, uid, gid)
+	check := func(name string, res cmdResult) {
+		t.Helper()
+		if res.code == 0 || res.stdout != "" {
+			t.Errorf("%s: exit %d, stdout %q: a process that cannot become the user must fail and print no line", name, res.code, res.stdout)
+		}
+		if !strings.Contains(res.stderr, "cannot") {
+			t.Errorf("%s: stderr %q does not say what failed", name, res.stderr)
+		}
+		if got := names(t, dir); len(got) != 0 {
+			t.Errorf("%s: the directory holds %v: nothing may be opened or made", name, got)
+		}
+	}
+	check("not allowed to change user", runMain(t, cred, "", "audit-probe", "--audit-log="+file, "--as-user="+asUser, "--as-group="+asGroup))
+	check("unknown user", runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=no-such-user-ovpn", "--as-group="+asGroup))
+	check("unknown group", runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user="+asUser, "--as-group=no-such-group-ovpn"))
+}

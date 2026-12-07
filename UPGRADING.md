@@ -4,6 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
+* [Next release: the connection hooks' event file is proven (version not chosen)](#next-release-the-connection-hooks-event-file-is-proven-version-and-release-slot-not-chosen)
 * [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
 * [v0.3.1 → v0.4.0](#v031--v040)
@@ -27,6 +28,66 @@ Pick your section:
 * [upstream → v0.1.x](#upstream--v01x)
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
+
+## Next release: the connection hooks' event file is proven (version and release slot not chosen)
+
+Status: built, not released. The version number, the tag and the release slot are not chosen. Replace this heading with the version when it is. Nothing is deployed for you: these steps are yours to run.
+
+**What it does.** The connection hooks write one line per login, connect and disconnect into one file (the event file, `/etc/openvpn/audit/audit.tsv` in the `openvpn` container). When they cannot append to it, VPN logins keep working and the events are lost for good, and until now nothing said so: the self-test was PASS and the page showed an old last login as if it were current. Now, once a minute, the `openvpn` container opens that file for appending as the hook user, writes no byte into it, and writes and removes 4096 bytes beside it. Root records the two answers. The new check `audit_append` of the self-test, a read-only route `GET /api/audit-append`, one banner on the users view and a Telegram alert read that record.
+
+**Both images change and must be upgraded together.** `openvpn` carries the proof (a new command of `openvpn-user`, a loop, one change of the layout step). `ovpn-admin` carries the check, the alert, the route and the banner. **Restarting the `openvpn` container ends live VPN sessions.** Plan it for a quiet moment; clients reconnect on their own.
+
+- **A new panel beside an old `openvpn` container reports FAIL, for good.** There is no record, so `audit_append` says `cannot prove that connection events are recorded: there is no record audit-probe.json` and what to do. `--selftest` exits 1, the banner says "not proven" on every load of the users view, and the scheduled run repeats the FAIL daily. It says that it cannot prove the events are kept, which is true. A panel-only upgrade is not possible for this release.
+- **An old panel beside a new `openvpn` container reports nothing new and nothing wrong.** The blind spot stays open there.
+- **A panel that does not share the state directory** (no `OVPN_STATE_DIR`) is the first case.
+- **One stopped `openvpn` container can show two banners.** With password authentication on and an account below bcrypt cost 12, the password-hash block says the standing write test has not reported, and the new banner says it is not proven that events are recorded. They are about different things and show for one cause. The block shows the last scheduled observation, the new banner the last minute.
+
+**What a default install sees.** Telegram is off by default in both shipped compose files, so **nothing is pushed**. The signals are the line `audit_append` of `--selftest` and `GET /api/selftest`, the banner on the users view (at the next load of the page or of the user list: a page that is already open shows nothing new), and one error line in the panel log. With Telegram on, the panel sends one message when the fault has lasted 2 minutes (at once when there is no fresh record) and one when it has been over for 5 minutes. A fault under 2 minutes sends nothing.
+
+**What it does not prove, in operator words.**
+
+- **A PASS means the file opened for appending, not that an event was written.** A write that is refused after a good open is not proven, other than lack of space: a file at its size limit, a media error, a security module that allows the open and refuses the write. The only trace of such a write is the line `audit: cannot write to` that a hook prints for each event it loses, into the log of the `openvpn` container (`docker compose -p openvpn-master logs openvpn | grep -c 'audit: cannot write to'`). That line is also the one count there is of lost events; the proof itself counts none.
+- **After a full disk, the first connection event after the space is back can be lost too.** The hook's write is cut at the end of the space and leaves a line with no line end; the next event is appended to that line and the panel drops the joined line. The check and the banner say nothing of it, because the two tests pass once the space is free. The first recovery message says so.
+- **It is a sample, once a minute.** A fault that starts and ends between two runs is never seen, and for up to a minute after a fault starts the record still says `ok`. Space can be gone between two runs. Space is proven beside the file, not in it, so the FAIL can come before the first lost line, and a filesystem with no free inode gives the same FAIL while appends to the existing file still work (the text says "may").
+- **One mount is assumed.** If the event file is a mount of its own, the space test proves the directory's filesystem, not the file's. The shipped compose files mount the directory.
+- **The hook user can spoil its own proof.** A process of the hook user can make a test fail or pass for a moment. It cannot write the record.
+- **A single fault under 2 minutes sends no message.** It is a FAIL of the check and a banner while it lasts.
+- **The proof opens the path the openvpn container is configured with; the panel reads the path it is configured with.** Nothing compares the two.
+- **An `OVPN_AUDIT_LOG` other than the default `/etc/openvpn/audit/audit.tsv` does not move the hooks' file, and should be removed.** OpenVPN gives a hook its own set of variables, so the hooks always write the default file. The probe opens that file, so its answer is true of the file that matters. The layout, the ban engine's reader and the older `rehash-probe` still follow the variable and the hooks do not. The start prints the line `audit probe: OVPN_AUDIT_LOG is set to <value>, but the connection hooks do not see that variable ...` when the two differ. Both shipped compose files set the variable to the default, so a shipped install has one path.
+- **With Telegram off nobody is pushed.** Somebody has to look.
+- **The last-login column and the login history carry no mark.** With the event file frozen they show old data, and the banner above the list is what says they are old. The tooltip and the empty history now say that new logins "may" be missing while the banner reports a fault.
+- **Not run by anybody:** a link, a FIFO or a socket at the path on a full production stack, a quota, slave mode and a full disk with both trees on one filesystem other than `tmpfs`.
+- **A full disk can stop the record too.** Where both trees share a filesystem and root has no reserve left, the record cannot be replaced. The loop then cuts it to one byte, and the check and the banner are blind at once, with a fix that names the disk. Where the record cannot be cut either, they show the last record, with its age, for up to 5 minutes, and that record may say `ok`; after that they are blind. On a copy-on-write filesystem (btrfs, ZFS) the cut needs space and the line `audit probe: ... and cannot cut it short` is what you see.
+- **A hook can block on a FIFO.** With a FIFO that has no reader at the path, the hook's own open waits for a reader. The probe returns at once and says `enxio`. Only the hook user or root can put a FIFO there.
+- **The recovery message's minutes can include a restart of the panel.** After a restart inside an open fault the panel counts from the restart, so the minutes can include time in which the panel was down and the fault was already over. The text says "about".
+
+**Also in this release.**
+
+- **A directory at the event file's path no longer stops the start.** The layout step prints one line, `ERROR: audit event file: <path> exists and is not a regular file; the connection hooks cannot record events until it is moved away (the start continues)`, and goes on. A symbolic link at that path still stops the start, and so does an owner or mode the layout cannot set.
+- **The first run of the write test is made in the foreground at the start**, under a 30 second limit, so the start can wait that long when the test hangs. It cannot stop the start.
+- **While `audit_append` is FAIL, the scheduled log carries no WARN line of another check.** On a FAIL verdict the scheduled run logs only the failed checks. A new panel beside an old `openvpn` container keeps the verdict at FAIL, so a WARN of another check does not reach the scheduled log until the pair is whole. The check asked by hand shows every line as before.
+- **An operator's own compose file without `init: true`** gets two orphan processes a minute instead of one (the write test's `timeout` leaves one, as the password probe's does). Keep `init: true` as the shipped files have it.
+- **Three sentences of the page changed.** The "no last login" tooltip and the empty login history no longer give "before v0.1.1" as the only reason.
+
+**No new environment variable, no flag, no migration, no compose change.** Three new files appear: `audit-probe.json` and `audit-fault-notify.json` in the state directory (`/var/lib/ovpn-admin/`), and, for a moment each minute, `.audit-probe` beside the event file. An older version does not read them. The route is new, read-only and admin only.
+
+1. **Back up before you upgrade**, as for every release. No data format changes; the backup block of step 4 in [v0.2.1 → v0.3.0](#v021--v030) applies as it is.
+2. **Update the checkout** to the release that carries this change: `git fetch --tags && git checkout <that tag>`.
+3. **Rebuild both images and recreate both containers:**
+   ```bash
+   docker compose -p openvpn-master build ovpn-admin openvpn
+   docker compose -p openvpn-master up -d
+   ```
+   **This is the step that ends live sessions.**
+4. **Check that the proof speaks:**
+   ```bash
+   docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest | grep '^audit_append'
+   docker compose -p openvpn-master logs openvpn | grep 'audit probe:'
+   ```
+   Expect an `audit_append` line that is PASS (`opened for appending as the hook user under a minute ago`), or a FAIL that names its reason and its fix. The log has the line `audit probe: append=ok space=ok` from the start, and no other `audit probe:` line while the answer does not change.
+5. **Run the write test by hand** when a fix text sends you there (the command and what its line means are in the README, under "Connection events").
+
+**The way back** is a rebuild from the earlier release. The older images ignore the new files and the new route.
 
 ## v0.4.1 → v0.4.2
 

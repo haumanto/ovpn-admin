@@ -38,13 +38,27 @@ RUN set -eu; \
     fi
 
 FROM alpine:${ALPINE_VERSION}
+# Re-declared so that RUN can read it (an ARG before FROM is not visible after it); no new default, the value of line 1 is inherited.
+ARG ALPINE_VERSION
+# openvpn is pinned to ONE exact apk version per Alpine branch (name-version-revision, "-rN" included: "openvpn=2.7.10" does not match).
+# Without it two builds of one commit shipped two daemons (2.7.9 from a cached layer, 2.7.10 from a fresh build). The pin is per branch
+# because ALPINE_VERSION=3.23 (old libseccomp hosts, see above) has a different openvpn: 2.7.10-r0 does not exist there and would
+# break that build. Alpine keeps only the current version per branch: when it moves on, this build FAILS with
+# "unable to select packages: ... breaks: world[openvpn=...]" instead of drifting. Fix: set the new version in the case below
+# (apk policy openvpn, in alpine:<branch>). The weekly scan (.github/workflows/security-scan.yaml) builds this file and shows it.
 # "iptables" (nft backend) also provides the ip6tables commands, "ip6tables" is listed to make the dependency explicit
 # sqlite: configure.sh fixes users.db rows migrated from openvpn-user <= 1.0.4 (secret IS NULL)
 # fail2ban: bans repeated auth failures and revoked-certificate attempts (jail ovpn-admin, started by configure.sh)
 # "apk upgrade zlib": the base image snapshot can carry a zlib older than the branch (CVE-2026-4738, fixed in 1.4-r0) and
 # "apk add" does not upgrade a package that is already installed. Upgrading only the named package changes nothing else.
 # "apk upgrade busybox": same reason, for CVE-2026-140044 (fixed in 1.37.0-r31 on Alpine 3.23, 1.37.0-r32 on 3.24).
-RUN apk add --update bash openvpn easy-rsa iptables iptables-legacy ip6tables sqlite fail2ban && \
+RUN set -eu; \
+    case "${ALPINE_VERSION}" in \
+      3.24|3.24.*) OPENVPN_PKG="openvpn=2.7.10-r0" ;; \
+      3.23|3.23.*) OPENVPN_PKG="openvpn=2.6.23-r1" ;; \
+      *) echo "Dockerfile.openvpn: no openvpn pin for ALPINE_VERSION=${ALPINE_VERSION}; add one to the case in this RUN (apk policy openvpn)" >&2; exit 1 ;; \
+    esac; \
+    apk add --update bash "${OPENVPN_PKG}" easy-rsa iptables iptables-legacy ip6tables sqlite fail2ban && \
     apk upgrade zlib && \
     apk upgrade busybox && \
     ln -s /usr/share/easy-rsa/easyrsa /usr/local/bin && \

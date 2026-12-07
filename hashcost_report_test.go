@@ -58,7 +58,7 @@ func TestHashCostReportT62_ALiveReportIsFailWhileItExists(t *testing.T) {
 	admin := hc.sched()
 	admin.selfTestScheduled()
 	got := hc.texts()
-	if len(got) != 1 || !strings.HasPrefix(got[0], "\u26d4 ovpn-admin self-test FAILED: 1 of 14 checks\nhash_cost: the login hook reported a failed re-hash for 1 of the 2 accounts") || strings.Contains(got[0], "WARNING") {
+	if len(got) != 1 || !strings.HasPrefix(got[0], "\u26d4 ovpn-admin self-test FAILED: 1 of 15 checks\nhash_cost: the login hook reported a failed re-hash for 1 of the 2 accounts") || strings.Contains(got[0], "WARNING") {
 		t.Fatalf("%q", got)
 	}
 	if _, ok := hc.notice(); ok {
@@ -244,7 +244,7 @@ func TestHashCostReportT67_OneLineOneOrder(t *testing.T) {
 		if !strings.HasSuffix(raw, "Also: the login hook reported a failed re-hash for 1 accounts") || !strings.HasPrefix(c.Detail, "2 of 2 accounts hold") {
 			t.Fatalf("%s", raw)
 		}
-		if hcNames(r.hash.rehashFailedAccounts()) != "alice" || len(r.Checks) != 14 {
+		if hcNames(r.hash.rehashFailedAccounts()) != "alice" || len(r.Checks) != 15 {
 			t.Fatalf("rehashFailed %v, %d checks", r.hash.rehashFailedAccounts(), len(r.Checks))
 		}
 	})
@@ -257,7 +257,7 @@ func TestHashCostReportT67_OneLineOneOrder(t *testing.T) {
 		if !strings.HasPrefix(c.Detail, "cannot check 1 of 2 accounts: the stored value is not a bcrypt hash: mallory") || !strings.HasSuffix(c.Detail, "Also: the login hook reported a failed re-hash for 1 accounts") {
 			t.Fatalf("%s", c.Detail)
 		}
-		if len(r.Checks) != 14 {
+		if len(r.Checks) != 15 {
 			t.Fatalf("%d checks", len(r.Checks))
 		}
 	})
