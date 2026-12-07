@@ -136,10 +136,85 @@ var (
 // extractCertsArchive extracts the archive and publishes the interval at the write: it opens immediately before the call and closes
 // when it returns, with an error or without, or when it panics. An attempt that returns before this call never touched the database
 // and opens nothing.
+//
+// Two files of the archive are keys that OpenVPN on the slave reads as root: the tls-crypt-v2 server key and private/server.key (SPEC.md of
+// v0.5.0, section 8). The extraction creates every file with os.Create and ignores the mode in the archive, so a new file would land at 0644.
+// For these two it works in three steps: before the extraction each is made a regular file of mode 0600 (created empty, or chmod 600 when it
+// is there, and refused when it is not a regular file), so that os.Create finds it and keeps the mode and no key byte is ever written into a
+// wider file; the extraction; and after it each must still be a regular file of mode 0600, or the import is not a success. A refusal before
+// the extraction opens no interval: nothing was written.
 func extractCertsArchive(archive, dir string) error {
+	held, err := prepareWrapKeyFiles(archive, dir)
+	if err != nil {
+		return err
+	}
+	if err := extractCertsArchiveInterval(archive, dir); err != nil {
+		return err
+	}
+	return checkWrapKeyFiles(dir, held)
+}
+
+func extractCertsArchiveInterval(archive, dir string) error {
 	rehashApply.begin()
 	defer rehashApply.end()
 	return extractCertsArchiveFn(archive, dir)
+}
+
+// wrapKeyFiles are the two key files of the pki directory that stay at 0600 root through an import.
+var wrapKeyFiles = []string{tlsCryptV2ServerKeyFile, "private/server.key"}
+
+// prepareWrapKeyFiles is the step before the extraction. It returns the names, of wrapKeyFiles, that the archive holds.
+func prepareWrapKeyFiles(archive, dir string) ([]string, error) {
+	var held []string
+	for _, name := range wrapKeyFiles {
+		if _, err := readArchiveFile(archive, name); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("reading %s of the archive: %w", name, err)
+		}
+		held = append(held, name)
+		target := filepath.Join(dir, name)
+		fi, err := os.Lstat(target)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return nil, fmt.Errorf("creating the directory of %s: %w", name, err)
+			}
+			f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("creating %s with mode 0600: %w", name, err)
+			}
+			if err := f.Close(); err != nil {
+				return nil, fmt.Errorf("creating %s with mode 0600: %w", name, err)
+			}
+		case err != nil:
+			return nil, fmt.Errorf("looking at %s: %w", name, err)
+		case !fi.Mode().IsRegular():
+			return nil, fmt.Errorf("%s is not a regular file: the import is refused and nothing was changed", name)
+		}
+		// also after a create: the umask of the process may have taken bits away, never added any, but the mode is stated, not assumed
+		if err := os.Chmod(target, 0o600); err != nil {
+			return nil, fmt.Errorf("setting mode 0600 on %s: %w", name, err)
+		}
+	}
+	return held, nil
+}
+
+// checkWrapKeyFiles is the step after the extraction: each key file the archive held is a regular file of mode 0600.
+func checkWrapKeyFiles(dir string, held []string) error {
+	for _, name := range held {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		switch {
+		case err != nil:
+			return fmt.Errorf("after the import %s cannot be looked at: %w", name, err)
+		case !fi.Mode().IsRegular():
+			return fmt.Errorf("after the import %s is not a regular file", name)
+		case fi.Mode().Perm() != 0o600:
+			return fmt.Errorf("after the import %s has mode %04o, expected 0600", name, fi.Mode().Perm())
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------------------------------------------

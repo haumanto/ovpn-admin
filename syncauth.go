@@ -27,6 +27,11 @@ var masterAllowInsecureHTTP = kingpin.Flag("master.allow-insecure-http", "serve 
 
 const (
 	syncTokenHeader = "X-OVPN-Token"
+	// syncReleaseHeader is what a v0.5.0 slave sends with the token: the release of its panel. The master writes it into the sync.export record
+	// of the PKI archive ([caller-release=...]) and its handshake_wrap check reads it. A v0.4.4 slave sends none (SPEC.md of v0.5.0, section 8).
+	syncReleaseHeader = "X-OVPN-Release"
+	// the longest release marker the master takes; anything longer reads as none
+	syncReleaseMaxLen = 32
 
 	syncTokenSourceNone   = ""
 	syncTokenSourceBearer = "Authorization: Bearer header"
@@ -148,11 +153,28 @@ func (oAdmin *OvpnAdmin) syncGate(w http.ResponseWriter, r *http.Request, fileNa
 }
 
 // syncRequestHeader is what a slave sends to its master: the token in X-OVPN-Token (Authorization is taken by HTTP
-// Basic Auth when the master asks for it). The token is never part of the URL.
+// Basic Auth when the master asks for it) and the release of its panel in X-OVPN-Release. The token is never part of the URL.
 func syncRequestHeader(token string) http.Header {
 	h := http.Header{}
 	h.Set(syncTokenHeader, token)
+	h.Set(syncReleaseHeader, version)
 	return h
+}
+
+// syncCallerRelease is the release marker of a sync request, or "none" when the header is absent, empty, longer than 32 bytes, or holds
+// anything but letters, digits, '.', '_', '-' and '+'. It is a statement by a holder of the sync token, not a proof: a signal for the operator.
+func syncCallerRelease(r *http.Request) string {
+	v := r.Header.Get(syncReleaseHeader)
+	if v == "" || len(v) > syncReleaseMaxLen {
+		return "none"
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' || c == '+') {
+			return "none"
+		}
+	}
+	return v
 }
 
 // warnSyncTransport writes the start-up warnings about the transport of the sync: a master that allows plain HTTP, and a

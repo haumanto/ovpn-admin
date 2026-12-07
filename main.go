@@ -115,7 +115,7 @@ var (
 	certsArchivePath = "/tmp/" + certsArchiveFileName
 	ccdArchivePath   = "/tmp/" + ccdArchiveFileName
 
-	version = "0.4.4"
+	version = "0.5.0"
 )
 
 var logLevels = map[string]log.Level{
@@ -608,7 +608,8 @@ func (oAdmin *OvpnAdmin) downloadCertsHandler(w http.ResponseWriter, r *http.Req
 	cw := &alertsCountingWriter{ResponseWriter: w}
 	http.ServeFile(cw, r, archive)
 	panelAlerts.syncServed(alertArchivePKI, sessionSource(r, panelAlerts.trustProxy()), r.Method, cw.outcome())
-	adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, true, syncExportDetail(r, "PKI archive served to the caller"))
+	// the marker stands before the (forwarded for ...) part that syncExportDetail adds; the master's handshake_wrap check reads it
+	adminAudit.fromRequest(r, auditActSyncExport, certsArchiveFileName, true, syncExportDetail(r, "PKI archive served to the caller [caller-release="+syncCallerRelease(r)+"]"))
 }
 
 func (oAdmin *OvpnAdmin) downloadCcdHandler(w http.ResponseWriter, r *http.Request) {

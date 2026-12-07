@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	syncFwdPKIDetail = "PKI archive served to the caller"
+	syncFwdPKIDetail = "PKI archive served to the caller [caller-release=none]" // no X-OVPN-Release is sent by these requests
 	syncFwdCCDDetail = "client-config-dir archive served to the caller"
 )
 
