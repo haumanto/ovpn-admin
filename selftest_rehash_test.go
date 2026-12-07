@@ -267,7 +267,7 @@ func TestSelfTestHashCostReadsARealDatabase(t *testing.T) {
 	}
 	var sb strings.Builder
 	printSelfTestReport(&sb, r)
-	t.Logf("a real report, 14 checks:\n%s", sb.String())
+	t.Logf("a real report, 15 checks:\n%s", sb.String())
 
 	// the same account at cost 12
 	sql("UPDATE users SET password = '" + stHash12 + "' WHERE username = 'bob';")

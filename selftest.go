@@ -205,6 +205,11 @@ type selfTest struct {
 	probeFn        func() probeView
 	witnessFn      func() witnessView
 
+	// the seam of audit_append: the record of the append probe, as one read of it. nil is the production value (the file
+	// audit-probe.json in the state directory); a test replaces it, so that a fixture that runs the whole list and expects a
+	// PASS verdict needs no record on disk. This check has no early PASS as hash_cost has.
+	auditProbeFn func(now time.Time) auditProbeView
+
 	// hashRes is the typed result of the hash scan of the run that is going on (set by checkHashCost, read by Run)
 	hashRes *hashScanResult
 }
@@ -301,6 +306,7 @@ func selfTestChecks() []selfTestEntry {
 		{"credentials", (*selfTest).checkCredentials},
 		{"control_channel", (*selfTest).checkControlChannel},
 		{"audit_chain", (*selfTest).checkAuditChain},
+		{"audit_append", (*selfTest).checkAuditAppend},
 		{"sync", (*selfTest).checkSync},
 		{"versions", (*selfTest).checkVersions},
 		{"pki_readable", (*selfTest).checkPkiReadable},
@@ -1057,7 +1063,7 @@ func (s *selfTest) checkRehashDrain() (string, string) {
 // credentials and sync: the settings of this process
 
 func (s *selfTest) checkCredentials() (string, string) {
-	// D1: the admin auth mode is one of the refusals; it is read here because the report has exactly 14 checks. In the
+	// D1: the admin auth mode is one of the refusals; it is read here because the report has exactly 15 checks. In the
 	// default mode with the default settings validateAdminAuthMode returns nil and nothing below changes.
 	if err := validateAdminAuthModeFromFlags(); err != nil && (*basicUsername != "") == (*basicPassword != "") {
 		return selfTestFail, "the panel would refuse to start: " + err.Error()
