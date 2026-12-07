@@ -86,7 +86,9 @@ Options:
   --previous-ref REF      git tag or commit of the version you are leaving, only used to fill in
                           the rollback steps
   --backup-only           run the preflight and the backup, then stop (nothing is built or started)
-  --dry-run               print the plan and every command, change nothing (no archive is written)
+  --dry-run               print the plan and every command, change nothing (no archive is written). While the server key has to be
+                          made, the plan is printed only together with --accept-client-reissue: --dry-run --accept-client-reissue
+                          shows it and makes no key
   --accept-client-reissue go on although this upgrade ends every client config issued before it: the tls-crypt-v2 server key is
                           made (setup/tls-crypt-v2-init.sh, after the backup and the build, before the start) and every user needs a
                           new config. Needed only while the data has a PKI and no pki/tls-crypt-v2-server.key. --yes does not stand in for it
@@ -435,7 +437,7 @@ check_client_reissue() {
   fi
   KEY_TO_MAKE=1
   if [[ $ACCEPT_REISSUE -eq 0 ]]; then
-    die "this upgrade ends every client config issued before it. It makes the tls-crypt-v2 server key (${pki}/tls-crypt-v2-server.key does not exist yet): from the first start of the new openvpn container a config made by v0.4.4 or older is refused, it does not say why, and every user needs a new config, once. Read step 1 of the v0.4.4 to v0.5.0 section of UPGRADING.md, tell your users, then run this command again with --accept-client-reissue (--yes does not stand in for it). Nothing was changed: no backup was taken, nothing was built or started."
+    die "this upgrade ends every client config issued before it. It makes the tls-crypt-v2 server key (${pki}/tls-crypt-v2-server.key does not exist yet): from the first start of the new openvpn container a config made by v0.4.4 or older is refused, it does not say why, and every user needs a new config, once. Read step 1 of the v0.4.4 to v0.5.0 section of UPGRADING.md, tell your users, then run this command again with --accept-client-reissue (--yes does not stand in for it). To see the plan first, run it again with --dry-run --accept-client-reissue: that prints the plan and every command and runs nothing, so the key is not made. Nothing was changed: no backup was taken, nothing was built or started."
   fi
 }
 
