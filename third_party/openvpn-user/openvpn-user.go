@@ -80,6 +80,12 @@ var (
 	rehashProbeCommandReportFlag  = rehashProbeCommand.Flag("rehash-report-dir", "Report directory of the login hook.").Required().String()
 	rehashProbeCommandAsUserFlag  = rehashProbeCommand.Flag("as-user", "User to become before writing.").Required().String()
 	rehashProbeCommandAsGroupFlag = rehashProbeCommand.Flag("as-group", "Group to become before writing.").Required().String()
+
+	// LOCAL PATCH (ovpn-admin), eighth modification: the append probe, see src/audit_probe.go. Run as root: it becomes --as-user and --as-group first.
+	auditProbeCommand             = kingpin.Command("audit-probe", "Open the event file of the connection hooks for appending as the hook user (no byte is written into it), write and remove 4096 bytes beside it, and print the result.")
+	auditProbeCommandAuditLogFlag = auditProbeCommand.Flag("audit-log", "Path of the event file the connection hooks write.").Required().String()
+	auditProbeCommandAsUserFlag   = auditProbeCommand.Flag("as-user", "User to become before opening.").Required().String()
+	auditProbeCommandAsGroupFlag  = auditProbeCommand.Flag("as-group", "Group to become before opening.").Required().String()
 )
 
 // LOCAL PATCH (ovpn-admin), fifth modification: whether --password was on the command line (an empty --password= counts).
@@ -190,6 +196,15 @@ func main() {
 			kingpin.Fatalf("%v", err)
 		}
 		fmt.Println(src.RehashProbeLine(openvpnUser.SpoolDir, *rehashProbeCommandReportFlag))
+	case auditProbeCommand.FullCommand():
+		if err := src.BecomeUser(*auditProbeCommandAsUserFlag, *auditProbeCommandAsGroupFlag); err != nil {
+			kingpin.Fatalf("%v", err)
+		}
+		line, details := src.AuditProbeLine(*auditProbeCommandAuditLogFlag)
+		for _, d := range details {
+			fmt.Fprintln(os.Stderr, d)
+		}
+		fmt.Println(line)
 	case dbInitCommand.FullCommand():
 		openvpnUser.InitDb()
 	case dbMigrateCommand.FullCommand():
