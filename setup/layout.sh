@@ -7,8 +7,10 @@
 #                                       password hash could not be raised to cost 12 at a login. Made here, never by the hook: a real
 #                                       directory of the hooks' owner, 0700, a symbolic link refused. The panel reads it through its
 #                                       read-only mount of this tree and never writes it.
-#                                       Nothing else lives here: a compromised VPN process can only write its own event file and its own
-#                                       reports. The state tree below is not touched by any of it.
+#                                       Nothing else lives here but the transient .audit-probe: the write test of the append probe
+#                                       (audit-probe.sh) makes it beside the event file as the hooks' owner, 4096 bytes, and removes it
+#                                       at once. A compromised VPN process can only write its own event file and its own reports. The
+#                                       state tree below is not touched by any of it.
 #   state tree      (OVPN_STATE_DIR, default /var/lib/ovpn-admin)             root:root 0700
 #       openvpn.log                     OpenVPN log (opened by root before OpenVPN drops privileges), read by fail2ban
 #       bans.tsv, bans-history.tsv      ban list and offence history (+ .lock, .removals, .caphits, .boot made by ovpn-ban.sh)
@@ -16,7 +18,12 @@
 #       state/                          engine state: ban-state-migrated (marker written when the ban state of an older deployment was copied)
 #       audit/                          admin-audit.log (ovpn-admin) and ban-events.log (ovpn-ban.sh)
 #       rehash-probe.json               result of the write probe (setup/rehash-probe.sh), written by root: the hook user cannot write it
+#       audit-probe.json                result of the append probe (setup/audit-probe.sh), written by root: whether the hooks can append to
+#                                       their event file. Never made here, only re-owned when it exists.
 #
+# The event file has a function of its own, layout_event_file: it does what layout_file does, except that a path that exists and is not a
+# regular file (a directory, say) is left alone with one line "ERROR: audit event file: ..." and the start goes on, because a records fault
+# must not become a VPN outage. A symbolic link is still refused, and an owner or mode that cannot be set still stops the start.
 # Every path is refused when it is a symlink ([ -L ]); ownership is changed with chown -h and only when it differs, so a second run
 # changes nothing (no ctime churn). Failures return non-zero and the caller (set -e) stops the container.
 
@@ -69,6 +76,21 @@ layout_dir() {
 layout_file() {
   [ -e "$1" ] || [ -L "$1" ] || return 0
   if [ -L "$1" ]; then layout_refuse_link "$1"; return 1; fi
+  layout_own "$1" "$2" 0600
+}
+
+# layout_event_file PATH OWNER: layout_file for the connection hooks' event file, in the same order, with one difference. After the link
+# test, a path that exists and is not a regular file is left alone: no owner, no mode, a line on stderr and a return of 0, so that the
+# start goes on (the append probe says append=eisdir or the like at its first run, and the panel's check audit_append says why). The
+# line does not start with "ERROR: layout:", which means a start that stops. layout_file itself is not edited: the six files of the
+# state tree it serves are handled as they always were.
+layout_event_file() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  if [ -L "$1" ]; then layout_refuse_link "$1"; return 1; fi
+  if [ ! -f "$1" ]; then
+    echo "ERROR: audit event file: $1 exists and is not a regular file; the connection hooks cannot record events until it is moved away (the start continues)" >&2
+    return 0
+  fi
   layout_own "$1" "$2" 0600
 }
 
@@ -130,7 +152,7 @@ ovpn_layout_prepare() {
 
   layout_dir "${AUDIT_LOG_DIR}" "${LAYOUT_AUDIT_OWNER}" || return 1
   layout_dir "${AUDIT_LOG_DIR}/rehash-failed" "${LAYOUT_AUDIT_OWNER}" || return 1
-  layout_file "${AUDIT_LOG_FILE}" "${LAYOUT_AUDIT_OWNER}" || return 1
+  layout_event_file "${AUDIT_LOG_FILE}" "${LAYOUT_AUDIT_OWNER}" || return 1
 
   layout_dir "${STATE_DIR}" "${LAYOUT_ROOT_OWNER}" || return 1
   layout_dir "${STATE_CONTROL_DIR}" "${LAYOUT_ROOT_OWNER}" || return 1
@@ -140,7 +162,7 @@ ovpn_layout_prepare() {
   layout_migrate "${AUDIT_LOG_DIR}" "${STATE_DIR}" || return 1
 
   local f
-  for f in openvpn.log bans.tsv bans-history.tsv audit/admin-audit.log audit/ban-events.log rehash-probe.json; do
+  for f in openvpn.log bans.tsv bans-history.tsv audit/admin-audit.log audit/ban-events.log rehash-probe.json audit-probe.json; do
     layout_file "${STATE_DIR}/${f}" "${LAYOUT_ROOT_OWNER}" || return 1
   done
 }

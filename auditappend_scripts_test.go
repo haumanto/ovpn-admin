@@ -6,6 +6,8 @@ package main
 // helpers (setupFile, readSetup, worldTempDir, runShell, statLine, layoutRig, runLayout) are the ones of that file.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -593,5 +595,232 @@ func TestAuditT6_WithAnotherAuditLogFileTheStartPrintsTheLineAndStillPassesTheCo
 		if strings.Contains(res.out, "OVPN_AUDIT_LOG is set to") {
 			t.Errorf("%s: the override line was printed:\n%s", name, res.out)
 		}
+	}
+}
+
+// ---- T14: the layout step for the event file ------------------------------------------------------------------------------------------
+
+func auditLayoutFileFunction(t *testing.T) string {
+	t.Helper()
+	src := readSetup(t, "layout.sh")
+	i := strings.Index(src, "# layout_file PATH OWNER: an existing file gets owner and mode 0600")
+	if i < 0 {
+		t.Fatal("the comment line of layout_file is gone")
+	}
+	j := strings.Index(src[i:], "\n}\n")
+	if j < 0 {
+		t.Fatal("the end of layout_file is gone")
+	}
+	return src[i : i+j+3]
+}
+
+func TestAuditT14_TheBodyOfLayoutFileIsByteForByteThatOfTheBase(t *testing.T) {
+	sum := sha256.Sum256([]byte(auditLayoutFileFunction(t)))
+	if got, want := hex.EncodeToString(sum[:]), "f7d050441eaed7133e021bf8036fdfc56748993135627fc06c7210b61ac5cf2a"; got != want {
+		t.Errorf("layout_file (its comment line and its body): sha256 %s, want %s", got, want)
+	}
+}
+
+func TestAuditT14_ADirectoryAtTheEventFilesPathKeepsItsModeAndOwnerAndTheStartGoesOn(t *testing.T) {
+	audit, state, env := layoutRig(t)
+	if err := os.MkdirAll(audit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(audit, "audit.tsv")
+	if err := os.Mkdir(p, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0755); err != nil {
+		t.Fatal(err)
+	}
+	before := statLine(t, p)
+	res := runLayout(t, env)
+	if res.code != 0 {
+		t.Fatalf("layout: exit %d, want 0 (a start does not refuse for a directory at the event file): %s", res.code, res.out)
+	}
+	if after := statLine(t, p); after != before {
+		t.Errorf("the directory changed: %q then %q (no chown, no chmod)", before, after)
+	}
+	var lines []string
+	for _, l := range strings.Split(res.out, "\n") {
+		if strings.Contains(l, "audit event file") {
+			lines = append(lines, l)
+		}
+	}
+	want := "ERROR: audit event file: " + p + " exists and is not a regular file; the connection hooks cannot record events until it is moved away (the start continues)"
+	if len(lines) != 1 || lines[0] != want {
+		t.Errorf("lines %q, want exactly %q", lines, want)
+	}
+	if strings.Contains(res.out, "ERROR: layout:") {
+		t.Errorf("the output holds a line that starts with 'ERROR: layout:', which means a start that stops: %s", res.out)
+	}
+	// the rest of the layout was done: the state tree is there
+	if got := statLine(t, state); !strings.HasPrefix(got, "root:root 700 directory") {
+		t.Errorf("the state directory is %q", got)
+	}
+}
+
+func TestAuditT14_ALinkIsStillRefusedAlsoALinkToADirectory(t *testing.T) {
+	for _, kind := range []string{"a link to a file", "a link to a directory", "a dangling link"} {
+		t.Run(kind, func(t *testing.T) {
+			audit, _, env := layoutRig(t)
+			if err := os.MkdirAll(audit, 0700); err != nil {
+				t.Fatal(err)
+			}
+			other := worldTempDir(t)
+			target := filepath.Join(other, "t")
+			switch kind {
+			case "a link to a file":
+				if err := os.WriteFile(target, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "a link to a directory":
+				target = other
+			}
+			p := filepath.Join(audit, "audit.tsv")
+			if err := os.Symlink(target, p); err != nil {
+				t.Fatal(err)
+			}
+			res := runLayout(t, env)
+			if res.code == 0 {
+				t.Fatalf("the layout step went on over a link: %s", res.out)
+			}
+			if !strings.Contains(res.out, "ERROR: layout:") || !strings.Contains(res.out, "symbolic link") {
+				t.Errorf("output %q does not say why it stopped", res.out)
+			}
+			if fi, _ := os.Lstat(p); fi == nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("the link was replaced")
+			}
+		})
+	}
+}
+
+func TestAuditT14_ARegularEventFileGetsTheHooksOwnerAndMode0600AsBefore(t *testing.T) {
+	audit, _, env := layoutRig(t)
+	if err := os.MkdirAll(audit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(audit, "audit.tsv")
+	if err := os.WriteFile(p, []byte("auth_ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if res := runLayout(t, env); res.code != 0 {
+		t.Fatalf("layout: exit %d: %s", res.code, res.out)
+	}
+	if got := statLine(t, p); !strings.HasPrefix(got, "nobody:nogroup 600 regular file") {
+		t.Errorf("the event file is %q, want nobody:nogroup 600", got)
+	}
+	// a second run changes nothing
+	before := statLine(t, p)
+	if res := runLayout(t, env); res.code != 0 {
+		t.Fatalf("second layout run: exit %d: %s", res.code, res.out)
+	}
+	if after := statLine(t, p); after != before {
+		t.Errorf("a second run changed the event file: %q then %q", before, after)
+	}
+	// a missing event file is left to its writer
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if res := runLayout(t, env); res.code != 0 {
+		t.Fatalf("layout without an event file: exit %d: %s", res.code, res.out)
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Errorf("the layout step made the event file: %v", err)
+	}
+}
+
+// An event file whose owner cannot be set still stops the start, as before (the immutable file with a wrong owner: chattr +i needs
+// a capability the test does not have, so the same refusal is made by a chown that fails).
+func TestAuditT14_AnOwnerThatCannotBeSetStillReturnsNonZero(t *testing.T) {
+	audit, _, env := layoutRig(t)
+	rehashDir := filepath.Join(audit, "rehash-failed")
+	if err := os.MkdirAll(rehashDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// the two directories already belong to the hooks' owner, so that only the event file's owner has to be set
+	if out, err := exec.Command("chown", "-R", "nobody:nogroup", audit).CombinedOutput(); err != nil {
+		t.Skipf("no nobody:nogroup here: %v: %s", err, out)
+	}
+	p := filepath.Join(audit, "audit.tsv")
+	if err := os.WriteFile(p, nil, 0600); err != nil { // root's, the hooks' owner is nobody
+		t.Fatal(err)
+	}
+	bin := stubBin(t, "chown", "echo 'chown: Operation not permitted' >&2\nexit 1\n")
+	res := runLayout(t, append(env, "PATH="+bin+":"+os.Getenv("PATH")))
+	if res.code == 0 {
+		t.Fatalf("the layout step went on over a file whose owner it cannot set: %s", res.out)
+	}
+	if strings.Contains(res.out, "audit event file") {
+		t.Errorf("the refusal came with the line for a file that is not regular: %s", res.out)
+	}
+}
+
+func TestAuditT14_TheProbeRecordIsReownedLikeTheOtherRootFilesAndALinkInItsPlaceIsRefused(t *testing.T) {
+	_, state, env := layoutRig(t)
+	if err := os.MkdirAll(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(state, "audit-probe.json")
+	if err := os.WriteFile(rec, []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(rec, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(rec, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if res := runLayout(t, env); res.code != 0 {
+		t.Fatalf("layout: exit %d: %s", res.code, res.out)
+	}
+	if got := statLine(t, rec); !strings.HasPrefix(got, "root:root 600 regular file") {
+		t.Errorf("audit-probe.json is %q, want root:root 600", got)
+	}
+	if err := os.Remove(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/passwd", rec); err != nil {
+		t.Fatal(err)
+	}
+	if res := runLayout(t, env); res.code == 0 {
+		t.Errorf("a symlink as the probe record was accepted: %s", res.out)
+	}
+	// and the layout step does not make the record
+	_, state2, env2 := layoutRig(t)
+	if res := runLayout(t, env2); res.code != 0 {
+		t.Fatalf("layout: exit %d: %s", res.code, res.out)
+	}
+	if _, err := os.Stat(filepath.Join(state2, "audit-probe.json")); !os.IsNotExist(err) {
+		t.Errorf("the layout step made the probe record: %v", err)
+	}
+}
+
+// A path that is not a regular file at one of the six files of the state tree is handled as it was: layout_file sets owner and
+// mode 0600 on it, a directory included, and prints nothing about the connection hooks.
+func TestAuditT14_ADirectoryAtOneOfTheSixStateFilesIsHandledAsBefore(t *testing.T) {
+	_, state, env := layoutRig(t)
+	if err := os.MkdirAll(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(state, "bans.tsv")
+	if err := os.Mkdir(p, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0755); err != nil {
+		t.Fatal(err)
+	}
+	res := runLayout(t, env)
+	if res.code != 0 {
+		t.Fatalf("layout: exit %d: %s", res.code, res.out)
+	}
+	if got := statLine(t, p); !strings.HasPrefix(got, "root:root 600 directory") {
+		t.Errorf("a directory at bans.tsv is %q, want root:root 600 as layout_file always did", got)
+	}
+	if strings.Contains(res.out, "audit event file") {
+		t.Errorf("a line about the connection hooks for the ban list: %s", res.out)
 	}
 }
