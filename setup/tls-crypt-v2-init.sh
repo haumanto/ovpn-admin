@@ -11,9 +11,10 @@
 #
 #   OVPN_ROLE=slave          refuses, changes nothing (the key comes from the master by the sync)
 #   no PKI yet               ERROR, exit 1 (a fresh install makes the key by itself, no init is needed)
-#   key present and valid    says so, exit 0, changes nothing
-#   key present, not valid   ERROR, exit 1, changes nothing (never regenerated: that would be a silent second re-issue)
-#   key missing              creates it (umask 077, KEY.new, header check, mv), prints the sentence below, exit 0
+#   key present and valid    says so, exit 0, changes nothing (valid: the whole key, and KEY.sha256 matches it; tcv2_key_ok)
+#   key present, not valid   ERROR, exit 1, changes nothing (never regenerated: that would be a silent second re-issue; a key with no
+#                            KEY.sha256 is not valid, and the digest is not made here either)
+#   key missing              creates it (umask 077, KEY.new, whole-key check, KEY.sha256, mv), prints the sentence below, exit 0
 #
 # TCV2_EASYRSA_DIR is for the tests only: the directory that holds pki/ (default /etc/openvpn/easyrsa, the mount of the image).
 set -eu
@@ -36,11 +37,11 @@ if [ ! -e "${SERVER_CERT}" ]; then
 fi
 
 if [ -e "${KEY}" ] || [ -L "${KEY}" ]; then
-  if tcv2_key_header_ok "${KEY}"; then
+  if tcv2_key_ok "${KEY}"; then
     echo "the tls-crypt-v2 server key is there and valid (${KEY}): nothing was changed."
     exit 0
   fi
-  echo "ERROR: ${KEY} exists and is empty, is not a regular file or does not start with the line ${TCV2_KEY_HEADER}. It is not replaced here: a new key would end every config handed out since the upgrade. Nothing was changed. Restore the file from a backup; only if it is lost for good, move it away by hand and run this command again." >&2
+  echo "ERROR: ${KEY} ${TCV2_KEY_WHY}. It is not replaced here: a new key would end every config handed out since the upgrade. Nothing was changed. Restore the key file, and ${KEY}.sha256 beside it, from a backup; only if the key is lost for good, move it away by hand and run this command again." >&2
   exit 1
 fi
 

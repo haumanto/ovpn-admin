@@ -2,9 +2,10 @@
 # The tls-crypt-v2 functions of the openvpn image, sourced by configure.sh and by tls-crypt-v2-init.sh (not run on its own). A file of
 # functions, like slave-wait.sh, so that a test can run the real code (tls_crypt_v2_test.go). SPEC.md of v0.5.0, sections 1.2, 1.3 and 9.
 #
-#   tcv2_create KEY                  make the server key (umask 077, KEY.new, header check, rename). Used by a fresh master and by the init command.
-#   tcv2_key_header_ok FILE          a regular, non-empty file whose first line is the server key header (the check of a master and of the gate)
-#   tcv2_key_whole_ok FILE           the same, and the last line is the matching END line (the check of a slave that waits for the key)
+#   tcv2_create KEY                  make the server key (umask 077, KEY.new, whole-key check, KEY.sha256, rename). Used by a fresh master and by the init command.
+#   tcv2_key_ok FILE                 the ONE check of the server key, used at every call site (creation, the init command, the master's start,
+#                                    the slave's wait, the gate): layer 1 reads the whole key, layer 2 compares its sha256 with KEY.sha256.
+#                                    On failure TCV2_KEY_WHY holds the reason, a text that follows the path.
 #   tcv2_remove_record               remove the record handshake-wrap of an earlier start; non-zero when it cannot be removed
 #   tcv2_master_key_block KEY        a master with no key, or with a key that is not one: ERROR text, non-zero. Never creates or replaces a key
 #   tcv2_slave_wait_key KEY          a slave without the key: waits, never exits, never creates
@@ -18,36 +19,183 @@ TCV2_KEY_HEADER='-----BEGIN OpenVPN tls-crypt-v2 server key-----'
 TCV2_KEY_FOOTER='-----END OpenVPN tls-crypt-v2 server key-----'
 TCV2_INIT_COMMAND='docker compose -p openvpn-master run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn'
 
-# first line of FILE, without its line end; empty when the file cannot be read
-tcv2_first_line() {
-  local l=""
-  IFS= read -r l 2>/dev/null <"$1" || true
-  printf '%s' "${l}"
+# ---- the server key check (v0.5.0 F1, F8, F9) --------------------------------------------------------------------------------------
+# One function, two layers; there is no weaker check anywhere.
+#
+# Layer 1, the whole file (tcv2_key_layer1): a regular file, not a symbolic link (F9: a link can be repointed under a running server, and
+# the panel's import and mint refuse one too); no NUL byte; exactly 5 lines, the last one ending in a newline: the BEGIN line, three lines of
+# base64 text, the END line; the three body lines are only [A-Za-z0-9+/=], 172 characters together, and they decode to exactly 128 bytes
+# (measured on real server keys of both pinned images, openvpn 2.6 and 2.7: 128 bytes, 5 lines). It sees a key that is cut, emptied, has a
+# line removed (F8: a body line removed with the END line kept still loads silently in the daemon, so the count of lines matters) or has
+# text after the END line.
+#
+# Layer 2, the digest (tcv2_key_layer2): KEY.sha256, written at creation from the same bytes by tcv2_create ("<sha256>  <file name>", the
+# line sha256sum prints), must equal the sha256 of the key on every check. It sees what layer 1 cannot: one character of the body changed
+# to another base64 character. The daemon loads such a key without a word, as a different key, and then every client key made from the real
+# one is refused while the self-test says PASS (QA F1). A missing digest file is a failure, never created from the key that is there (that
+# would let a garbled key vouch for itself); the message names the one command that records it. The file travels with the key: the sync
+# archive of the master holds everything of pki/ but the CA key, so a slave has both.
+#
+# Known limits, said here so that nobody reads more into the check than it does:
+#  - a key that was already corrupt BEFORE its digest was written is not caught by layer 2. tcv2_create runs layer 1 on the new key first,
+#    so what layer 1 can see is caught at creation; a one-character garble before the digest exists is seen by nothing;
+#  - truncation and F8 (one body line removed, the END line kept; QA measured that the daemon loads this one silently) are refused here by
+#    layer 1 (count of lines, decoded size) and, once a digest exists, by layer 2. That is true of those shapes, not of every possible
+#    damage: a change that keeps the lines, the alphabet and the size is layer 2's alone;
+#  - a key and its digest file both replaced by another consistent pair is a different key that passes, as it must;
+#  - the check is of the file at the moment it is made: a change after the gate and before openvpn reads it is not seen (the record
+#    handshake-wrap carries the digest of the key at the gate, and the self-test compares it with the file later).
+TCV2_KEY_BODY_CHARS=172
+TCV2_KEY_BODY_BYTES=128
+TCV2_KEY_WHY=""
+# which layer refused the last tcv2_key_ok: 1 (the file) or 2 (the digest)
+TCV2_KEY_LAYER=1
+# the one command that records the digest of a key the operator knows to be the good one (UPGRADING.md, v0.4.4 to v0.5.0)
+TCV2_RECORD_COMMAND="docker compose -p openvpn-master run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'"
+
+# tcv2_key_layer1 FILE: sets TCV2_KEY_WHY on failure
+tcv2_key_layer1() {
+  local LC_ALL=C f="$1" line n=0 body="" size nonul decoded b64re='^[A-Za-z0-9+/=]+$'
+  TCV2_KEY_WHY=""
+  if [ -L "${f}" ]; then
+    TCV2_KEY_WHY="is a symbolic link: the server key must be a regular file at its own path"
+    return 1
+  fi
+  if [ ! -f "${f}" ]; then
+    TCV2_KEY_WHY="is not a regular file"
+    return 1
+  fi
+  if [ ! -s "${f}" ]; then
+    TCV2_KEY_WHY="is empty"
+    return 1
+  fi
+  size="$(wc -c <"${f}" 2>/dev/null)" || size=""
+  nonul="$(tr -d '\000' <"${f}" 2>/dev/null | wc -c)" || nonul=""
+  if [ -z "${size}" ] || [ "${size}" != "${nonul}" ]; then
+    TCV2_KEY_WHY="holds a NUL byte or cannot be read"
+    return 1
+  fi
+  if [ "$(tail -c 1 "${f}" 2>/dev/null | od -An -tx1 | tr -d ' \n')" != "0a" ]; then
+    TCV2_KEY_WHY="does not end in a line end (it is cut short)"
+    return 1
+  fi
+  while IFS= read -r line || [ -n "${line}" ]; do
+    n=$((n + 1))
+    case "${n}" in
+      1)
+        if [ "${line}" != "${TCV2_KEY_HEADER}" ]; then
+          TCV2_KEY_WHY="does not start with the line ${TCV2_KEY_HEADER}"
+          return 1
+        fi
+        ;;
+      2 | 3 | 4)
+        if ! [[ "${line}" =~ ${b64re} ]]; then
+          TCV2_KEY_WHY="has a line ${n} that is not base64 text (the body of the key is damaged)"
+          return 1
+        fi
+        body="${body}${line}"
+        ;;
+      5)
+        if [ "${line}" != "${TCV2_KEY_FOOTER}" ]; then
+          TCV2_KEY_WHY="has a line 5 that is not the line ${TCV2_KEY_FOOTER}"
+          return 1
+        fi
+        ;;
+      *)
+        TCV2_KEY_WHY="has more than 5 lines: text after the END line"
+        return 1
+        ;;
+    esac
+  done <"${f}"
+  if [ "${n}" -ne 5 ]; then
+    TCV2_KEY_WHY="has ${n} lines, a server key has 5 (it is cut short or has a line removed)"
+    return 1
+  fi
+  if [ "${#body}" -ne "${TCV2_KEY_BODY_CHARS}" ]; then
+    TCV2_KEY_WHY="has a body of ${#body} characters, a server key has ${TCV2_KEY_BODY_CHARS} (the body of the key is damaged)"
+    return 1
+  fi
+  decoded="$(
+    set -o pipefail
+    printf '%s' "${body}" | base64 -d 2>/dev/null | wc -c
+  )" || decoded=""
+  if [ "${decoded}" != "${TCV2_KEY_BODY_BYTES}" ]; then
+    TCV2_KEY_WHY="has a body that does not decode to ${TCV2_KEY_BODY_BYTES} bytes (the body of the key is damaged)"
+    return 1
+  fi
 }
 
-tcv2_key_header_ok() {
-  [ -f "$1" ] && [ -s "$1" ] && [ "$(tcv2_first_line "$1")" = "${TCV2_KEY_HEADER}" ]
+# tcv2_key_digest FILE: prints the sha256 of FILE in hex; non-zero when it cannot be taken
+tcv2_key_digest() {
+  local sha
+  sha="$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)" || return 1
+  case "${sha}" in
+    *[!0-9a-f]* | "") return 1 ;;
+  esac
+  [ "${#sha}" -eq 64 ] || return 1
+  printf '%s' "${sha}"
 }
 
-tcv2_key_whole_ok() {
-  tcv2_key_header_ok "$1" && [ "$(tail -n 1 "$1" 2>/dev/null)" = "${TCV2_KEY_FOOTER}" ]
+# tcv2_key_layer2 FILE: sets TCV2_KEY_WHY on failure. Never creates the digest file.
+tcv2_key_layer2() {
+  local f="$1" side="$1.sha256" got want
+  TCV2_KEY_WHY=""
+  if [ ! -e "${side}" ] && [ ! -L "${side}" ]; then
+    TCV2_KEY_WHY="has no recorded digest (${side} does not exist), so a change of the key since it was made cannot be told. This start does not record it: if you know this key is the good one, record it once with: ${TCV2_RECORD_COMMAND}"
+    return 1
+  fi
+  if [ -L "${side}" ] || [ ! -f "${side}" ]; then
+    TCV2_KEY_WHY="has a digest file (${side}) that is not a regular file"
+    return 1
+  fi
+  if ! got="$(tcv2_key_digest "${f}")"; then
+    TCV2_KEY_WHY="cannot be read to take its sha256"
+    return 1
+  fi
+  want="$(head -c 201 "${side}" 2>/dev/null)" || want=""
+  if [ "${want}" != "${got}  ${f##*/}" ]; then
+    TCV2_KEY_WHY="does not match its recorded digest (${side}): the key was changed or damaged after it was made, or the digest file is not the key's. A damaged key can load without a word as a different key, and every client config is then refused"
+    return 1
+  fi
 }
 
-# Creation, exactly: umask 077, openvpn --genkey tls-crypt-v2-server KEY.new, the first line is the header, mv -f. Not a fallback to
-# tls-auth in any case; a failure leaves no half key (the .new file is removed) and returns non-zero.
+# tcv2_key_ok FILE: layer 1, then layer 2. On failure TCV2_KEY_WHY holds the reason; a caller prints "ERROR: FILE ${TCV2_KEY_WHY}".
+tcv2_key_ok() {
+  TCV2_KEY_LAYER=1
+  tcv2_key_layer1 "$1" || return 1
+  TCV2_KEY_LAYER=2
+  tcv2_key_layer2 "$1"
+}
+
+# Creation, exactly: umask 077, openvpn --genkey tls-crypt-v2-server KEY.new, layer 1 on KEY.new, the digest of those same bytes into
+# KEY.sha256, mv -f, and the whole check on the result. Not a fallback to tls-auth in any case; a failure leaves no half key (the .new
+# files and the key are removed) and returns non-zero.
 tcv2_create() {
-  local key="$1" new="$1.new"
-  rm -f "${new}" || return 1
+  local key="$1" new="$1.new" side="$1.sha256" sidenew="$1.sha256.new" sha
+  rm -f "${new}" "${sidenew}" || return 1
   if ! (umask 077 && openvpn --genkey tls-crypt-v2-server "${new}"); then
     rm -f "${new}"
     return 1
   fi
-  if ! tcv2_key_header_ok "${new}"; then
+  if ! tcv2_key_layer1 "${new}"; then
+    echo "ERROR: the key openvpn made (${new}) ${TCV2_KEY_WHY}" >&2
     rm -f "${new}"
     return 1
   fi
+  if ! sha="$(tcv2_key_digest "${new}")" ||
+    ! { printf '%s  %s\n' "${sha}" "${key##*/}" >"${sidenew}" && chmod 0644 "${sidenew}"; } ||
+    ! mv -f "${sidenew}" "${side}"; then
+    echo "ERROR: the digest of the new key cannot be written to ${side}" >&2
+    rm -f "${new}" "${sidenew}" "${side}"
+    return 1
+  fi
   if ! mv -f "${new}" "${key}"; then
-    rm -f "${new}"
+    rm -f "${new}" "${side}"
+    return 1
+  fi
+  if ! tcv2_key_ok "${key}"; then
+    echo "ERROR: the new key ${key} ${TCV2_KEY_WHY}" >&2
+    rm -f "${key}" "${side}"
     return 1
   fi
 }
@@ -73,8 +221,8 @@ tcv2_master_key_block() {
     echo "ERROR: ${key} does not exist. This release takes tls-crypt-v2 only, and it does not create the server key by itself on a PKI that already has clients: creating it ends every client config issued before now, and every user then needs a new one (UPGRADING.md, v0.4.4 to v0.5.0). When you have read that, run once: ${TCV2_INIT_COMMAND} . Stopping the container." >&2
     return 1
   fi
-  if ! tcv2_key_header_ok "${key}"; then
-    echo "ERROR: ${key} is empty, is not a regular file or does not start with the line ${TCV2_KEY_HEADER}. It is not regenerated here: a new key would end every config handed out since the upgrade. Restore the file from a backup that has it. Only if it is lost for good, move it away and run: ${TCV2_INIT_COMMAND} (every config is then refused and every user needs a new one). Stopping the container." >&2
+  if ! tcv2_key_ok "${key}"; then
+    echo "ERROR: ${key} ${TCV2_KEY_WHY}. It is not regenerated here: a new key would end every config handed out since the upgrade. Restore the key file, and the file ${key}.sha256 beside it, from a backup that has them. Only if the key is lost for good, move it away and run: ${TCV2_INIT_COMMAND} (every config is then refused and every user needs a new one). Stopping the container." >&2
     return 1
   fi
 }
@@ -89,9 +237,18 @@ tcv2_sleep() {
 # one polls the panel with a login that is unset by now). The caller switches the trace off around it.
 tcv2_slave_wait_key() {
   local key="$1" n=0
-  while ! tcv2_key_whole_ok "${key}"; do
+  # A key that is not whole and checked yet (half copied, or its digest file not arrived) is a reason to keep waiting, never to exit: the
+  # sync writes the key and tls-crypt-v2-server.key.sha256 one after the other.
+  while ! tcv2_key_ok "${key}"; do
     if [ $((n % 12)) -eq 0 ]; then
       echo "slave: waiting for pki/tls-crypt-v2-server.key from the master (the master is older than v0.5.0, or no sync has brought the key yet); the VPN port stays closed until it arrives"
+      if [ -e "${key}" ] || [ -L "${key}" ]; then
+        if [ "${TCV2_KEY_LAYER}" = "2" ]; then
+          echo "slave: the key file is there, but its digest file pki/tls-crypt-v2-server.key.sha256 is missing or does not match it: both come from the master with the sync; still waiting"
+        else
+          echo "slave: the key file that is there is not a whole server key (it ${TCV2_KEY_WHY}); still waiting"
+        fi
+      fi
     fi
     n=$((n + 1))
     tcv2_sleep 5
@@ -264,8 +421,8 @@ tcv2_gate() {
     tcv2_gate_fail "the tls-crypt-v2 option must have exactly one argument, the path of the server key, found ${v2_nargs}"
     return 1
   fi
-  if ! tcv2_key_header_ok "${v2_path}"; then
-    tcv2_gate_fail "the tls-crypt-v2 path ${v2_path} is not a regular, non-empty file whose first line is ${TCV2_KEY_HEADER}"
+  if ! tcv2_key_ok "${v2_path}"; then
+    tcv2_gate_fail "the tls-crypt-v2 path ${v2_path} ${TCV2_KEY_WHY}"
     return 1
   fi
   if [ "${n_auth}" -ne 1 ]; then

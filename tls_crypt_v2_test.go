@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -19,10 +20,40 @@ import (
 )
 
 const (
-	tcvHeader  = "-----BEGIN OpenVPN tls-crypt-v2 server key-----"
-	tcvFooter  = "-----END OpenVPN tls-crypt-v2 server key-----"
-	tcvKeyBody = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BB\nQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=\n"
+	tcvHeader = "-----BEGIN OpenVPN tls-crypt-v2 server key-----"
+	tcvFooter = "-----END OpenVPN tls-crypt-v2 server key-----"
 )
+
+// tcvBodyLines are the three body lines of a real server key (measured with openvpn 2.6 and 2.7: 128 bytes, 172 characters, 64+64+44).
+func tcvBodyLines() []string {
+	raw := make([]byte, 128)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	b := base64.StdEncoding.EncodeToString(raw)
+	return []string{b[:64], b[64:128], b[128:]}
+}
+
+// tcvKeyBody is those lines, each with its line end
+var tcvKeyBody = strings.Join(tcvBodyLines(), "\n") + "\n"
+
+// tcvKeyWith is a key with the given body lines and the header and END line of a real one
+func tcvKeyWith(body ...string) string {
+	return tcvHeader + "\n" + strings.Join(append(body, ""), "\n") + tcvFooter + "\n"
+}
+
+// tcvDigestLine is the content of KEY.sha256 for text, as sha256sum prints it for a file of the name given
+func tcvDigestLine(text, name string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:]) + "  " + name + "\n"
+}
+
+// tcvWriteKey writes text as a key and, beside it, its digest file the way tcv2_create does
+func tcvWriteKey(t *testing.T, path, text string, mode os.FileMode) {
+	t.Helper()
+	tcvWrite(t, path, text, mode)
+	tcvWrite(t, path+".sha256", tcvDigestLine(text, filepath.Base(path)), 0o644)
+}
 
 func tcvLib(t *testing.T) string {
 	t.Helper()
@@ -74,7 +105,8 @@ func tcvWrite(t *testing.T, path string, data string, mode os.FileMode) {
 	}
 }
 
-// tcvShim writes an openvpn stub into <dir>/bin and returns that directory for PATH. SHIM_MODE: "" good key, fail, wrongheader, empty.
+// tcvShim writes an openvpn stub into <dir>/bin and returns that directory for PATH. SHIM_MODE: "" good key (header, 3 body lines, END line),
+// fail, wrongheader, empty, trunc (header and one body line), garbage (a body line that is not base64), short (a body of 2 lines, END line kept).
 func tcvShim(t *testing.T, dir string) string {
 	t.Helper()
 	bin := filepath.Join(dir, "bin")
@@ -84,8 +116,11 @@ case "$SHIM_MODE" in
   fail) echo "stub: boom" >&2; exit 1 ;;
   wrongheader) printf -- '-----BEGIN OpenVPN Static key V1-----\nAA\n-----END OpenVPN Static key V1-----\n' >"$3"; exit 0 ;;
   empty) : >"$3"; exit 0 ;;
+  trunc) printf '%s\n' '` + tcvHeader + `' '` + tcvBodyLines()[0] + `' >"$3"; exit 0 ;;
+  garbage) printf '%s\n' '` + tcvHeader + `' '` + tcvBodyLines()[0] + `' 'not base64 !!' '` + tcvBodyLines()[2] + `' '` + tcvFooter + `' >"$3"; exit 0 ;;
+  short) printf '%s\n' '` + tcvHeader + `' '` + tcvBodyLines()[0] + `' '` + tcvBodyLines()[2] + `' '` + tcvFooter + `' >"$3"; exit 0 ;;
 esac
-printf '%s\n' '` + tcvHeader + `' 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4' '` + tcvFooter + `' >"$3"
+printf '%s\n' '` + tcvHeader + `' '` + tcvBodyLines()[0] + `' '` + tcvBodyLines()[1] + `' '` + tcvBodyLines()[2] + `' '` + tcvFooter + `' >"$3"
 `
 	tcvWrite(t, filepath.Join(bin, "openvpn"), src, 0o755)
 	return bin
@@ -130,13 +165,26 @@ func TestTcv2Create_WritesA0600KeyWithTheHeaderAndLeavesNoNewFile(t *testing.T) 
 	if !strings.HasPrefix(string(b), tcvHeader+"\n") {
 		t.Errorf("the key does not start with the header:\n%s", b)
 	}
-	if _, err := os.Stat(key + ".new"); err == nil {
-		t.Errorf("%s.new is left behind", key)
+	for _, left := range []string{key + ".new", key + ".sha256.new"} {
+		if _, err := os.Stat(left); err == nil {
+			t.Errorf("%s is left behind", left)
+		}
+	}
+	// F1 layer 2: the digest file of the key that was made, from the same bytes, "<sha256>  <file name>"
+	side, err := os.ReadFile(key + ".sha256")
+	if err != nil {
+		t.Fatalf("no digest file after creation: %v", err)
+	}
+	if want := tcvDigestLine(string(b), "tls-crypt-v2-server.key"); string(side) != want {
+		t.Errorf("the digest file is %q, want %q", side, want)
+	}
+	if r := tcvRun(t, `tcv2_key_ok "$KEY"`, "KEY="+key); r.rc != 0 {
+		t.Errorf("the key that tcv2_create made fails tcv2_key_ok: %s", r.stderr)
 	}
 }
 
 func TestTcv2Create_FailureLeavesNoKeyAndNoHalfKey(t *testing.T) {
-	for _, mode := range []string{"fail", "wrongheader", "empty"} {
+	for _, mode := range []string{"fail", "wrongheader", "empty", "trunc", "garbage", "short"} {
 		dir := t.TempDir()
 		bin := tcvShim(t, dir)
 		key := filepath.Join(dir, "tls-crypt-v2-server.key")
@@ -144,7 +192,7 @@ func TestTcv2Create_FailureLeavesNoKeyAndNoHalfKey(t *testing.T) {
 		if r.rc == 0 {
 			t.Errorf("%s: tcv2_create reported success", mode)
 		}
-		for _, p := range []string{key, key + ".new"} {
+		for _, p := range []string{key, key + ".new", key + ".sha256", key + ".sha256.new"} {
 			if _, err := os.Stat(p); err == nil {
 				t.Errorf("%s: %s exists after a failed creation", mode, p)
 			}
@@ -152,40 +200,246 @@ func TestTcv2Create_FailureLeavesNoKeyAndNoHalfKey(t *testing.T) {
 	}
 }
 
-func TestTcv2KeyChecks(t *testing.T) {
-	dir := t.TempDir()
-	cases := []struct {
-		name         string
-		content      *string
-		header, whol bool
-	}{
-		{"whole key", ptr(tcvKeyText()), true, true},
-		{"header only, no END line", ptr(tcvHeader + "\n" + tcvKeyBody), true, false},
-		{"empty", ptr(""), false, false},
-		{"ta.key", ptr("-----BEGIN OpenVPN Static key V1-----\nAA\n-----END OpenVPN Static key V1-----\n"), false, false},
-		{"header on line 2", ptr("\n" + tcvKeyText()), false, false},
-		{"header with a trailing carriage return", ptr(tcvHeader + "\r\n" + tcvKeyBody + tcvFooter + "\n"), false, false},
-		{"absent", nil, false, false},
+// ---- F1: the key check reads the whole key (tcv2_key_ok) ----
+
+// tcvDamage is one way a server key can be wrong. Every one must be refused at every place that decides about the key. The first five are
+// the five damaged keys of the card; the others are the cases around them.
+type tcvDamage struct {
+	name     string
+	text     string // the key file
+	digestOf string // the text whose digest is recorded beside it; "" = text itself
+	noDigest bool   // no digest file at all
+	symlink  bool   // the path is a link to a good key (with its digest)
+	layer    string // the layer that must refuse it
+	why      string // part of the reason
+}
+
+func tcvDamages() []tcvDamage {
+	b := tcvBodyLines()
+	good := tcvKeyText()
+	swap := byte('A')
+	if b[1][0] == 'A' {
+		swap = 'B'
 	}
-	for i, c := range cases {
-		p := filepath.Join(dir, fmt.Sprintf("k%d", i))
-		if c.content != nil {
-			tcvWrite(t, p, *c.content, 0o600)
+	garbledBody := swap // one character of line 3 changed to another base64 character: same alphabet, same length
+	garbled := tcvKeyWith(b[0], string(garbledBody)+b[1][1:], b[2])
+	return []tcvDamage{
+		{name: "truncated", text: tcvHeader + "\n" + b[0] + "\n", layer: "1", why: "lines"},
+		{name: "emptied", text: tcvHeader + "\n" + tcvFooter + "\n", layer: "1", why: "not base64"},
+		{name: "text after END", text: good + "junk\n", layer: "1", why: "more than 5 lines"},
+		{name: "one body line gone, END kept", text: tcvKeyWith(b[0], b[2]), layer: "1", why: "line 4 that is not base64"},
+		{name: "garbled, same length, still base64", text: garbled, digestOf: good, layer: "2", why: "does not match its recorded digest"},
+		{name: "no digest file", text: good, noDigest: true, layer: "2", why: "no recorded digest"},
+		{name: "digest of another key", text: good, digestOf: tcvKeyWith(b[1], b[0], b[2]), layer: "2", why: "does not match its recorded digest"},
+		{name: "symbolic link", symlink: true, layer: "1", why: "symbolic link"},
+		{name: "a NUL byte in the body", text: tcvKeyWith(b[0], b[1][:5]+"\x00"+b[1][6:], b[2]), layer: "1", why: "NUL"},
+		{name: "no line end at the end", text: strings.TrimSuffix(good, "\n"), layer: "1", why: "line end"},
+		{name: "carriage returns", text: strings.ReplaceAll(good, "\n", "\r\n"), layer: "1", why: "does not start with the line"},
+		{name: "body of 3 lines, one short", text: tcvKeyWith(b[0], b[1], b[2][:40]), layer: "1", why: "characters"},
+		{name: "a body that is not base64", text: tcvKeyWith(b[0], b[1], strings.Repeat("!", 44)), layer: "1", why: "not base64"},
+		{name: "a padding character inside the body", text: tcvKeyWith(b[0], b[1][:10]+"="+b[1][11:], b[2]), layer: "1", why: "does not decode to 128 bytes"},
+		{name: "ta.key", text: "-----BEGIN OpenVPN Static key V1-----\nAA\n-----END OpenVPN Static key V1-----\n", layer: "1", why: "does not start with the line"},
+		{name: "empty", text: "", layer: "1", why: "empty"},
+	}
+}
+
+// place makes the key (or what stands for it) at path, with the digest file the case asks for
+func (d tcvDamage) place(t *testing.T, path string) {
+	t.Helper()
+	name := filepath.Base(path)
+	if d.symlink {
+		real := path + ".real"
+		tcvWriteKey(t, real, tcvKeyText(), 0o600)
+		tcvWrite(t, path+".sha256", tcvDigestLine(tcvKeyText(), name), 0o644)
+		if err := os.Symlink(real, path); err != nil {
+			t.Fatal(err)
 		}
-		for _, fn := range []struct {
-			name string
-			want bool
-		}{{"tcv2_key_header_ok", c.header}, {"tcv2_key_whole_ok", c.whol}} {
-			r := tcvRun(t, fn.name+` "$P"`, "P="+p)
-			if (r.rc == 0) != fn.want {
-				t.Errorf("%s on %q: rc %d, want ok=%v", fn.name, c.name, r.rc, fn.want)
+		return
+	}
+	tcvWrite(t, path, d.text, 0o600)
+	if d.noDigest {
+		return
+	}
+	of := d.digestOf
+	if of == "" {
+		of = d.text
+	}
+	tcvWrite(t, path+".sha256", tcvDigestLine(of, name), 0o644)
+}
+
+func TestTcv2KeyOk_TheGoodKeyPassesAndEveryDamagedKeyIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "good", "tls-crypt-v2-server.key")
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
+	if r := tcvRun(t, `tcv2_key_ok "$K"`, "K="+key); r.rc != 0 {
+		t.Fatalf("the good key was refused: %s", r.stderr)
+	}
+	// a key and its digest file with no mode bits to speak of still pass: the check does not look at modes (the gate's chmod and the self-test do)
+	if r := tcvRun(t, `tcv2_key_ok "$K"`, "K="+filepath.Join(dir, "absent")); r.rc == 0 {
+		t.Errorf("an absent key passed")
+	}
+	if r := tcvRun(t, `tcv2_key_ok "$K"`, "K="+dir); r.rc == 0 {
+		t.Errorf("a directory passed")
+	}
+	for _, d := range tcvDamages() {
+		p := filepath.Join(t.TempDir(), "tls-crypt-v2-server.key")
+		d.place(t, p)
+		r := tcvRun(t, `tcv2_key_ok "$K"; rc=$?; echo "layer=$TCV2_KEY_LAYER"; echo "why=$TCV2_KEY_WHY"; exit $rc`, "K="+p)
+		if r.rc == 0 {
+			t.Errorf("%s: the damaged key passed tcv2_key_ok", d.name)
+			continue
+		}
+		if !strings.Contains(r.stdout, "layer="+d.layer+"\n") || !strings.Contains(r.stdout, d.why) {
+			t.Errorf("%s: want layer %s and a reason with %q, got:\n%s", d.name, d.layer, d.why, r.stdout)
+		}
+		// the check never records a digest for a key that has none: a garbled key would vouch for itself
+		if d.noDigest {
+			if _, err := os.Stat(p + ".sha256"); err == nil {
+				t.Errorf("%s: the check created the digest file", d.name)
 			}
 		}
 	}
-	// a directory is not a key
-	r := tcvRun(t, `tcv2_key_header_ok "$P"`, "P="+dir)
-	if r.rc == 0 {
-		t.Errorf("a directory passed tcv2_key_header_ok")
+}
+
+func TestTcv2KeyOk_ALackOfADigestNamesTheOneCommandThatRecordsIt(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "tls-crypt-v2-server.key")
+	tcvWrite(t, key, tcvKeyText(), 0o600)
+	r := tcvRun(t, `tcv2_key_ok "$K"; echo "$TCV2_KEY_WHY"`, "K="+key)
+	for _, want := range []string{"no recorded digest", "sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256", "docker compose -p openvpn-master run --rm --no-deps --entrypoint /bin/sh openvpn"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("the reason lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	// and that very command, run as the message says, records a digest that the check then accepts
+	cmd := "cd " + filepath.Dir(key) + " && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256"
+	if r := tcvRun(t, cmd+` && tcv2_key_ok "$K"`, "K="+key); r.rc != 0 {
+		t.Errorf("the recorded key is refused: %s", r.stderr)
+	}
+}
+
+// ---- F1: every place that decides about the key refuses every damaged key, and a refused start leaves no record ----
+
+func TestTcv2DamagedKey_TheMastersStartRefusesIt(t *testing.T) {
+	for _, d := range tcvDamages() {
+		p := filepath.Join(t.TempDir(), "tls-crypt-v2-server.key")
+		d.place(t, p)
+		before, _ := os.ReadFile(p)
+		r := tcvRun(t, `tcv2_master_key_block "$K"`, "K="+p)
+		if r.rc == 0 {
+			t.Errorf("%s: the master's block let it by", d.name)
+			continue
+		}
+		if !strings.Contains(r.stderr, "ERROR") || !strings.Contains(r.stderr, "Stopping the container") || !strings.Contains(r.stderr, "not regenerated") {
+			t.Errorf("%s: the message is not the refusal of a master: %q", d.name, r.stderr)
+		}
+		if after, _ := os.ReadFile(p); string(after) != string(before) {
+			t.Errorf("%s: the block changed the key", d.name)
+		}
+	}
+}
+
+func TestTcv2DamagedKey_TheGateRefusesItAndNoRecordIsLeft(t *testing.T) {
+	for _, d := range tcvDamages() {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "tls-crypt-v2-server.key")
+		d.place(t, p)
+		conf := filepath.Join(dir, "openvpn.conf")
+		tcvWrite(t, conf, tcvConf(t, p, false), 0o644)
+		state := filepath.Join(dir, "state")
+		rec := filepath.Join(state, "control", "handshake-wrap")
+		tcvWrite(t, rec, "wrap=tls-crypt-v2\ntls_auth=absent\nauth=SHA256\nserver_key_sha256=00\nboot=aa\n", 0o644) // the record of an earlier start
+		// the very sequence of configure.sh, in its order: the record of the earlier start goes, the gate decides, the record is written after it
+		r := tcvRun(t, `tcv2_remove_record && tcv2_gate "$CONF" && tcv2_write_record "$TCV2_GATE_KEY" "$TCV2_GATE_AUTH"`, "CONF="+conf, "OVPN_STATE_DIR="+state)
+		if r.rc == 0 {
+			t.Errorf("%s: the gate let it by", d.name)
+		}
+		if !strings.Contains(r.stderr, "start gate") || !strings.Contains(r.stderr, d.why) {
+			t.Errorf("%s: the gate's message lacks %q: %q", d.name, d.why, r.stderr)
+		}
+		if _, err := os.Stat(rec); err == nil {
+			t.Errorf("%s: a start that stopped left a record", d.name)
+		}
+	}
+}
+
+func TestTcv2DamagedKey_TheInitCommandRefusesItAndChangesNothing(t *testing.T) {
+	for _, d := range tcvDamages() {
+		easy := filepath.Join(t.TempDir(), "easyrsa")
+		tcvWrite(t, filepath.Join(easy, "pki", "issued", "server.crt"), "CRT", 0o644)
+		key := filepath.Join(easy, "pki", "tls-crypt-v2-server.key")
+		d.place(t, key)
+		snapshot := func() string {
+			var sb strings.Builder
+			ents, _ := os.ReadDir(filepath.Dir(key))
+			for _, e := range ents {
+				fi, _ := os.Lstat(filepath.Join(filepath.Dir(key), e.Name()))
+				b, _ := os.ReadFile(filepath.Join(filepath.Dir(key), e.Name()))
+				sb.WriteString(e.Name() + "|" + fi.Mode().String() + "|" + string(b) + "\n")
+			}
+			return sb.String()
+		}
+		before := snapshot()
+		r := tcvInit(t, easy, []string{"SHIM_MODE=fail"})
+		if r.rc == 0 {
+			t.Errorf("%s: the init command accepted it (rc 0): %s", d.name, r.stdout)
+			continue
+		}
+		if !strings.Contains(r.stderr, "Nothing was changed") {
+			t.Errorf("%s: %q", d.name, r.stderr)
+		}
+		if snapshot() != before {
+			t.Errorf("%s: the init command changed the files", d.name)
+		}
+	}
+}
+
+func TestTcv2SlaveWaitKey_KeepsWaitingAtEveryDamagedKey(t *testing.T) {
+	for _, d := range tcvDamages() {
+		dir := t.TempDir()
+		key := filepath.Join(dir, "tls-crypt-v2-server.key")
+		d.place(t, key)
+		counter := filepath.Join(dir, "sleeps")
+		// the stub sleep ends the whole run with rc 99 at the 40th look: a wait that gave up, or returned, would show a different rc
+		script := `
+tcv2_sleep() {
+  n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n >"$COUNTER"
+  if [ $n -eq 40 ]; then exit 99; fi
+}
+tcv2_slave_wait_key "$KEY"
+echo "RETURNED"
+`
+		r := tcvRun(t, script, "KEY="+key, "COUNTER="+counter)
+		if r.rc != 99 || strings.Contains(r.stdout, "RETURNED") {
+			t.Errorf("%s: the wait returned or exited on a damaged key (rc %d):\n%s", d.name, r.rc, r.stdout)
+		}
+		if !strings.Contains(r.stdout, "waiting for pki/tls-crypt-v2-server.key from the master") {
+			t.Errorf("%s: no wait line:\n%s", d.name, r.stdout)
+		}
+	}
+}
+
+func TestTcv2SlaveWaitKey_ADigestThatArrivesAfterTheKeyEndsTheWait(t *testing.T) {
+	// the sync writes the key, and the digest file after it: between the two the wait keeps waiting, and it ends at the digest, not before
+	dir := t.TempDir()
+	key := filepath.Join(dir, "tls-crypt-v2-server.key")
+	counter := filepath.Join(dir, "sleeps")
+	tcvWrite(t, filepath.Join(dir, "good", "key"), tcvKeyText(), 0o600)
+	script := `
+tcv2_sleep() {
+  n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n >"$COUNTER"
+  if [ $n -eq 2 ]; then cp "$GOOD" "$KEY"; fi
+  if [ $n -eq 14 ]; then printf '%s  %s\n' "$SHA" tls-crypt-v2-server.key >"$KEY.sha256"; fi
+}
+tcv2_slave_wait_key "$KEY"
+echo "returned after $(cat "$COUNTER") sleeps"
+`
+	sum := sha256.Sum256([]byte(tcvKeyText()))
+	r := tcvRun(t, script, "KEY="+key, "COUNTER="+counter, "GOOD="+filepath.Join(dir, "good", "key"), "SHA="+hex.EncodeToString(sum[:]))
+	if r.rc != 0 || !strings.Contains(r.stdout, "returned after 14 sleeps") {
+		t.Errorf("rc %d:\n%s", r.rc, r.stdout)
+	}
+	if !strings.Contains(r.stdout, "digest file") {
+		t.Errorf("the wait did not say that the digest is what it waits for:\n%s", r.stdout)
 	}
 }
 
@@ -241,7 +495,7 @@ func TestTcv2MasterKeyBlock(t *testing.T) {
 	}
 
 	// present and valid: passes, and nothing is changed
-	tcvWrite(t, key, tcvKeyText(), 0o600)
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
 	before := tcvSha(t, key)
 	if r = tcvRun(t, `tcv2_master_key_block "$KEY"`, "KEY="+key); r.rc != 0 {
 		t.Errorf("a valid key was refused: %s", r.stderr)
@@ -344,30 +598,34 @@ func TestTcv2SlaveWaitKey_WaitsWithoutExitPollsTheFileAndSaysSoOnceAMinute(t *te
 	dir := t.TempDir()
 	key := filepath.Join(dir, "tls-crypt-v2-server.key")
 	counter := filepath.Join(dir, "sleeps")
-	// the stub sleep records its argument and brings the key at the 30th look (a whole key; before it a damaged one)
+	// the stub sleep records its argument and brings the key at the 30th look and its digest file at the 31st (a whole key; before it a half
+	// one, as a copy in flight leaves it)
+	tcvWrite(t, filepath.Join(dir, "good", "key"), tcvKeyText(), 0o600)
+	sum := sha256.Sum256([]byte(tcvKeyText()))
 	script := `
 tcv2_sleep() {
   n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n >"$COUNTER"
   echo "sleep $1" >>"$COUNTER.log"
   if [ $n -eq 10 ]; then printf '%s\n' "` + tcvHeader + `" "AAAA" >"$KEY"; fi
-  if [ $n -eq 30 ]; then printf '%s\n' "` + tcvHeader + `" "AAAA" "` + tcvFooter + `" >"$KEY"; fi
+  if [ $n -eq 30 ]; then cp "$GOOD" "$KEY"; fi
+  if [ $n -eq 31 ]; then printf '%s  %s\n' "$SHA" tls-crypt-v2-server.key >"$KEY.sha256"; fi
 }
 tcv2_slave_wait_key "$KEY"
 echo "returned after $(cat "$COUNTER") sleeps"
 `
-	r := tcvRun(t, script, "KEY="+key, "COUNTER="+counter)
+	r := tcvRun(t, script, "KEY="+key, "COUNTER="+counter, "GOOD="+filepath.Join(dir, "good", "key"), "SHA="+hex.EncodeToString(sum[:]))
 	if r.rc != 0 {
 		t.Fatalf("rc %d: %s", r.rc, r.stderr)
 	}
-	if !strings.Contains(r.stdout, "returned after 30 sleeps") {
-		t.Errorf("it must go on only when the key is whole (header first, END line last), not at the half key of look 10:\n%s", r.stdout)
+	if !strings.Contains(r.stdout, "returned after 31 sleeps") {
+		t.Errorf("it must go on only when the key is whole and its digest file is there, not at the half key of look 10 and not at the key of look 30:\n%s", r.stdout)
 	}
 	// 30 looks of 5 seconds = 150 s: the line at the first look, then every 12th (once a minute): looks 1, 13, 25
 	line := "slave: waiting for pki/tls-crypt-v2-server.key from the master (the master is older than v0.5.0, or no sync has brought the key yet); the VPN port stays closed until it arrives"
 	if n := strings.Count(r.stdout, line); n != 3 {
 		t.Errorf("the wait line was printed %d times in 150 seconds, want 3 (once a minute):\n%s", n, r.stdout)
 	}
-	if b, _ := os.ReadFile(counter + ".log"); strings.Count(string(b), "sleep 5\n") != 30 || strings.Contains(strings.ReplaceAll(string(b), "sleep 5\n", ""), "sleep") {
+	if b, _ := os.ReadFile(counter + ".log"); strings.Count(string(b), "sleep 5\n") != 31 || strings.Contains(strings.ReplaceAll(string(b), "sleep 5\n", ""), "sleep") {
 		t.Errorf("every sleep must be 5 seconds:\n%s", b)
 	}
 }
@@ -578,7 +836,7 @@ func gateCases() []gateCase {
 		}, refuse: true, want: "exactly one argument"},
 		{name: "tls-crypt-v2 names a file that does not exist", mutate: func(c, k string) string {
 			return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 "+k+".gone\n", 1)
-		}, refuse: true, want: "not a regular, non-empty file"},
+		}, refuse: true, want: "is not a regular file"},
 		{name: "tls-crypt-v2 with the path quoted", mutate: func(c, k string) string {
 			return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 \""+k+"\"\n", 1)
 		}, refuse: true, want: "rule 7"},
@@ -622,7 +880,7 @@ func TestTcv2Gate(t *testing.T) {
 			t.Run(fmt.Sprintf("passwd=%v/%s", withPasswd, c.name), func(t *testing.T) {
 				dir := t.TempDir()
 				key := filepath.Join(dir, "tls-crypt-v2-server.key")
-				tcvWrite(t, key, tcvKeyText(), 0o600)
+				tcvWriteKey(t, key, tcvKeyText(), 0o600)
 				conf := filepath.Join(dir, "openvpn.conf")
 				tcvWrite(t, conf, c.mutate(tcvConf(t, key, withPasswd), key), 0o644)
 				r := tcvRun(t, `tcv2_gate "$CONF"; rc=$?; echo "key=$TCV2_GATE_KEY auth=$TCV2_GATE_AUTH"; exit $rc`, "CONF="+conf)
@@ -655,7 +913,7 @@ func TestTcv2Gate(t *testing.T) {
 func TestTcv2Gate_TheErrorNamesTheLineAndTheByteOfAByteOrderMark(t *testing.T) {
 	dir := t.TempDir()
 	key := filepath.Join(dir, "k")
-	tcvWrite(t, key, tcvKeyText(), 0o600)
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
 	conf := filepath.Join(dir, "c")
 	tcvWrite(t, conf, "\xef\xbb\xbf"+tcvConf(t, key, false), 0o644)
 	r := tcvRun(t, `tcv2_gate "$CONF"`, "CONF="+conf)
@@ -679,11 +937,11 @@ func TestTcv2Gate_AKeyFileThatIsNotAServerKeyIsRefused(t *testing.T) {
 	} {
 		dir := t.TempDir()
 		key := filepath.Join(dir, "k")
-		tcvWrite(t, key, content, 0o600)
+		tcvWriteKey(t, key, content, 0o600)
 		conf := filepath.Join(dir, "c")
 		tcvWrite(t, conf, tcvConf(t, key, false), 0o644)
 		r := tcvRun(t, `tcv2_gate "$CONF"`, "CONF="+conf)
-		if r.rc == 0 || !strings.Contains(r.stderr, "first line is") {
+		if r.rc == 0 || !strings.Contains(r.stderr, "start gate: the tls-crypt-v2 path "+key) {
 			t.Errorf("%s: rc %d, %s", name, r.rc, r.stderr)
 		}
 	}
@@ -732,7 +990,7 @@ func TestTcv2WriteRecord_FiveLinesWithTheHashOfTheKeyAndTheBootId(t *testing.T) 
 	acl := filepath.Join(dir, "acl")
 	tcvWrite(t, filepath.Join(state, "control", "keep"), "x", 0o600)
 	key := filepath.Join(dir, "k")
-	tcvWrite(t, key, tcvKeyText(), 0o600)
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
 	boot := "0123456789abcdef0123456789abcdef"
 	tcvWrite(t, filepath.Join(acl, "boot"), boot+"\n", 0o644)
 	r := tcvRun(t, `tcv2_write_record "$KEY" SHA256`, "KEY="+key, "OVPN_STATE_DIR="+state, "OVPN_ACL_DIR="+acl)
@@ -769,7 +1027,7 @@ func TestTcv2Gate_ARefusedStartLeavesNoRecordWhenTheStartRemovedItFirst(t *testi
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
 	key := filepath.Join(dir, "k")
-	tcvWrite(t, key, tcvKeyText(), 0o600)
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
 	tcvWrite(t, filepath.Join(state, "control", "handshake-wrap"), "wrap=tls-crypt-v2\ntls_auth=absent\nauth=SHA256\nserver_key_sha256=00\nboot=aa\n", 0o644)
 	conf := filepath.Join(dir, "c")
 	tcvWrite(t, conf, tcvConf(t, key, false)+"tls-auth "+key+" 0\n", 0o644)
@@ -791,7 +1049,7 @@ func TestTcv2Gate_TheCRLFFileGivesARecordWithNoCarriageReturn(t *testing.T) {
 	tcvWrite(t, filepath.Join(state, "control", "keep"), "x", 0o600)
 	tcvWrite(t, filepath.Join(acl, "boot"), "0123456789abcdef0123456789abcdef\n", 0o644)
 	key := filepath.Join(dir, "k")
-	tcvWrite(t, key, tcvKeyText(), 0o600)
+	tcvWriteKey(t, key, tcvKeyText(), 0o600)
 	conf := filepath.Join(dir, "c")
 	tcvWrite(t, conf, crlf(tcvConf(t, key, true)), 0o644)
 	r := tcvRun(t, `tcv2_gate "$CONF" && tcv2_write_record "$TCV2_GATE_KEY" "$TCV2_GATE_AUTH"`, "CONF="+conf, "OVPN_STATE_DIR="+state, "OVPN_ACL_DIR="+acl)

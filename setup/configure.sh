@@ -1018,8 +1018,10 @@ fi
 
 # Start gate (SPEC.md 1.3), on the final /etc/openvpn/openvpn.conf (the file copied above and the lines appended to it): it refuses what it
 # cannot read, and unless the file has exactly one tls-crypt-v2 option, no tls-auth, no tls-crypt, no config include and exactly one auth
-# option that names SHA256, SHA384 or SHA512, the container stops with one ERROR line. Only a start that passed writes the record that the
-# self-test reads (handshake_wrap): the sha256 is of the key file the daemon is about to load. The trace is off: the gate is a loop over the
+# option that names SHA256, SHA384 or SHA512, the container stops with one ERROR line. The key that option names must pass tcv2_key_ok (the whole
+# key, its digest file beside it, and not a link: setup/tls-crypt-v2.sh). Only a start that passed writes the record that the
+# self-test reads (handshake_wrap): the sha256 is of the key file the daemon is about to load, so the record says the key is intact and
+# will load. The trace is off: the gate is a loop over the
 # lines of the file.
 { set +x; } 2>/dev/null
 tcv2_gate /etc/openvpn/openvpn.conf || exit 1
