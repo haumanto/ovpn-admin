@@ -9,6 +9,11 @@
 # runs "down", never touches volumes, never deletes anything and never rolls back by itself: on a
 # failure it prints the rollback steps.
 #
+# v0.5.0 (UPGRADING.md, v0.4.4 to v0.5.0): the upgrade makes the tls-crypt-v2 server key, and from the first start of the new openvpn container
+# every client config issued before is refused. So on a data directory that has a PKI and no pki/tls-crypt-v2-server.key the script stops
+# BEFORE the backup unless --accept-client-reissue is given (--yes does not stand in for it); with it, the script runs the init command itself
+# (setup/tls-crypt-v2-init.sh) after the backup and the build and before the ordered start.
+#
 # Environment (optional): ALPINE_VERSION pins the Alpine base of the openvpn image (Dockerfile.openvpn ARG ALPINE_VERSION, default 3.24).
 # A host with an old libseccomp (CentOS 7, libseccomp 2.3.1) needs ALPINE_VERSION=3.23: see README.md, Configuration. Set, it is passed as
 # --build-arg to the build below and printed in the plan; unset or empty, the build command has no argument and is the same as in every
@@ -31,6 +36,11 @@ PREVIOUS_REF=""
 DRY_RUN=0
 ASSUME_YES=0
 BACKUP_ONLY=0
+# --accept-client-reissue: the operator has read step 1 of the v0.4.4 to v0.5.0 note and tells the script to end every old client config
+ACCEPT_REISSUE=0
+# the easy-rsa data directory (the bind mount of /etc/openvpn/easyrsa), absolute; set by detect_sources
+EASYRSA_RAW=""
+EASYRSA_DIR=""
 # optional pin of the Alpine base of the openvpn image, read from the environment the way OVPN_POOL_RANGE is (there is no flag for it);
 # empty = no build argument
 ALPINE_PIN="${ALPINE_VERSION:-}"
@@ -77,6 +87,9 @@ Options:
                           the rollback steps
   --backup-only           run the preflight and the backup, then stop (nothing is built or started)
   --dry-run               print the plan and every command, change nothing (no archive is written)
+  --accept-client-reissue go on although this upgrade ends every client config issued before it: the tls-crypt-v2 server key is
+                          made (setup/tls-crypt-v2-init.sh, after the backup and the build, before the start) and every user needs a
+                          new config. Needed only while the data has a PKI and no pki/tls-crypt-v2-server.key. --yes does not stand in for it
   --yes                   do not ask for confirmation
   -h, --help              this text
 
@@ -142,8 +155,19 @@ detect_compose() {
   die "neither 'docker compose' (the Compose V2 plugin) nor 'docker-compose' (V1 >= 1.25) is available; install one of them"
 }
 
+# the key of tls-crypt-v2 is in the data directory at this moment: then the backup must NOT be restored
+server_key_present() {
+  [[ -n "$EASYRSA_DIR" ]] || return 1
+  [[ -e "$EASYRSA_DIR/pki/tls-crypt-v2-server.key" || -L "$EASYRSA_DIR/pki/tls-crypt-v2-server.key" ]]
+}
+
 print_rollback() {
   local prev="${PREVIOUS_REF:-<previous tag or commit>}"
+  local keep_data=0 s
+  # v0.5.0 (SPEC.md section 6): once the key exists, restoring the backup throws it away, and every config downloaded since this upgrade stops
+  # working: a second re-issue. The text then says to keep the data, and the restore is shown only for damaged data. When the key does not
+  # exist at the failure (the script failed before the init command) there is nothing to lose yet and the text is the one of every release.
+  if server_key_present; then keep_data=1; fi
   cat >&2 <<EOF
 
 ================ ROLLBACK (nothing was rolled back automatically) ================
@@ -153,15 +177,24 @@ Run these steps by hand, in the project dir:
   cd ${PROJECT_DIR}
   # 1. stop the stack (no "down -v", volumes stay)
   ${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} stop
+EOF
+  if [[ $keep_data -eq 1 ]]; then
+    cat >&2 <<EOF
+  # 2. keep the data as it is. Do NOT restore the backup: it has no tls-crypt-v2-server.key. Without that key every config downloaded since this upgrade stops working, and you re-issue all of them a second time.
+EOF
+  else
+    cat >&2 <<EOF
   # 2. restore the data: move the current directories aside, then unpack the backup
 EOF
-  local s
-  # the +"${arr[@]}" form keeps empty arrays safe under set -u on Bash < 4.4
-  for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do
-    printf '  mv %s %s.failed-upgrade\n' "$s" "$s" >&2
-  done
-  cat >&2 <<EOF
+    # the +"${arr[@]}" form keeps empty arrays safe under set -u on Bash < 4.4
+    for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do
+      printf '  mv %s %s.failed-upgrade\n' "$s" "$s" >&2
+    done
+    cat >&2 <<EOF
   tar -xzf ${BACKUP_FILE} -C ${PROJECT_DIR}
+EOF
+  fi
+  cat >&2 <<EOF
   # 3. go back to the previous version (if the project dir is a git checkout; also restore the previous compose file if you edited it in place)
   git checkout ${prev}
   # 4. start the previous version
@@ -179,6 +212,20 @@ EOF
   cat >&2 <<EOF
   # 5. check that it answers
   curl -fsS ${HEALTH_URL}
+EOF
+  if [[ $keep_data -eq 1 ]]; then
+    cat >&2 <<EOF
+
+Only if the data itself is damaged: restore the backup, and know that it has no tls-crypt-v2-server.key, so the next upgrade makes a new one and every config downloaded since this upgrade stops working (a second re-issue):
+EOF
+    for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do
+      printf '  mv %s %s.failed-upgrade\n' "$s" "$s" >&2
+    done
+    cat >&2 <<EOF
+  tar -xzf ${BACKUP_FILE} -C ${PROJECT_DIR}
+EOF
+  fi
+  cat >&2 <<EOF
 Rolling back from ${TARGET_VERSION}. The *.failed-upgrade directories (login history in audit_master included)
 are kept: delete them by hand, only once the previous version runs.
 ===================================================================================
@@ -213,6 +260,7 @@ while [[ $# -gt 0 ]]; do
     --mgmt-timeout)   need_value "$@"; MGMT_TIMEOUT=$2; shift 2 ;;
     --previous-ref)   need_value "$@"; PREVIOUS_REF=$2; shift 2 ;;
     --backup-only)    BACKUP_ONLY=1; shift ;;
+    --accept-client-reissue) ACCEPT_REISSUE=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     --yes)            ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -296,7 +344,7 @@ detect_sources() {
     tgt=${BASH_REMATCH[2]}
     [[ "$src" == .* || "$src" == /* ]] || continue # named volume
     case "$tgt" in
-      /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1 ;;
+      /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1; EASYRSA_RAW=$src ;;
       /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1; CCD_RAW=$src ;;
       /etc/openvpn/audit|/mnt/audit)     audit_raw=$src ;;
       *) continue ;;
@@ -345,6 +393,8 @@ detect_sources() {
   done
   SOURCES=("${normalised[@]}")
   CCD_DIR=$(realpath -m "$PROJECT_DIR/$CCD_RAW")
+  [[ -n "$EASYRSA_RAW" ]] || EASYRSA_RAW="./easyrsa_master"
+  EASYRSA_DIR=$(realpath -m "$PROJECT_DIR/$EASYRSA_RAW")
   log "data directories to back up: ${SOURCES[*]}"
 }
 
@@ -360,6 +410,40 @@ check_required_variables() {
   if [[ -n "${missing[*]-}" ]]; then
     die "the compose file requires these variables and they are not set in the environment or in $PROJECT_DIR/.env: ${missing[*]} (see UPGRADING.md)"
   fi
+}
+
+# ---------------------------------------------------------------- v0.5.0: the client re-issue
+# KEY_TO_MAKE=1 when this upgrade has to make the tls-crypt-v2 server key: the data has a PKI and no pki/tls-crypt-v2-server.key. Making it is
+# the one act that ends every client config issued before it (UPGRADING.md, v0.4.4 to v0.5.0, step 1), so the script does not do it on its own
+# nor on --yes: it stops here, before the backup and before anything is built or started, unless --accept-client-reissue is given.
+KEY_TO_MAKE=0
+check_client_reissue() {
+  STAGE="client re-issue check"
+  local pki="$EASYRSA_DIR/pki"
+  if [[ ! -d "$EASYRSA_DIR" ]]; then
+    return 0 # no data directory yet: a fresh install, it makes the key by itself
+  fi
+  if [[ ! -x "$EASYRSA_DIR" || ( -d "$pki" && ! -x "$pki" ) ]]; then
+    die "cannot look into $EASYRSA_DIR (permission denied): the script must know whether the tls-crypt-v2 server key exists, and it does not guess. Re-run with sudo. Nothing was changed."
+  fi
+  if [[ ! -e "$pki/issued/server.crt" ]]; then
+    return 0 # no PKI yet: a fresh install, it makes the key by itself
+  fi
+  if [[ -e "$pki/tls-crypt-v2-server.key" || -L "$pki/tls-crypt-v2-server.key" ]]; then
+    log "tls-crypt-v2 server key: found $pki/tls-crypt-v2-server.key, not touched by this script"
+    return 0
+  fi
+  KEY_TO_MAKE=1
+  if [[ $ACCEPT_REISSUE -eq 0 ]]; then
+    die "this upgrade ends every client config issued before it. It makes the tls-crypt-v2 server key (${pki}/tls-crypt-v2-server.key does not exist yet): from the first start of the new openvpn container a config made by v0.4.4 or older is refused, it does not say why, and every user needs a new config, once. Read step 1 of the v0.4.4 to v0.5.0 section of UPGRADING.md, tell your users, then run this command again with --accept-client-reissue (--yes does not stand in for it). Nothing was changed: no backup was taken, nothing was built or started."
+  fi
+}
+
+# the init command, run after the backup and the build, before the ordered start. Only when the key is to be made.
+make_server_key() {
+  [[ $KEY_TO_MAKE -eq 1 ]] || return 0
+  STAGE="create the tls-crypt-v2 server key"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
 }
 
 # ---------------------------------------------------------------- D4 address check
@@ -450,6 +534,9 @@ print_plan() {
   fi
   log "backup:        $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
   log "address check: done above, read only (setup/ovpn-pool.sh check); it never stops the upgrade and never rewrites an address"
+  if [[ $KEY_TO_MAKE -eq 1 ]]; then
+    log "client re-issue: ${EASYRSA_DIR}/pki/tls-crypt-v2-server.key is made after the backup and the build (--accept-client-reissue); from the first start of the new openvpn container every client config issued before is refused and every user needs a new one"
+  fi
   if [[ $BACKUP_ONLY -eq 1 ]]; then
     log "stop after the backup (--backup-only)"
   else
@@ -458,6 +545,9 @@ print_plan() {
     else
       log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE pull"
       [[ -z "$ALPINE_PIN" ]] || warn "ALPINE_VERSION=$ALPINE_PIN is set but the compose file pulls registry images: nothing is built and the pin has no effect"
+    fi
+    if [[ $KEY_TO_MAKE -eq 1 ]]; then
+      log "server key:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn"
     fi
     log "start:         $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-deps openvpn"
     log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
@@ -528,6 +618,9 @@ upgrade() {
   else
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull
   fi
+  # v0.5.0: the tls-crypt-v2 server key, made by the init command of the new image, before the new openvpn container starts: without it that
+  # container stops at its first check (setup/configure.sh) and serves nobody
+  make_server_key
   # ordered start: ovpn-admin connects to the management interface of openvpn, which is not listening
   # until openvpn has finished its first-start work (DH parameters take ~20s), so openvpn goes first
   STAGE="start openvpn"
@@ -621,6 +714,7 @@ health() {
 
 main() {
   preflight
+  check_client_reissue
   check_address_conflicts
   print_plan
   STAGE="confirm"
