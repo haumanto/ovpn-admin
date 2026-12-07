@@ -22,7 +22,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 **Observability**
 - Prometheus metrics at `/metrics`.
-- `--selftest`: 14 checks of the protections above, run on demand and once a day.
+- `--selftest`: 15 checks of the protections above, run on demand and once a day.
 - Telegram messages for bans, three anomaly alerts, self-test failures and certificate expiry.
 
 **Operations**
@@ -149,7 +149,7 @@ The top bar has the theme button (Light, Dark, System; kept per browser) and Ref
 | Firewall | `admin_fence` (tunnel clients cannot reach the panel port, nor any port listed in `OVPN_ADMIN_FENCE_EXTRA_PORTS`, which `docker-compose.sync-proxy.yaml` sets to 8443; FAIL names a listed port without its rule), `ban_jail` (every active ban has a DROP rule). Without `CAP_NET_ADMIN` these two report WARN. |
 | Certificates | `crl_age`, `cert_expiry` (clients, server, CA: FAIL under 7 days, WARN under 30), `key_modes` (`ca.key`, `server.key`, `index.txt`, `users.db`). |
 | Configuration | `credentials`, `control_channel` (TLS 1.2 or 1.3), `sync`, `versions`, `pki_readable`. |
-| Audit | `audit_chain` (the admin audit trail is intact). |
+| Audit | `audit_chain` (the admin audit trail is intact), `audit_append` (the connection hooks can open their event file for appending; see below). |
 | Password re-hash | `rehash_spool`, `rehash_drain`, `hash_cost`. |
 
 With `--selftest.enabled` (default on; `OVPN_SELFTEST_ENABLED=false` turns it off) the panel runs the checks 10 minutes after start and every 24 hours, and sends a Telegram message and an error log line on a FAIL. A fixed address inside the automatic range adds `address_plan` WARN lines.
@@ -166,6 +166,14 @@ With password authentication off (`OVPN_AUTH` and `OVPN_PASSWD_AUTH` false), `re
 Other checks WARN only in one configuration each. `credentials`: `--insecure-no-auth` with empty credentials. `crl_age` and `cert_expiry`: under 30 days left. `audit_chain`: an `audit.gap` record, or records not written since the start. `versions`: OpenVPN or easy-rsa version unknown. `hash_cost`: see below. With `--storage.backend=kubernetes.secrets` the file checks (`crl_age`, `cert_expiry`, `key_modes`, `pki_readable`) WARN "not checked". Do not expect a fixed number of WARN lines.
 
 **Password re-hash (`hash_cost`).** A password hash below bcrypt cost 12 is raised at that user's next successful VPN login with a password. **WARN** means old hashes exist and the re-hash can still happen: nothing to do. **FAIL** means it cannot happen (the login hook cannot write, the write test is silent, a re-hash failed) or a login proved it did not. The panel sends a Telegram reminder every `OVPN_SELFTEST_HASH_REMINDER_DAYS` days (default 7). The same verdict is at `GET /api/hash-cost`. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
+
+**Connection events (`audit_append`).** The connection hooks write one line per login, connect and disconnect into the event file (`/etc/openvpn/audit/audit.tsv` in the `openvpn` container). When they cannot append to it, VPN logins keep working and the events are lost for good. Once a minute the `openvpn` container asks, as the hook user, the question the hook asks: can I open the file for appending? It writes no byte into the file. Beside it, it writes and removes 4096 bytes, to learn whether there is room. Root writes the two answers as `audit-probe.json` in the state directory. **PASS** means that the file opened for appending as the hook user and that 4096 bytes fitted beside it, in a record at most 4 minutes old. It does not mean that an event was written. **FAIL** names the file, the reason and the fix, or says "cannot prove" when there is no fresh record (the `openvpn` container is older than the panel, paused or dead, or its disk is full). There is no WARN. Both images must come from the same release. The same verdict is at `GET /api/audit-append` (admin only, read-only, no self-test, no audit record, no log line per request): `{"state": "ok|failing|unproven|blind", ...}`. The users view shows one banner while the state is not `ok`. With Telegram on, the panel also sends a message when the fault has lasted 2 minutes and one when it ends. Telegram is off by default; then the signals are the check, the banner and one error line in the panel log. To run the write test by hand, as the loop runs it:
+
+```bash
+docker compose -p openvpn-master exec openvpn openvpn-user audit-probe --audit-log=/etc/openvpn/audit/audit.tsv --as-user=nobody --as-group=nogroup
+```
+
+It prints one line, `openvpn-user: audit probe user=<number> append=<word> space=<word>`, and the system's error text on stderr for a field that is not `ok`. An absent event file in a writable directory is made, empty, as the hook's first event would make it. The loop's lines in the log of the `openvpn` container start with `audit probe:`: one per change of result, and one about every hour while the result is not two `ok`. In a line that ends `(exit status <n>)` the number is the exit status of the command: `1` it could not become the hook user or was refused its flags, `137` it ran longer than 30 seconds and was killed, `0` it printed something that is not its one line. A `PASS` is also not given while the loop is dead or the container is paused: the record is then old, and the check says so.
 
 **Metrics.** `/metrics` (`--metrics.path`) needs the panel credentials. It exports `ovpn_clients_total`, `_revoked`, `_expired`, `_connected`, `ovpn_uniq_clients_connected`, `ovpn_client_cert_expire`, `ovpn_client_connection_info`, `ovpn_client_bytes_received`, `ovpn_client_bytes_sent`, `ovpn_server_cert_expire`, `ovpn_server_ca_cert_expire`, `ovpn_crl_expire_days`, `ovpn_certs_expiring_30d` and `ovpn_certs_expiring_7d`.
 
