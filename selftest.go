@@ -35,6 +35,9 @@ package main
 //	                 re-hash and the session witness saw no login without a trace of one and can see. FAIL for everything else:
 //	                 a database that cannot be read or whose scan is not complete, a stored value that is not a bcrypt hash, a
 //	                 re-hash that cannot work, a failed re-hash (hashcost.go, rehash_witness.go)
+//	handshake_wrap   the record handshake-wrap of the openvpn container (this start's boot id; tls-crypt-v2 only, no tls-auth, auth SHA256 or
+//	                 stronger), pki/tls-crypt-v2-server.key (0600, root-owned, the key the server loaded) and, on a master, the release
+//	                 marker of the slaves that synced in the last hour (handshakewrap.go). Not control_channel, which is the TLS version
 //
 // Reading the firewall needs CAP_NET_ADMIN in the container that runs the checks; without it iptables answers "Permission
 // denied" and the two firewall checks are WARN ("cannot read"), never PASS and never a false FAIL: a rule that is not
@@ -313,6 +316,8 @@ func selfTestChecks() []selfTestEntry {
 		{"rehash_spool", (*selfTest).checkRehashSpool},
 		{"rehash_drain", (*selfTest).checkRehashDrain},
 		{"hash_cost", (*selfTest).checkHashCost},
+		// the 16th check (v0.5.0): appended, so that the 15 older names keep their order and their tests
+		{"handshake_wrap", (*selfTest).checkHandshakeWrap},
 	}
 }
 

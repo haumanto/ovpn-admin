@@ -485,15 +485,17 @@ func TestAuditT10_TheLineIsTheSameWhateverTheHashScanDoes(t *testing.T) {
 
 // ---- T11: the report ---------------------------------------------------------------------------------------------------------------------
 
-func TestAuditT11_TheReportHas15ChecksInTheListedOrder(t *testing.T) {
+func TestAuditT11_TheReportHas16ChecksTheFifteenOlderOnesInTheirOrder(t *testing.T) {
 	f := newStFixture(t)
 	r := f.report()
 	var names []string
 	for _, c := range r.Checks {
 		names = append(names, c.Name)
 	}
-	want := "admin_fence,ban_jail,crl_age,cert_expiry,key_modes,credentials,control_channel,audit_chain,audit_append,sync,versions,pki_readable,rehash_spool,rehash_drain,hash_cost"
-	if strings.Join(names, ",") != want || len(names) != 15 {
+	// v0.5.0 appends handshake_wrap after hash_cost: the 15 older names keep their order
+	const older = "admin_fence,ban_jail,crl_age,cert_expiry,key_modes,credentials,control_channel,audit_chain,audit_append,sync,versions,pki_readable,rehash_spool,rehash_drain,hash_cost"
+	want := older + ",handshake_wrap"
+	if strings.Join(names, ",") != want || len(names) != 16 {
 		t.Errorf("checks and their order: %v", names)
 	}
 	if strings.Join(allChecks, ",") != want {
@@ -525,7 +527,7 @@ func TestAuditT11_AuditChainAndHashCostAreTheSameWithAndWithoutTheNewCheck(t *te
 		for _, c := range run().Checks {
 			got[c.Name] = c
 		}
-		if _, ok := got["audit_append"]; ok || len(got) != 14 || len(full) != 15 {
+		if _, ok := got["audit_append"]; ok || len(got) != 15 || len(full) != 16 {
 			t.Fatalf("the list without the new check has %d entries, with it %d", len(got), len(full))
 		}
 		for name, c := range got {

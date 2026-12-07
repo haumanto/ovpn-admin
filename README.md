@@ -22,7 +22,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 **Observability**
 - Prometheus metrics at `/metrics`.
-- `--selftest`: 15 checks of the protections above, run on demand and once a day.
+- `--selftest`: 16 checks of the protections above, run on demand and once a day.
 - Telegram messages for bans, three anomaly alerts, self-test failures and certificate expiry.
 
 **Operations**
@@ -151,6 +151,7 @@ The top bar has the theme button (Light, Dark, System; kept per browser) and Ref
 | Configuration | `credentials`, `control_channel` (TLS 1.2 or 1.3), `sync`, `versions`, `pki_readable`. |
 | Audit | `audit_chain` (the admin audit trail is intact), `audit_append` (the connection hooks can open their event file for appending; see below). |
 | Password re-hash | `rehash_spool`, `rehash_drain`, `hash_cost`. |
+| VPN port wrap | `handshake_wrap` (the VPN port takes `tls-crypt-v2` only, `auth SHA256` or stronger: the record the `openvpn` container writes after its start check, the server key file, and on a master with a sync token the release marker of the slaves that synced in the last hour; not `control_channel`, which shows the TLS version). |
 
 With `--selftest.enabled` (default on; `OVPN_SELFTEST_ENABLED=false` turns it off) the panel runs the checks 10 minutes after start and every 24 hours, and sends a Telegram message and an error log line on a FAIL. A fixed address inside the automatic range adds `address_plan` WARN lines.
 

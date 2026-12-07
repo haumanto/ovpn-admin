@@ -177,7 +177,7 @@ func TestHashCostT1_ValidOldHashesAreWarnAndTheVerdictPasses(t *testing.T) {
 	if r.Verdict != selfTestPass || selfTestExitCode(r) != 0 {
 		t.Fatalf("verdict %s exit %d", r.Verdict, selfTestExitCode(r))
 	}
-	if pass, warn, fail := r.counts(); pass != 14 || warn != 1 || fail != 0 {
+	if pass, warn, fail := r.counts(); pass != 15 || warn != 1 || fail != 0 {
 		t.Fatalf("counts %d/%d/%d", pass, warn, fail)
 	}
 }
@@ -640,7 +640,7 @@ func TestHashCostT19_AFailAndOldHashesInOneRun(t *testing.T) {
 	admin := hc.sched()
 	admin.selfTestScheduled()
 	got := hc.texts()
-	if len(got) != 2 || !strings.Contains(got[0], "self-test FAILED: 1 of 15 checks") || strings.Contains(got[0], "below bcrypt cost") || !strings.Contains(got[1], "WARNING: 2 of 2 accounts") {
+	if len(got) != 2 || !strings.Contains(got[0], "self-test FAILED: 1 of 16 checks") || strings.Contains(got[0], "below bcrypt cost") || !strings.Contains(got[1], "WARNING: 2 of 2 accounts") {
 		t.Fatalf("%q", got)
 	}
 	if hcLines(hook, log.WarnLevel, "self-test: hash_cost: 2 of 2 accounts below bcrypt cost 12") != 1 {
@@ -677,7 +677,7 @@ func TestHashCostT21_TheFailMessageIsByteForByteTheOldOne(t *testing.T) {
 	hc := newHcFix(t)
 	hc.applier.setLastError("openvpn-user rehash-apply failed: exit status 1")
 	rep := hc.report_()
-	want := "\u26d4 ovpn-admin self-test FAILED: 1 of 15 checks\nrehash_drain: the re-hash spool drain failed under a minute ago and has not succeeded since: openvpn-user rehash-apply failed: exit status 1. " + selfTestRehashFix
+	want := "\u26d4 ovpn-admin self-test FAILED: 1 of 16 checks\nrehash_drain: the re-hash spool drain failed under a minute ago and has not succeeded since: openvpn-user rehash-apply failed: exit status 1. " + selfTestRehashFix
 	if got := selfTestMessage(rep); got != want {
 		t.Fatalf("%q\nwant\n%q", got, want)
 	}
@@ -1112,7 +1112,7 @@ func TestHashCostT35_TheLifecycleCannotBlockOrPreemptTheFailMessage(t *testing.T
 	hashLifecycleRun = func(*OvpnAdmin, time.Time, selfTestReport) { panic("boom") }
 	rep := admin.selfTestScheduled()
 	hashLifecycleRun = old
-	if rep.Verdict != selfTestFail || len(rep.Checks) != 15 {
+	if rep.Verdict != selfTestFail || len(rep.Checks) != 16 {
 		t.Fatal("the report was lost")
 	}
 	admin.selfTestScheduled()

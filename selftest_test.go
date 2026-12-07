@@ -280,6 +280,8 @@ func newStFixture(t *testing.T) *stFixture {
 	f.writeLog("2026-11-30 10:00:00 tcp6-server:[2001:db8::7]:5555 TLS: Initial packet from [AF_INET6]\n" +
 		"2026-11-30 10:00:01 tcp6-server:[2001:db8::7]:5555 Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384, peer certificate: 256 bits EC, signature: ecdsa-with-SHA256, peer temporary key: 253 bits X25519\n")
 	f.writeTrail(5)
+	// v0.5.0: the server key, the record of the start gate and the acl-capability of the same start (handshake_wrap)
+	f.writeHandshakeFixture()
 
 	setFlag(t, easyrsaDirPath, root)
 	setFlag(t, indexTxtPath, filepath.Join(f.pki, "index.txt"))
@@ -302,6 +304,34 @@ func newStFixture(t *testing.T) *stFixture {
 	t.Setenv("OVPN_BAN_ENABLED", "")
 	clearTelegram(t)
 	return f
+}
+
+// stBoot is the boot id of the fixture's start: the one acl-capability and the record handshake-wrap both carry.
+const stBoot = "0123456789abcdef0123456789abcdef"
+
+// writeHandshakeFixture makes handshake_wrap PASS: a whole server key at 0600 owned by the test's user, acl-capability with the boot id, and
+// the record of a start that passed its gate, with the key's sha256.
+func (f *stFixture) writeHandshakeFixture() {
+	f.t.Helper()
+	key := filepath.Join(f.pki, "tls-crypt-v2-server.key")
+	stMust(f.t, os.WriteFile(key, []byte(tlsCryptV2ServerHeader+"\nAAAA\n-----END OpenVPN tls-crypt-v2 server key-----\n"), 0o600))
+	stMust(f.t, os.Chmod(key, 0o600))
+	ctl := filepath.Join(f.state, "control")
+	stMust(f.t, os.MkdirAll(ctl, 0o700))
+	stMust(f.t, os.WriteFile(filepath.Join(ctl, "acl-capability"), []byte("ok\nboot="+stBoot+"\n"), 0o644))
+	f.writeRecord("wrap=tls-crypt-v2", "tls_auth=absent", "auth=SHA256", "server_key_sha256="+f.keySHA(), "boot="+stBoot)
+}
+
+func (f *stFixture) keySHA() string {
+	f.t.Helper()
+	sum, err := sha256OfFile(filepath.Join(f.pki, "tls-crypt-v2-server.key"))
+	stMust(f.t, err)
+	return sum
+}
+
+func (f *stFixture) writeRecord(lines ...string) {
+	f.t.Helper()
+	stMust(f.t, os.WriteFile(filepath.Join(f.state, "control", "handshake-wrap"), []byte(strings.Join(lines, "\n")+"\n"), 0o644))
 }
 
 func (f *stFixture) writeLog(content string) {
@@ -378,7 +408,7 @@ func useSelfTest(t *testing.T, s *selfTest) {
 	t.Cleanup(func() { newSelfTestFor = old })
 }
 
-var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "audit_append", "sync", "versions", "pki_readable", "rehash_spool", "rehash_drain", "hash_cost"}
+var allChecks = []string{"admin_fence", "ban_jail", "crl_age", "cert_expiry", "key_modes", "credentials", "control_channel", "audit_chain", "audit_append", "sync", "versions", "pki_readable", "rehash_spool", "rehash_drain", "hash_cost", "handshake_wrap"}
 
 // ---------------------------------------------------------------------------------------------------------------
 // the report as a whole
@@ -402,7 +432,7 @@ func TestSelfTestHealthyFixtureIsAllPass(t *testing.T) {
 	if r.Verdict != selfTestPass || selfTestExitCode(r) != 0 {
 		t.Fatalf("verdict %s, exit %d", r.Verdict, selfTestExitCode(r))
 	}
-	if pass, warn, fail := r.counts(); pass != 15 || warn != 0 || fail != 0 {
+	if pass, warn, fail := r.counts(); pass != 16 || warn != 0 || fail != 0 {
 		t.Fatalf("counts %d/%d/%d", pass, warn, fail)
 	}
 	if _, err := time.Parse(time.RFC3339, r.GeneratedAt); err != nil {
@@ -423,7 +453,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out.String())
 	}
 	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
-	if len(lines) != 1+15+1 {
+	if len(lines) != 1+16+1 {
 		t.Fatalf("%d lines:\n%s", len(lines), out.String())
 	}
 	if !strings.HasPrefix(lines[0], "ovpn-admin ") || !strings.Contains(lines[0], "self-test") {
@@ -436,7 +466,7 @@ func TestSelfTestCLIOutputIsAlignedWithAVerdict(t *testing.T) {
 			t.Errorf("line %d is not aligned: %q", i, line)
 		}
 	}
-	if lines[len(lines)-1] != "verdict: PASS (15 PASS, 0 WARN, 0 FAIL)" {
+	if lines[len(lines)-1] != "verdict: PASS (16 PASS, 0 WARN, 0 FAIL)" {
 		t.Fatalf("verdict line: %q", lines[len(lines)-1])
 	}
 }
@@ -2106,7 +2136,7 @@ func TestSelfTestEndpointShapeAndAuth(t *testing.T) {
 		} `json:"checks"`
 	}
 	stMust(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	if body.Verdict != "PASS" || len(body.Checks) != 15 {
+	if body.Verdict != "PASS" || len(body.Checks) != 16 {
 		t.Fatalf("%+v", body)
 	}
 	if _, err := time.Parse(time.RFC3339, body.GeneratedAt); err != nil {
@@ -2181,7 +2211,7 @@ func TestSelfTestEndpointRecordsTheRunInTheTrail(t *testing.T) {
 	}
 	recs := auditActions(t, a)
 	last := recs[len(recs)-1]
-	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=15 warn=0 fail=0") {
+	if last.Action != "selftest.run" || last.Result != adminAuditResultOK || !strings.Contains(last.Detail, "verdict=PASS pass=16 warn=0 fail=0") {
 		t.Fatalf("%+v", last)
 	}
 }
@@ -2223,7 +2253,7 @@ func TestSelfTestScheduledFailSendsOneMessageAndLogsAnError(t *testing.T) {
 		t.Fatalf("%d messages: %q", len(texts), texts)
 	}
 	msg := texts[0]
-	for _, want := range []string{"self-test FAILED: 2 of 15", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
+	for _, want := range []string{"self-test FAILED: 2 of 16", "admin_fence: ", "tun+", "cert_expiry: ", "bob"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q:\n%s", want, msg)
 		}

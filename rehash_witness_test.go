@@ -455,7 +455,7 @@ func TestWitnessT79_OneLineFifteenChecks(t *testing.T) {
 	wf.round()
 	r := wf.check()
 	c := expectStatus(t, r, "hash_cost", selfTestFail, "the login hook reported a failed re-hash for 1 of the 2 accounts", "Also: 1 logins show no re-hash", "Accounts: alice (cost 4)")
-	if strings.Contains(c.Detail, "bob") || len(r.Checks) != 15 {
+	if strings.Contains(c.Detail, "bob") || len(r.Checks) != 16 {
 		t.Fatalf("%s %d", c.Detail, len(r.Checks))
 	}
 	n := 0
