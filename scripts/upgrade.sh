@@ -285,9 +285,26 @@ PROJECT_DIR=$(realpath "$PROJECT_DIR")
 # the panel and the proxy in the old network namespace with only lo: the slave is refused and the panel's self-test still says PASS.
 # A multi-file upgrade is not in this version, so the script refuses before it runs any compose command, stops or recreates anything,
 # or writes a backup.
+#
+# The decision is about the RUNNING STACK, not about a file. The first form of this guard refused whenever docker-compose.sync-proxy.yaml
+# existed in the project dir, and the message said "this master runs the sync proxy". That file is tracked in this repository, so every git
+# checkout of it (the documented deployment: git clone, then ./start.sh) has it, and every such master was refused as a proxy master although
+# it usually runs none; a master started from a copy of the file kept outside the project dir was not refused at all. What the guard must
+# prevent is recreating openvpn under a running sync-proxy service, so it asks the project's own containers, read-only (docker ps, Compose
+# labels): the stack runs the proxy when a container of the project has the service name sync-proxy. No compose command may run here:
+# compose reads files, and would give back the answer of the file test. With no container of the project there is no proxy to drop, and
+# preflight() warns about that. docker installed but not answering is not "no containers": the guard then stops, changing nothing.
 SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
-if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" && ( -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ) ]]; then
-  die "found $PROJECT_DIR/$SYNC_PROXY_FILE: this master runs the sync proxy, which needs both compose files, and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+SYNC_PROXY_SERVICE="sync-proxy"
+if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2>&1; then
+  PROJECT_SERVICES=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}') \
+    || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
+  if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then
+    die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files ($SYNC_PROXY_FILE and the base file), and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+  fi
+  if [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
+    log "note: $SYNC_PROXY_FILE is in the project dir, but no container of the project '$PROJECT_NAME' is the $SYNC_PROXY_SERVICE service, so this stack does not use it: the script goes on, and $COMPOSE_FILE is the file the stack uses."
+  fi
 fi
 [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$PROJECT_DIR/backups"
 BACKUP_DIR=$(realpath -m "$BACKUP_DIR")

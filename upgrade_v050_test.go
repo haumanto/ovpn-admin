@@ -25,7 +25,16 @@ type upRig struct {
 const upShim = `#!/bin/sh
 echo "docker $*" >> "$SHIM_CALLS"
 [ "$1" = "compose" ] && [ "$2" = "version" ] && { echo "Docker Compose version v2.29.0"; exit 0; }
-[ "$1" = "ps" ] && exit 0
+# docker ps is the read-only label read (the guard of N2) and the preflight's "any container" check. SHIM_SERVICES (space separated service
+# names) are the containers of the project SHIM_PROJECT; any other project filter sees none. Unset: no container, as before.
+if [ "$1" = "ps" ]; then
+  case "$*" in *"label=com.docker.compose.project=$SHIM_PROJECT"*) ;; *) exit 0 ;; esac
+  case "$*" in
+    *--format*) for s in $SHIM_SERVICES; do printf '%s\n' "$s"; done ;;
+    *) [ -z "$SHIM_SERVICES" ] || echo abc123 ;;
+  esac
+  exit 0
+fi
 # docker compose -p NAME -f FILE VERB ...
 verb="$6"
 case "$verb" in
