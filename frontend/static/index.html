@@ -92,7 +92,7 @@
            nothing stored: it is there on every page load for as long as the state is not ok, and absent (v-if) otherwise. A failed reload leaves
            the last answer on screen and adds its own line above it. All text is bound as text. The strings live in auditbanner.js. -->
       <p class="ov-small ov-muted" id="audit-append-error" role="status" v-if="auditAppendErrorText">{{ auditAppendErrorText }}</p>
-      <div class="ov-banner" :class="auditBanner.kind == 'error' ? 'ov-banner-error' : 'ov-banner-warn'" id="audit-append-bar" role="status" v-if="auditBanner">
+      <div class="ov-banner ov-audit-bar" :class="auditBanner.kind == 'error' ? 'ov-banner-error' : 'ov-banner-warn'" id="audit-append-bar" role="status" v-if="auditBanner">
         <svg class="ov-icon" aria-hidden="true"><use href="#i-info"/></svg>
         <div class="ov-banner-body">
           <p class="ov-conflict-text"><strong>{{ auditBanner.strong }}</strong>{{ auditBanner.rest }}</p>
