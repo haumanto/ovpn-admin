@@ -9,7 +9,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -551,5 +554,278 @@ func TestAuditT11_AuditChainAndHashCostAreTheSameWithAndWithoutTheNewCheck(t *te
 	}
 	if got["hash_cost"].Status != selfTestFail {
 		t.Errorf("accounts below cost 12 with a failing probe: %+v", got["hash_cost"])
+	}
+}
+
+// ---- T16: the route ------------------------------------------------------------------------------------------------------------------------
+
+func auditAppendCall(t *testing.T, method string, creds bool) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "/api/audit-append", nil)
+	if creds {
+		req.SetBasicAuth(honestAdminUser, honestAdminPass)
+	}
+	rec := httptest.NewRecorder()
+	certTestAdmin().auditAppendHandler(rec, req)
+	return rec
+}
+
+func auditAppendMoveClock(t *testing.T, now time.Time) {
+	t.Helper()
+	old := auditAppendNow
+	auditAppendNow = func() time.Time { return now }
+	t.Cleanup(func() { auditAppendNow = old })
+}
+
+func auditAnswerOf(t *testing.T) map[string]any {
+	t.Helper()
+	rec := auditAppendCall(t, http.MethodGet, true)
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("content type %q", ct)
+	}
+	var m map[string]any
+	stMust(t, json.Unmarshal(rec.Body.Bytes(), &m))
+	return m
+}
+
+func TestAuditT16_EveryStateWithItsExactFields(t *testing.T) {
+	asAdmin(t)
+	now := stNow
+	auditAppendMoveClock(t, now)
+	dir := auditStateDir(t)
+	tested := now.Add(-42 * time.Second).UTC().Format(time.RFC3339)
+	cases := []struct {
+		name    string
+		content string
+		want    map[string]any
+	}{
+		{"ok", auditJSON(now, 42*time.Second, "ok", "ok"), map[string]any{"state": "ok", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "ok", "space": "ok"}},
+		{"failing", auditJSON(now, 42*time.Second, "eperm", "ok"), map[string]any{"state": "failing", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "eperm", "space": "ok",
+			"reason": "not permitted, as with an immutable flag", "fix": "on the host, remove the immutable flag from the file or its directory (chattr -i)"}},
+		{"unproven, a word of the weak class", auditJSON(now, 42*time.Second, "enxio", "ok"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "enxio", "space": "ok",
+			"reason": "it is a FIFO with no reader, or a socket", "fix": "move it away on the host; the hooks make the file at the next event"}},
+		{"unproven, space gone", auditJSON(now, 42*time.Second, "ok", "enospc"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "ok", "space": "enospc",
+			"reason": "writing beside the event file failed: no space left on device, or no free inode", "fix": "free space in the host directory mounted as the audit directory"}},
+		{"unproven, the directory", auditJSON(now, 42*time.Second, "ok", "erofs"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "ok", "space": "erofs",
+			"reason": "the hook user cannot write the directory: read-only file system", "fix": "mount the audit directory writable in the openvpn container"}},
+		{"unproven, noanswer", auditJSON(now, 42*time.Second, "noanswer", "noanswer"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "noanswer", "space": "noanswer",
+			"reason": "it ran longer than 30 seconds or could not become the hook user", "fix": "the log of the openvpn container has the exit status, in a line that starts with 'audit probe:'"}},
+		{"blind, no record", "", map[string]any{"state": "blind", "reason": "there is no record audit-probe.json",
+			"fix": "if the openvpn container is older than this release, upgrade and restart it; give both containers the same state directory (OVPN_STATE_DIR); a first start has no record until its first test"}},
+		{"blind, not valid", "{}", map[string]any{"state": "blind", "reason": "the record audit-probe.json is not valid", "fix": "it is written again every minute; if this stays, look for lines 'audit probe:' in the log of the openvpn container"}},
+		{"blind, cut short", "{", map[string]any{"state": "blind", "reason": "the openvpn container could not write the record audit-probe.json",
+			"fix": "check that the disk of the state directory is not full (df) and that the openvpn container can write that directory; its log has lines 'audit probe:'"}},
+		{"blind, old, the record that was read is named", auditJSON(now, 7*time.Minute, "ok", "ok"), map[string]any{"state": "blind", "tested": now.Add(-7 * time.Minute).UTC().Format(time.RFC3339), "ageSeconds": 420.0, "age": "7 min", "append": "ok", "space": "ok",
+			"reason": "the record audit-probe.json is 7 min old", "fix": "check that the openvpn container runs and is not paused, and that the disk of the state directory is not full (df); its log has lines 'audit probe:'"}},
+		{"a time ahead of the clock: age 0", fmt.Sprintf("{\"version\": 1, \"time\": %d, \"append\": \"ok\", \"space\": \"ok\"}\n", now.Add(3*time.Minute).Unix()), map[string]any{"state": "ok", "tested": now.Add(3 * time.Minute).UTC().Format(time.RFC3339), "ageSeconds": 0.0, "age": "under a minute", "append": "ok", "space": "ok"}},
+	}
+	for _, c := range cases {
+		_ = os.Remove(filepath.Join(dir, "audit-probe.json"))
+		if c.content != "" {
+			auditPutRecord(t, dir, c.content)
+		}
+		got := auditAnswerOf(t)
+		if fmt.Sprint(got) != fmt.Sprint(c.want) {
+			t.Errorf("%s:\n got %v\nwant %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAuditT16_TheStatesOfTheRouteAreTheClassesOfTheCheck(t *testing.T) {
+	asAdmin(t)
+	now := stNow
+	auditAppendMoveClock(t, now)
+	dir := auditStateDir(t)
+	for _, c := range auditRowCases() {
+		auditPutRecord(t, dir, auditJSON(now, 0, c.append, c.space))
+		got := auditAnswerOf(t)
+		want := "unproven"
+		switch {
+		case c.append == "ok" && c.space == "ok":
+			want = "ok"
+		case map[string]bool{"eacces": true, "eperm": true, "erofs": true, "eisdir": true, "enotdir": true, "enospc": true, "edquot": true}[c.append]:
+			want = "failing"
+		}
+		if got["state"] != want {
+			t.Errorf("append=%s space=%s: state %v, want %s", c.append, c.space, got["state"], want)
+		}
+		// the reason and the fix are those of the check's text for the same record
+		_, text := auditCheckAt(now)
+		if want != "ok" {
+			if fix, _ := got["fix"].(string); !strings.HasSuffix(text, "Fix: "+fix) {
+				t.Errorf("append=%s space=%s: the fix %q is not the end of the check's text %q", c.append, c.space, fix, text)
+			}
+			reason, _ := got["reason"].(string)
+			for _, prefix := range []string{"writing beside the event file failed: ", "the hook user cannot write the directory: "} {
+				reason = strings.TrimPrefix(reason, prefix)
+			}
+			if c.append != "noanswer" && !strings.Contains(text, "("+reason+")") {
+				t.Errorf("append=%s space=%s: the reason %q is not in the check's text %q", c.append, c.space, reason, text)
+			}
+		}
+	}
+}
+
+func TestAuditT16_GetAndHeadOnlyAndAdminOnly(t *testing.T) {
+	asAdmin(t)
+	auditAppendMoveClock(t, stNow)
+	auditStateDir(t)
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		if rec := auditAppendCall(t, m, true); rec.Code != http.StatusOK {
+			t.Errorf("%s: %d", m, rec.Code)
+		}
+	}
+	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		if rec := auditAppendCall(t, m, true); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Errorf("%s: %d", m, rec.Code)
+		}
+	}
+	if rec := auditAppendCall(t, http.MethodGet, false); rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "state") {
+		t.Errorf("without credentials: %d %s", rec.Code, rec.Body.String())
+	}
+	// wrong credentials
+	req := httptest.NewRequest(http.MethodGet, "/api/audit-append", nil)
+	req.SetBasicAuth(honestAdminUser, "wrong-password")
+	rec := httptest.NewRecorder()
+	certTestAdmin().auditAppendHandler(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("wrong password: %d", rec.Code)
+	}
+	// no credentials configured: the answer is refused whatever the request carries
+	setFlag(t, basicUsername, "")
+	setFlag(t, basicPassword, "")
+	if rec := auditAppendCall(t, http.MethodGet, true); rec.Code != http.StatusForbidden {
+		t.Errorf("no credentials configured: %d", rec.Code)
+	}
+}
+
+func TestAuditT16_A100RequestsWriteNothingAndDoNotTakeTheRunLock(t *testing.T) {
+	asAdmin(t)
+	now := stNow
+	auditAppendMoveClock(t, now)
+	dir := auditStateDir(t)
+	auditPutRecord(t, dir, auditJSON(now, 5*time.Second, "eacces", "ok"))
+	a := useAdminAudit(t, "")
+	recs := len(auditActions(t, a))
+	before := auditDirListing(t, dir)
+	for i := 0; i < 100; i++ {
+		if got := auditAnswerOf(t); got["state"] != "failing" {
+			t.Fatalf("state %v", got["state"])
+		}
+	}
+	if n := len(auditActions(t, a)); n != recs {
+		t.Errorf("the audit trail grew by %d lines in 100 requests", n-recs)
+	}
+	after := auditDirListing(t, dir)
+	if fmt.Sprint(after) != fmt.Sprint(before) {
+		t.Errorf("the state directory changed: %v then %v", before, after)
+	}
+	// a slow self-test holds the run lock: the request does not wait for it
+	selfTestMu.Lock()
+	done := make(chan struct{})
+	go func() { auditAppendCall(t, http.MethodGet, true); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Error("the request waited for the run lock")
+	}
+	selfTestMu.Unlock()
+}
+
+func auditDirListing(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	stMust(t, err)
+	out := map[string]string{}
+	for _, e := range ents {
+		fi, err := e.Info()
+		stMust(t, err)
+		out[e.Name()] = fmt.Sprintf("%d %v", fi.Size(), fi.ModTime().UnixNano())
+	}
+	return out
+}
+
+// An answered request writes no log line from the handler, as hashCostHandler writes none. The gate's own warning for a refused
+// request stays.
+func TestAuditT16_AnAnsweredRequestWritesNoLogLineAndARefusedOneKeepsTheGatesWarning(t *testing.T) {
+	asAdmin(t)
+	auditAppendMoveClock(t, stNow)
+	auditStateDir(t)
+	buf := captureLog(t)
+	for i := 0; i < 20; i++ {
+		auditAppendCall(t, http.MethodGet, true)
+		auditAppendCall(t, http.MethodHead, true)
+	}
+	if got := strings.TrimSpace(buf.String()); got != "" {
+		t.Errorf("an answered request wrote %d byte(s) of log:\n%s", len(got), got)
+	}
+	// the handler it was copied from writes none either, and the one it was not copied from does
+	hashCostCall(t, http.MethodGet, true)
+	if got := strings.TrimSpace(buf.String()); strings.Contains(got, "/api/audit-append") {
+		t.Errorf("log: %s", got)
+	}
+	auditAppendCall(t, http.MethodGet, false)
+	if got := buf.String(); !strings.Contains(got, "admin audit: GET /api/audit-append") || !strings.Contains(got, "refused with 403") {
+		t.Errorf("the gate's warning for a refused request is gone: %q", got)
+	}
+}
+
+func TestAuditT16_TheAnswerHoldsNoPathNoFileNameAndNothingOfTheEpisode(t *testing.T) {
+	asAdmin(t)
+	now := stNow
+	auditAppendMoveClock(t, now)
+	dir := auditStateDir(t)
+	setFlag(t, auditPath, "/very/private/place/events-of-the-hooks.tsv")
+	for _, c := range auditRowCases() {
+		auditPutRecord(t, dir, auditJSON(now, 0, c.append, c.space))
+		rec := auditAppendCall(t, http.MethodGet, true)
+		body := rec.Body.String()
+		for _, bad := range []string{"/very", "private", "events-of-the-hooks", dir, "audit.tsv", "since", "episode", "/etc/", "/var/"} {
+			if strings.Contains(body, bad) {
+				t.Errorf("append=%s space=%s: the answer holds %q: %s", c.append, c.space, bad, body)
+			}
+		}
+		var m map[string]any
+		stMust(t, json.Unmarshal(rec.Body.Bytes(), &m))
+		for k := range m {
+			switch k {
+			case "state", "tested", "ageSeconds", "age", "append", "space", "reason", "fix":
+			default:
+				t.Errorf("an unexpected field %q", k)
+			}
+		}
+	}
+}
+
+func TestAuditT16_TheRouteIsRegisteredAfterHashCost(t *testing.T) {
+	panel := registerPanelRoutes(http.NewServeMux(), new(OvpnAdmin), "/", http.NotFoundHandler(), "/metrics", http.NotFoundHandler())
+	hash, audit := -1, -1
+	for i, p := range panel {
+		if p == "/api/hash-cost" {
+			hash = i
+		}
+		if p == "/api/audit-append" {
+			audit = i
+		}
+	}
+	if audit < 0 || hash < 0 || audit != hash+1 {
+		t.Errorf("api/hash-cost at %d, api/audit-append at %d: the route stands right after hash-cost", hash, audit)
+	}
+}
+
+func TestAuditT13_ARequestSendsNothingAndTheHandlerWritesNoRecord(t *testing.T) {
+	f := newAfFix(t)
+	f.strong()
+	f.look()
+	f.advance(10 * time.Minute)
+	for i := 0; i < 5; i++ {
+		auditAppendCall(t, http.MethodGet, true)
+		hashCostCall(t, http.MethodGet, true)
+	}
+	if len(f.sent()) != 0 {
+		t.Errorf("a request sent %q: only the loop of the alert moves the episode", f.sent())
 	}
 }

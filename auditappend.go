@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -277,4 +278,48 @@ func (s *selfTest) checkAuditAppend() (string, string) {
 		return selfTestPass, text
 	}
 	return selfTestFail, text
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GET api/audit-append
+
+type auditAppendAnswer struct {
+	State      string `json:"state"`
+	Tested     string `json:"tested,omitempty"`
+	AgeSeconds *int64 `json:"ageSeconds,omitempty"`
+	Age        string `json:"age,omitempty"`
+	Append     string `json:"append,omitempty"`
+	Space      string `json:"space,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Fix        string `json:"fix,omitempty"`
+}
+
+// auditAppendAnswerFor is the answer of the route for one read of the record. It holds no path, no file name, no user and
+// nothing of the alert's episode.
+func auditAppendAnswerFor(v auditProbeView) auditAppendAnswer {
+	j := judgeAudit(v)
+	a := auditAppendAnswer{State: j.state}
+	if v.have {
+		secs := int64(v.age / time.Second)
+		a.Tested, a.AgeSeconds, a.Age = v.tested.UTC().Format(time.RFC3339), &secs, selfTestAgo(v.age)
+		a.Append, a.Space = v.append, v.space
+	}
+	if j.state != auditStateOK {
+		a.Reason, a.Fix = j.reason, j.fix
+	}
+	return a
+}
+
+// auditAppendHandler is GET api/audit-append: admin only, GET and HEAD only, read-only. It copies hashCostHandler, in its order
+// and in what it leaves out: the gate, then the method rule, then the answer, and no log line per request (the page asks with
+// every load of the user list). It runs no check, takes no lock of the self-test, starts no command, and writes no audit record
+// and no file. It never answers 500 for a record it cannot read: that is the state "blind".
+func (oAdmin *OvpnAdmin) auditAppendHandler(w http.ResponseWriter, r *http.Request) {
+	if !auditEndpointGate(w, r) {
+		return
+	}
+	if !auditGetOnly(w, r) {
+		return
+	}
+	certJSON(w, http.StatusOK, auditAppendAnswerFor(readAuditProbe(authStateDirFromFlags(), auditAppendNow())))
 }
