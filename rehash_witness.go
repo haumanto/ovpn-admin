@@ -166,6 +166,8 @@ var wrapKeyFiles = []string{tlsCryptV2ServerKeyFile, "private/server.key"}
 // prepareWrapKeyFiles is the step before the extraction. It returns the names, of wrapKeyFiles, that the archive holds.
 func prepareWrapKeyFiles(archive, dir string) ([]string, error) {
 	var held []string
+	// what this step has done to the pki directory so far, for the one refusal that follows a change (F10): it must not say "nothing was changed"
+	var changed []string
 	for _, name := range wrapKeyFiles {
 		if _, err := readArchiveFile(archive, name); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -185,15 +187,23 @@ func prepareWrapKeyFiles(archive, dir string) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("creating %s with mode 0600: %w", name, err)
 			}
+			changed = append(changed, "the empty file "+name+" was created with mode 0600 and is still there")
 			if err := f.Close(); err != nil {
 				return nil, fmt.Errorf("creating %s with mode 0600: %w", name, err)
 			}
 		case err != nil:
 			return nil, fmt.Errorf("looking at %s: %w", name, err)
 		case !fi.Mode().IsRegular():
+			// a symbolic link is refused as well (F9): Lstat does not follow it
+			if len(changed) > 0 {
+				return nil, fmt.Errorf("%s is not a regular file: the import is refused before anything was extracted, but earlier in this step %s", name, strings.Join(changed, " and "))
+			}
 			return nil, fmt.Errorf("%s is not a regular file: the import is refused and nothing was changed", name)
 		}
 		// also after a create: the umask of the process may have taken bits away, never added any, but the mode is stated, not assumed
+		if fi != nil && fi.Mode().Perm() != 0o600 {
+			changed = append(changed, "the mode of "+name+" was set to 0600")
+		}
 		if err := os.Chmod(target, 0o600); err != nil {
 			return nil, fmt.Errorf("setting mode 0600 on %s: %w", name, err)
 		}

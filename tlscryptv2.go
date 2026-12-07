@@ -58,11 +58,13 @@ func (e configUnavailableError) Public() string { return e.public }
 // and never falls back to anything else.
 func mintTLSCryptV2ClientKey(username string) (string, error) {
 	serverKey := pkiFile(tlsCryptV2ServerKeyFile)
-	fi, err := os.Stat(serverKey)
+	// Lstat, not Stat (F9): a symbolic link at the key path is refused here as it is by the start of the openvpn container and by the
+	// import of a sync. A key that is a link can be repointed under a running server, and a server key has no use for that.
+	fi, err := os.Lstat(serverKey)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		log.Errorf("tls-crypt-v2: no client key for %q: %s is missing, empty or not a regular file", username, serverKey)
+		log.Errorf("tls-crypt-v2: no client key for %q: %s is missing, empty, a symbolic link or not a regular file", username, serverKey)
 		return "", configUnavailableError{
-			detail: "the tls-crypt-v2 server key is missing, empty or not a regular file: no client configuration can be made",
+			detail: "the tls-crypt-v2 server key is missing, empty, a symbolic link or not a regular file: no client configuration can be made",
 			public: configMsgNoServerKey,
 		}
 	}
