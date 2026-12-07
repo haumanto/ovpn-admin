@@ -44,9 +44,6 @@ var (
 	auditAppendWords = strings.Fields("ok eacces eperm erofs eisdir enotdir enospc edquot eloop notreg enxio enoent other noanswer")
 	auditSpaceWords  = strings.Fields("ok enospc edquot eacces eperm erofs enoent other noanswer")
 
-	// the strong class: the hook's own open fails in the same way. Only these say that events are not recorded.
-	auditStrongAppend = map[string]bool{"eacces": true, "eperm": true, "erofs": true, "eisdir": true, "enotdir": true, "enospc": true, "edquot": true}
-
 	// auditAppendNow is the clock of the route (a test moves it)
 	auditAppendNow = time.Now
 )
@@ -145,7 +142,8 @@ const (
 	auditNoAnswerWhat = "it ran longer than 30 seconds or could not become the hook user"
 )
 
-// test 1, the strong class: the hook's own open fails in the same way
+// test 1, the strong class: the hook's own open fails in the same way, because the two opens differ only in flags that do not matter
+// for the shape. Only these words say that events are not recorded.
 var auditAppendStrongRows = map[string]auditTextRow{
 	"eacces":  {"permission denied", "restart the openvpn container, which sets owner and mode of the file and its directory"},
 	"eperm":   {auditReasonEperm, "on the host, remove the immutable flag from the file or its directory (chattr -i)"},
