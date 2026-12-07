@@ -1,8 +1,14 @@
-# Release note (DRAFT): the connection hooks' event file is proven
+# Release note: v0.4.4, the connection hooks' event file is proven
 
-**This file has no version in its name on purpose.** The version number, the tag and the release slot are not chosen (open question OQ4 of the design). Rename it `RELEASE-v<version>.md` and replace "Unreleased" below when they are. Nothing in this file was released, tagged, pushed or deployed.
+**Status: not yet published.** Written before the tag; the tag and the push are what publish it. Both images change and ship in one release.
 
-Status: Unreleased. Built on `9e74289` (`master`). Both images change, and ship in one release.
+## What this release is, and what it is not
+
+One new standing proof and one new self-test check. **It fixes no defect and closes no security finding.** The defect behind it, an unwritable connection-audit tree that nothing reported, dates from `f9e694c` in v0.1.1 and was filed against shipped behaviour; this release makes that failure visible, it does not stop the failure from happening.
+
+Two fixes ride with it, both reported by the owner during the proof run: **the `failing` banner no longer sits flush on the block below it** (0 px to 12 px, measured in a render), and **the `openvpn` package is pinned to one exact version per Alpine branch**, so two builds of one commit can no longer ship two different daemons. Neither is a version of its own.
+
+**What this release does NOT fix, and a reader may assume it does:** lost events are still lost. The proof shows the hooks could not append; it cannot recover an event that was never written. And the proof is a sample once a minute, so a fault that starts and ends between two runs is never seen.
 
 ## What changes
 
@@ -26,7 +32,7 @@ Status: Unreleased. Built on `9e74289` (`master`). Both images change, and ship 
 9. **An `OVPN_AUDIT_LOG` other than the default does not move the hooks' file, and the proof follows the hooks.** Remove the override. The layout, the ban engine's reader and the older `rehash-probe` still follow it.
 10. **With Telegram off nobody is pushed**, and off is the default.
 11. **The row and the history dialog carry no mark.** The banner above the list is what says they are old.
-12. **Not run by anybody yet** (until the proof run): a link, a FIFO or a socket at the path, a full disk with both trees on one filesystem, a quota, an override with this probe, password authentication off, slave mode, the page.
+12. **The proof run covered the paths it could reach, and these remain unmeasured.** Run and passing: `eacces`, `eisdir`, `erofs`, a full `tmpfs` with both trees on it, an override, slave mode and the page. **Not run:** a link, a FIFO or a socket at the path; a quota (`EDQUOT`); a full **ext4, xfs or btrfs** (only `tmpfs` was measured); arm64 images; slave B2 to B5; and password authentication off. Each is reasoned, not measured, and treats them where that is so.
 13. **A full disk can stop the record too.** The loop cuts the record to one byte and the check goes blind at once; where the cut fails too, the last record shows for up to 5 minutes.
 14. **A hook can block on a FIFO with no reader.** The probe returns at once and says `enxio`.
 15. **The banner is as old as the page load.** Nothing pushes it to a page that is already open.
@@ -37,3 +43,10 @@ Status: Unreleased. Built on `9e74289` (`master`). Both images change, and ship 
 
 - **Run step B11 (a) of the proof run again whenever the `openvpn` package of the image changes.** The proof opens the default path because OpenVPN gives a hook its own set of variables and not its process environment. A package that handed the process environment to its scripts would make the hooks follow an override while the probe tests the default, which is the old false PASS, under an override only. `setup/` holds no `setenv` of `OVPN_AUDIT_LOG` (a test holds that), and no test can hold the other premise.
 - The `truncate` of the cut (`[ -f rec ] && [ ! -L rec ] && truncate -s 1 rec`) is busybox's. It was checked in both builds of the `openvpn` image (Alpine 3.24, the default, and the 3.23 pin).
+
+## Verification of this release
+
+- **Full suite on the release commit**: `1071 passed, 26 skipped, 0 failed` (`go test -count=1 ./...`, exit 0). The arithmetic holds: the module declares **1097** test functions and 26 are skipped, so 1097 - 26 = 1071.
+- **Node tests**: `auditbanner` 14 passed / 0 failed, `hashblock` 10 passed / 0 failed.
+- **The two riding fixes were measured, not assumed**: the banner gap went from `0 px` to `12 px` in a headless render (also at 390 px wide, on the warn arm, and with the users view's own error banner), and the `openvpn` pin was built twice, the second time `--no-cache --pull`, both shipping `openvpn-2.7.10-r0` with the same binary sha256 `6ff27eec076802521b145167e6465887`.
+- **The proof run behind the main feature was B0 to B14**, 14 of 15 rows PASS. The one row that does not pass by the letter is B8's directory-listing clause, because the probe recreates `.audit-probe` in that directory every minute by design; the seven values it compares were byte for byte unchanged. Full detail in the proof run's own report.
