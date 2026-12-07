@@ -824,3 +824,114 @@ func TestAuditT14_ADirectoryAtOneOfTheSixStateFilesIsHandledAsBefore(t *testing.
 		t.Errorf("a line about the connection hooks for the ban list: %s", res.out)
 	}
 }
+
+// ---- T6: the wiring --------------------------------------------------------------------------------------------------------------
+
+func TestAuditT6_StartScriptSourcesTheLoopAndStartsItOnceAfterTheLayoutAndBeforeTheBanEngine(t *testing.T) {
+	conf := readSetup(t, "configure.sh")
+	srcLine := `. "$(dirname "${BASH_SOURCE[0]}")/audit-probe.sh"`
+	layoutIdx := strings.Index(conf, "ovpn_layout_prepare\n")
+	srcIdx := strings.Index(conf, srcLine)
+	startIdx := strings.Index(conf, "\naudit_probe_start\n")
+	banIdx := strings.Index(conf, "# --- OpenVPN log, ban engine")
+	passwdIdx := strings.Index(conf, `if [ "${OVPN_PASSWD_AUTH:-false}" = "true" ]; then`)
+	if layoutIdx < 0 || srcIdx < layoutIdx || startIdx < srcIdx || banIdx < startIdx || passwdIdx < 0 {
+		t.Fatalf("order in configure.sh: layout %d, source %d, start %d, ban engine %d; want them in this order", layoutIdx, srcIdx, startIdx, banIdx)
+	}
+	if strings.Count(conf, srcLine) != 1 || strings.Count(conf, "audit_probe_start") != 1 {
+		t.Errorf("configure.sh must source the loop once (%d) and start it once (%d)", strings.Count(conf, srcLine), strings.Count(conf, "audit_probe_start"))
+	}
+	// not inside any condition: every block that opens between the layout step and the start line is closed again before it
+	open := 0
+	opens := regexp.MustCompile(`^\s*(if|case|while|until|for)\b`)
+	closes := regexp.MustCompile(`^\s*(fi|esac|done)\b`)
+	for _, l := range strings.Split(conf[layoutIdx:startIdx], "\n") {
+		if opens.MatchString(l) {
+			open++
+		}
+		if closes.MatchString(l) {
+			open--
+		}
+	}
+	if open != 0 {
+		t.Errorf("the start line is inside %d open block(s)", open)
+	}
+	if !strings.Contains(conf, "\naudit_probe_start\n") {
+		t.Errorf("the start line is not on a line of its own at the left margin")
+	}
+}
+
+func TestAuditT6_TheLoopFilesConstantsUserGroupAndPathAreTheOnesTheHooksUse(t *testing.T) {
+	probe := readSetup(t, "audit-probe.sh")
+	ovpn := readSetup(t, "openvpn.conf")
+	for key, name := range map[string]string{"user": "AUDIT_PROBE_USER", "group": "AUDIT_PROBE_GROUP"} {
+		cm := regexp.MustCompile(`(?m)^` + key + ` (\S+)$`).FindStringSubmatch(ovpn)
+		pm := regexp.MustCompile(`(?m)^` + name + `=(\S+)$`).FindStringSubmatch(probe)
+		if cm == nil || pm == nil || cm[1] != pm[1] {
+			t.Errorf("openvpn.conf %q %v, loop %s %v", key, cm, name, pm)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^AUDIT_PROBE_INTERVAL=60$`).MatchString(probe) || !regexp.MustCompile(`(?m)^AUDIT_PROBE_TIMEOUT=30$`).MatchString(probe) {
+		t.Errorf("the loop's constants are not 60 and 30 seconds")
+	}
+	// the path is the constant, equal to the default of the hooks' own line, and not the layout's variable
+	re := regexp.MustCompile(`\$\{OVPN_AUDIT_LOG:-([^}]*)\}`)
+	hooks := re.FindStringSubmatch(readSetup(t, "audit.sh"))
+	pm := regexp.MustCompile(`(?m)^AUDIT_PROBE_PATH=(\S+)$`).FindStringSubmatch(probe)
+	if hooks == nil || pm == nil || hooks[1] != pm[1] || pm[1] != "/etc/openvpn/audit/audit.tsv" {
+		t.Errorf("the hooks' default %v, the loop's constant %v", hooks, pm)
+	}
+	for _, l := range strings.Split(probe, "\n") {
+		if strings.Contains(l, "audit-probe --audit-log=") && strings.Contains(l, "AUDIT_LOG_FILE") {
+			t.Errorf("the command line gives AUDIT_LOG_FILE, not the constant: %q", l)
+		}
+	}
+	if !strings.Contains(probe, `openvpn-user audit-probe --audit-log="${AUDIT_PROBE_PATH}"`) {
+		t.Errorf("the loop does not run the command with the constant path")
+	}
+	// nothing in setup/ hands OVPN_AUDIT_LOG to the hooks
+	ents, err := os.ReadDir("setup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		raw, err := os.ReadFile(filepath.Join("setup", e.Name()))
+		if err != nil {
+			continue
+		}
+		for i, l := range strings.Split(string(raw), "\n") {
+			if strings.Contains(l, "setenv") && strings.Contains(l, "OVPN_AUDIT_LOG") {
+				t.Errorf("setup/%s:%d hands OVPN_AUDIT_LOG to the hooks: %q; the probe's path would have to change in the same change", e.Name(), i+1, l)
+			}
+		}
+	}
+	// no tool in the image changes its privileges for it
+	if strings.Contains(probe, "--privileged") || strings.Contains(probe, "cap-add") || strings.Contains(probe, "--security-opt") {
+		t.Errorf("the loop asks for more privilege")
+	}
+	if !strings.Contains(probe, "truncate -s 1") || strings.Contains(probe, ": >") && strings.Contains(probe, "\"${rec}\"") {
+		t.Errorf("the cut is not 'truncate -s 1'")
+	}
+}
+
+// ---- T7: the existing probe's files, byte for byte ----------------------------------------------------------------------------------
+
+func TestAuditT7_TheExistingProbesFilesAreByteForByteTheSame(t *testing.T) {
+	for path, want := range map[string]string{
+		"setup/rehash-probe.sh":                        "d95ada71d7ee350d4b621c1205cca54ce1bd975ca8470a2ab559885c3277ecc2",
+		"third_party/openvpn-user/src/rehash_probe.go": "2cfce4d12cab1ab1a46ac060ab3eada8dac7d1cc74d94368767c729cc22a6414",
+	} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(raw)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			t.Errorf("%s: sha256 %s, want %s (the existing probe is not edited)", path, got, want)
+		}
+	}
+	// and the regex the existing loop accepts is still in its file
+	if !strings.Contains(readSetup(t, "rehash-probe.sh"), `re='^openvpn-user: rehash probe user=[0-9]+ spool=(ok|fail) report=(ok|fail)$'`) {
+		t.Errorf("the existing probe's regex moved")
+	}
+}
