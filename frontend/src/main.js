@@ -3,6 +3,7 @@ import axios from 'axios';
 import Notifications from '@kyvg/vue3-notification'
 import VueGoodTablePlugin from 'vue-good-table-next'
 import { pad2, plural, formatLocal, daysSpan, HASH_STATES, hashBlockFor } from './hashblock.js'
+import { AUDIT_STATES, auditBannerFor, auditErrorLine } from './auditbanner.js'
 
 var axios_cfg = function(url, data='', type='form') {
   if (data == '') {
@@ -1146,6 +1147,9 @@ const app = createApp({
       // password hash status (GET api/hash-cost): the last answer, or null before the first one, and why the last load failed
       hashCost: null,
       hashCostError: '',
+      // connection events (GET api/audit-append): the last answer, or null before the first one, and why the last load failed
+      auditAppend: null,
+      auditAppendError: '',
       certsError: '',
       certsLoaded: false,
       serverBusy: false,
@@ -1200,6 +1204,7 @@ const app = createApp({
     this.loadUsers();
     this.loadExpiry();
     this.loadHashCost();
+    this.loadAuditAppend();
     this.getServerSetting();
     this.loadAddressPlan();
     new MutationObserver(function() { _this.syncAriaSort(); })
@@ -1430,6 +1435,14 @@ const app = createApp({
     // the password hash block for the last answer of api/hash-cost, or null before the first one
     hashBlock: function() {
       return this.hashCost ? hashBlockFor(this.hashCost, this.serverRole) : null;
+    },
+    // the connection-events banner for the last answer of api/audit-append: null for none (state ok, or no answer and no error yet)
+    auditBanner: function() {
+      return auditBannerFor(this.auditAppend, this.auditAppendError);
+    },
+    // the one line for a reload that failed while an earlier answer is on screen ('' otherwise)
+    auditAppendErrorText: function() {
+      return this.auditAppend ? auditErrorLine(this.auditAppendError) : '';
     },
     updatedTime: function() {
       return this.updatedAt ? formatClock(this.updatedAt) : '';
@@ -2529,6 +2542,8 @@ const app = createApp({
       }
       // the Banned IPs count follows every user list load
       _this.loadBans(true);
+      // so does the connection-events banner (one request at a time: a page load that calls both makes one)
+      _this.loadAuditAppend();
       return _this.fetchUsers()
         .then(function(rows) {
           _this.rows = rows;
@@ -2593,6 +2608,32 @@ const app = createApp({
         _this.expiryPromise = null;
       });
       return _this.expiryPromise;
+    },
+    // ---- connection events ----
+    // GET api/audit-append (admin only, read-only: it runs no self-test and writes no audit record). One request at a time, asked when the
+    // page is mounted and with every load of the user list, never on a timer. A failure keeps what is on screen and says why in its own line.
+    loadAuditAppend: function() {
+      var _this = this;
+      if (_this.auditAppendPromise) {
+        return _this.auditAppendPromise;
+      }
+      _this.auditAppendPromise = axios.request(axios_cfg('api/audit-append'))
+      .then(function(response) {
+        var data = response.data;
+        if (!data || typeof data !== 'object' || AUDIT_STATES.indexOf(data.state) < 0) {
+          throw new Error('unexpected response');
+        }
+        _this.auditAppend = data;
+        _this.auditAppendError = '';
+      })
+      .catch(function(error) {
+        // the answer on screen from an earlier load stays: an old fault must not vanish on a hiccup
+        _this.auditAppendError = trimPeriod(errorMessage(error));
+      })
+      .then(function() {
+        _this.auditAppendPromise = null;
+      });
+      return _this.auditAppendPromise;
     },
     // ---- password hash status ----
     // GET api/hash-cost (admin only, read-only: it runs no check and writes nothing). One request per page load and per

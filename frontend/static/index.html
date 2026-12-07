@@ -87,6 +87,17 @@
     <!-- USERS -->
     <section v-show="view == 'users'" aria-labelledby="users-h">
       <h1 id="users-h" class="visually-hidden">Users</h1>
+      <!-- Connection events (SPEC audit-tree 7), from GET api/audit-append: one request when the page is mounted and with every load of the user list,
+           one at a time, no timer. The first thing in the users view, because it speaks about the whole list below it. No dismiss button and
+           nothing stored: it is there on every page load for as long as the state is not ok, and absent (v-if) otherwise. A failed reload leaves
+           the last answer on screen and adds its own line above it. All text is bound as text. The strings live in auditbanner.js. -->
+      <p class="ov-small ov-muted" id="audit-append-error" role="status" v-if="auditAppendErrorText">{{ auditAppendErrorText }}</p>
+      <div class="ov-banner" :class="auditBanner.kind == 'error' ? 'ov-banner-error' : 'ov-banner-warn'" id="audit-append-bar" role="status" v-if="auditBanner">
+        <svg class="ov-icon" aria-hidden="true"><use href="#i-info"/></svg>
+        <div class="ov-banner-body">
+          <p class="ov-conflict-text"><strong>{{ auditBanner.strong }}</strong>{{ auditBanner.rest }}</p>
+        </div>
+      </div>
       <!-- D4 (RANGE-SPLIT.md 4.3): a fixed address inside the automatic range, named from GET api/address-plan `conflicts`.
            No dismiss button and nothing stored: it is there on every page load for as long as the plan reports a conflict, and absent (v-if) otherwise. -->
       <div class="ov-banner ov-banner-warn ov-conflict" id="pool-conflict-bar" role="status" v-if="planConflicts.length > 0">
@@ -153,7 +164,7 @@
             </div>
             <dl class="ov-card-facts">
               <dt>Last login</dt>
-              <dd :title="row._login ? row._login.utc + ' UTC' : 'No connection found in the audit log. Logins before v0.1.1 are not recorded.'">
+              <dd :title="row._login ? row._login.utc + ' UTC' : 'No connection found in the audit log. Logins before v0.1.1 are not recorded. While the banner above the list reports a fault, new logins may be missing too.'">
                 <template v-if="row._login"><span class="ov-num">{{ row._login.relative }}</span><span class="ov-muted ov-num" v-if="row.LastLoginIP"> · {{ row.LastLoginIP }}</span></template>
                 <span class="ov-muted" v-else>No record</span>
               </dd>
@@ -200,7 +211,7 @@
               <span class="ov-cell2" role="status" v-if="disconnecting[props.row.Identity]"><svg class="ov-icon ov-icon-sm ov-spin" aria-hidden="true"><use href="#i-refresh"/></svg> Disconnecting…</span>
               <span class="ov-cell2" v-else-if="props.row._statusNote">{{ props.row._statusNote }}</span>
             </template>
-            <div v-else-if="props.column.field == '_loginTs'" :title="props.row._login ? props.row._login.utc + ' UTC' : 'No connection found in the audit log. Logins before v0.1.1 are not recorded.'">
+            <div v-else-if="props.column.field == '_loginTs'" :title="props.row._login ? props.row._login.utc + ' UTC' : 'No connection found in the audit log. Logins before v0.1.1 are not recorded. While the banner above the list reports a fault, new logins may be missing too.'">
               <template v-if="props.row._login">
                 <span class="ov-num">{{ props.row._login.local }}</span>
                 <span class="ov-cell2 ov-num">{{ props.row._login.relative }}<template v-if="props.row.LastLoginIP"> from {{ props.row.LastLoginIP }}</template></span>
@@ -722,7 +733,7 @@
     </div>
     <div class="ov-hist-state" v-else-if="dialog.events.length == 0">
       <strong>No login events recorded for {{ dialog.username }}.</strong>
-      <span class="ov-muted ov-small">Logins are recorded from v0.1.1 on. Earlier logins are not available.</span>
+      <span class="ov-muted ov-small">Logins are recorded from v0.1.1 on. While the banner on the users view reports a fault, new logins may be missing.</span>
     </div>
     <ul class="ov-hist-list" aria-label="Login events" v-else-if="isNarrow">
       <li v-for="(ev, index) in dialog.events" :key="index">
