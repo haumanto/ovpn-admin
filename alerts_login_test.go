@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -670,6 +671,8 @@ func alTelegramFlaky(t *testing.T, n int32) (calls *atomic.Int32, _ *atomic.Valu
 	return calls, nil
 }
 
+var alTLSCryptV2Block = regexp.MustCompile(`(?s)<tls-crypt-v2>.*?</tls-crypt-v2>`)
+
 // T14: the request is answered the same with the state file unwritable.
 func TestAlertsT14AnswersAreTheSameWithTheStateUnwritable(t *testing.T) {
 	r := newAlRig(t, alOpts{})
@@ -688,7 +691,8 @@ func TestAlertsT14AnswersAreTheSameWithTheStateUnwritable(t *testing.T) {
 		rec := r.serve(h, r.basicReq(http.MethodGet, remote, "/probe", nil))
 		probe = answer{rec.Code, rec.Body.String()}
 		rec = r.serve(h, r.basicReq(http.MethodGet, remote, "/api/user/config/show?username="+user, nil))
-		cfg = answer{rec.Code, rec.Body.String()}
+		// v0.5.0: every download holds a client key of its own (SPEC 3), so the key block is the one part that may differ between two answers
+		cfg = answer{rec.Code, alTLSCryptV2Block.ReplaceAllString(rec.Body.String(), "<tls-crypt-v2>KEY</tls-crypt-v2>")}
 		rec = r.serve(h, r.basicReq(http.MethodGet, remote, "/api/alerts", nil))
 		view = answer{rec.Code, ""}
 		rec = httptest.NewRecorder()

@@ -184,7 +184,7 @@ func TestAlertsT19WhatCountsAsDelivered(t *testing.T) {
 			t.Errorf("%s: %d sync.export rows, want %d: the row is written for every request that passed the gate, as today", when, len(got), rows)
 		}
 		for _, g := range got {
-			if g.Result != "ok" || g.Detail != "PKI archive served to the caller" {
+			if g.Result != "ok" || g.Detail != "PKI archive served to the caller [caller-release=none]" {
 				t.Errorf("%s: sync.export row %+v is not the row of today", when, g)
 			}
 		}
