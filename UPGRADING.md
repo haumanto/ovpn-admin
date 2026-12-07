@@ -4,7 +4,7 @@ One script covers every version: `scripts/upgrade.sh`. It backs up the bind-moun
 
 Pick your section:
 
-* [Next release: the connection hooks' event file is proven (version not chosen)](#next-release-the-connection-hooks-event-file-is-proven-version-and-release-slot-not-chosen)
+* [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
 * [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
 * [v0.3.1 → v0.4.0](#v031--v040)
@@ -29,9 +29,9 @@ Pick your section:
 
 Kubernetes/Helm deployments are no longer supported: **the Helm chart was removed in v0.2.1**. Use Docker Compose. The historical notes of the first release stay in `UPGRADING-v0.1.0.md`.
 
-## Next release: the connection hooks' event file is proven (version and release slot not chosen)
+## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
-Status: built, not released. The version number, the tag and the release slot are not chosen. Replace this heading with the version when it is. Nothing is deployed for you: these steps are yours to run.
+Status: shipped in v0.4.4. Nothing is deployed for you: these steps are yours to run.
 
 **What it does.** The connection hooks write one line per login, connect and disconnect into one file (the event file, `/etc/openvpn/audit/audit.tsv` in the `openvpn` container). When they cannot append to it, VPN logins keep working and the events are lost for good, and until now nothing said so: the self-test was PASS and the page showed an old last login as if it were current. Now, once a minute, the `openvpn` container opens that file for appending as the hook user, writes no byte into it, and writes and removes 4096 bytes beside it. Root records the two answers. The new check `audit_append` of the self-test, a read-only route `GET /api/audit-append`, one banner on the users view and a Telegram alert read that record.
 
