@@ -573,9 +573,15 @@ func gateCases() []gateCase {
 		{name: "auth none", mutate: replaceAuth("auth none\n"), refuse: true, want: "SHA256, SHA384 or SHA512"},
 		{name: "two tls-crypt-v2 lines", mutate: func(c, k string) string { return c + "tls-crypt-v2 " + k + "\n" }, refuse: true, want: "exactly one tls-crypt-v2"},
 		{name: "no tls-crypt-v2 line", mutate: func(c, k string) string { return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "", 1) }, refuse: true, want: "exactly one tls-crypt-v2"},
-		{name: "tls-crypt-v2 with two arguments", mutate: func(c, k string) string { return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 "+k+" force-cookie\n", 1) }, refuse: true, want: "exactly one argument"},
-		{name: "tls-crypt-v2 names a file that does not exist", mutate: func(c, k string) string { return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 "+k+".gone\n", 1) }, refuse: true, want: "not a regular, non-empty file"},
-		{name: "tls-crypt-v2 with the path quoted", mutate: func(c, k string) string { return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 \""+k+"\"\n", 1) }, refuse: true, want: "rule 7"},
+		{name: "tls-crypt-v2 with two arguments", mutate: func(c, k string) string {
+			return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 "+k+" force-cookie\n", 1)
+		}, refuse: true, want: "exactly one argument"},
+		{name: "tls-crypt-v2 names a file that does not exist", mutate: func(c, k string) string {
+			return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 "+k+".gone\n", 1)
+		}, refuse: true, want: "not a regular, non-empty file"},
+		{name: "tls-crypt-v2 with the path quoted", mutate: func(c, k string) string {
+			return strings.Replace(c, "tls-crypt-v2 "+k+"\n", "tls-crypt-v2 \""+k+"\"\n", 1)
+		}, refuse: true, want: "rule 7"},
 		// ---- refused: the other measured spellings of GATE-SPELLINGS.md ----
 		{name: "\"tls-auth\" in double quotes", mutate: func(c, k string) string { return c + "\"tls-auth\" " + k + " 0\n" }, refuse: true, want: "rule 4"},
 		{name: "'tls-auth' in single quotes", mutate: func(c, k string) string { return c + "'tls-auth' " + k + " 0\n" }, refuse: true, want: "rule 4"},

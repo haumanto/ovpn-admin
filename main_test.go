@@ -81,7 +81,6 @@ func TestRenderClientConfigHostsPriority(t *testing.T) {
 	for name, content := range map[string]string{
 		"pki/index.txt":         "V\t351231235959Z\t\t01\tunknown\t/CN=alice\n",
 		"pki/ca.crt":            "CA",
-		"pki/ta.key":            "TA",
 		"pki/issued/alice.crt":  "CERT",
 		"pki/private/alice.key": "KEY",
 	} {
@@ -94,6 +93,7 @@ func TestRenderClientConfigHostsPriority(t *testing.T) {
 	setFlag(t, storageBackend, "filesystem")
 	setFlag(t, clientConfigTemplatePath, "")
 	setFlag(t, openvpnServerBehindLB, true)
+	useFakeTLSCryptV2(t, dir)
 
 	oldServers := ovpnServers
 	t.Cleanup(func() { ovpnServers = oldServers })

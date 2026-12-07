@@ -213,6 +213,8 @@ func setupFakeEasyrsa(t *testing.T) (*OvpnAdmin, string) {
 
 	setFlag(t, easyrsaDirPath, dir)
 	setFlag(t, easyrsaBinPath, wrapper)
+	// the config download makes a tls-crypt-v2 client key (tlscryptv2.go): a server key and a stand-in for the openvpn binary
+	useFakeTLSCryptV2(t, dir)
 	setFlag(t, indexTxtPath, filepath.Join(pki, "index.txt"))
 	setFlag(t, storageBackend, "filesystem")
 	setFlag(t, authByPassword, false)

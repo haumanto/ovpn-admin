@@ -57,10 +57,14 @@ COPY --from=backend-builder /app/ovpn-admin /app
 # sqlite: ovpn-admin fixes users.db rows migrated from openvpn-user <= 1.0.4 (secret IS NULL) at startup
 # iptables: provides iptables and ip6tables for "ovpn-admin --selftest" (admin_fence and ban_jail read the firewall of the shared
 # network namespace, network_mode: service:openvpn); the panel only ever runs -C and -S, it never changes a rule
+# openvpn is pinned to the exact apk version of the Alpine 3.23 branch, the one Dockerfile.openvpn pins for ALPINE_VERSION=3.23 (name-version-revision,
+# "-rN" included). The panel now makes key material with this binary (the tls-crypt-v2 client key of every config download, tlscryptv2.go), so it
+# must not drift between two builds of one commit. Alpine keeps only the current version per branch: when it moves on this build FAILS with
+# "unable to select packages: ... breaks: world[openvpn=...]" instead of drifting. Fix: set the new version here and in Dockerfile.openvpn.
 # "apk upgrade zlib": the base image snapshot can carry a zlib older than the branch (CVE-2026-4738, fixed in 1.4-r0) and
 # "apk add" does not upgrade a package that is already installed. Upgrading only the named package changes nothing else.
 # "apk upgrade busybox": same reason, for CVE-2026-140044 (fixed in 1.37.0-r31 on Alpine 3.23, 1.37.0-r32 on 3.24).
-RUN apk add --update bash easy-rsa openssl openvpn coreutils sqlite iptables && \
+RUN apk add --update bash easy-rsa openssl "openvpn=2.6.23-r1" coreutils sqlite iptables && \
     apk upgrade zlib && \
     apk upgrade busybox && \
     ln -s /usr/share/easy-rsa/easyrsa /usr/local/bin && \

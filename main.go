@@ -233,11 +233,13 @@ type OvpnAdmin struct {
 }
 
 type openvpnClientConfig struct {
-	Hosts      []OpenvpnServer
-	CA         string
-	Cert       string
-	Key        string
-	TLS        string
+	Hosts []OpenvpnServer
+	CA    string
+	Cert  string
+	Key   string
+	// TLSCryptV2 is the client key made for this one download (tlscryptv2.go): a PEM block, the text of the <tls-crypt-v2> block.
+	// There is no TLS field: no template can render the shared ta.key again.
+	TLSCryptV2 string
 	PasswdAuth bool
 }
 
@@ -431,6 +433,14 @@ func (oAdmin *OvpnAdmin) userShowConfigHandler(w http.ResponseWriter, r *http.Re
 	adminAudit.fromRequest(r, auditActUserConfigDownload, r.FormValue("username"), err == nil,
 		auditErrDetail(err, "client configuration rendered (the answer is written after this line)"))
 	panelAlerts.configDownloaded(r.FormValue("username"), sessionSource(r, panelAlerts.trustProxy()), err)
+	// a configuration that cannot be made (no server key, the key not produced, a template without the tls-crypt-v2 block) is a 503 with one
+	// plain sentence and no part of a config: never a file that looks like one and cannot connect (SPEC.md 7.2). The answer for an unknown
+	// user stays as it was.
+	var unavailable configUnavailableError
+	if errors.As(err, &unavailable) {
+		http.Error(w, unavailable.Public(), http.StatusServiceUnavailable)
+		return
+	}
 	fmt.Fprint(w, conf)
 }
 
@@ -1143,8 +1153,8 @@ func (oAdmin *OvpnAdmin) renderClientConfig(username string) string {
 }
 
 // renderClientConfigChecked is renderClientConfig and the error that says why the text is not a
-// configuration: the user does not exist, or the template failed (the text is then what was rendered up to
-// the failure).
+// configuration: the user does not exist (the text is then a sentence), or the configuration cannot be made (a
+// configUnavailableError: the text is empty, never a part of a config).
 func (oAdmin *OvpnAdmin) renderClientConfigChecked(username string) (string, error) {
 	if usernameIsPathSafe(username) && checkUserExist(username) {
 		hosts := slices.Clone(ovpnServers)
@@ -1162,7 +1172,15 @@ func (oAdmin *OvpnAdmin) renderClientConfigChecked(username string) (string, err
 		conf := openvpnClientConfig{}
 		conf.Hosts = hosts
 		conf.CA = fRead(*easyrsaDirPath + "/pki/ca.crt")
-		conf.TLS = fRead(*easyrsaDirPath + "/pki/ta.key")
+
+		// The client key of tls-crypt-v2, made for this download and stored nowhere (SPEC.md 7.1). First, so that a server that cannot make
+		// one never reads the user's private key. It is never logged: runCommand is not used, and the trace line that logged the whole
+		// rendered config (the private key with it) is gone.
+		tlsKey, err := mintTLSCryptV2ClientKey(username)
+		if err != nil {
+			return "", err
+		}
+		conf.TLSCryptV2 = tlsKey
 
 		if *storageBackend == "kubernetes.secrets" {
 			conf.Cert, conf.Key = app.easyrsaGetClientCert(username)
@@ -1176,19 +1194,29 @@ func (oAdmin *OvpnAdmin) renderClientConfigChecked(username string) (string, err
 		t := oAdmin.getClientConfigTemplate()
 
 		var tmp bytes.Buffer
-		err := t.Execute(&tmp, conf)
-		if err != nil {
+		if err := t.Execute(&tmp, conf); err != nil {
 			log.Errorf("something goes wrong during rendering config for %s", username)
 			log.Debugf("rendering config for %s failed with error %v", username, err)
-			err = errors.New("the client configuration template failed: the text sent is what was rendered up to the failure")
+			return "", templateFailure()
 		}
-
-		log.Tracef("Rendered config for user %s: %+v", username, tmp.String())
-
-		return fmt.Sprintf("%+v", tmp.String()), err
+		text := tmp.String()
+		if err := checkRenderedTLSCryptV2(text, tlsKey); err != nil {
+			log.Errorf("the client configuration for %s is refused: %v", username, err)
+			return "", templateFailure()
+		}
+		return text, nil
 	}
 	log.Warnf("user \"%s\" not found", username)
 	return fmt.Sprintf("user \"%s\" not found", username), errors.New("user not found")
+}
+
+// templateFailure is the error of a client template that cannot render, or whose text lacks the tls-crypt-v2 block. A custom template written
+// for v0.4.4 names .TLS, which is gone: its download fails here, at the first download and not at a user's first connect.
+func templateFailure() error {
+	if *clientConfigTemplatePath != "" {
+		return configUnavailableError{detail: "the client configuration template failed: " + configMsgTemplate, public: configMsgTemplate}
+	}
+	return configUnavailableError{detail: "the client configuration template failed", public: configMsgTemplateErr}
 }
 
 // inputError is a value of the request that is refused (user name, password): the handlers answer

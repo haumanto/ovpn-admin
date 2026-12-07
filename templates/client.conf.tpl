@@ -9,7 +9,7 @@ dev tun
 # AEAD cipher list, negotiated with the server (OpenVPN 2.5+); the server accepts these three and nothing else
 data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
 auth-nocache
-key-direction 1
+auth SHA256
 #redirect-gateway def1
 # if the server has IPv6 enabled, use this line instead to route IPv6 traffic as well
 #redirect-gateway def1 ipv6
@@ -37,6 +37,6 @@ auth-user-pass
 <ca>
 {{ .CA -}}
 </ca>
-<tls-auth>
-{{ .TLS -}}
-</tls-auth>
+<tls-crypt-v2>
+{{ .TLSCryptV2 -}}
+</tls-crypt-v2>

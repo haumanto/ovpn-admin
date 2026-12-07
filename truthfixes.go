@@ -60,9 +60,9 @@ func issuedLifetimeNote() string {
 const usernameMaxBytes = 64
 
 // reservedUsernames are the names of files and entries easy-rsa and OpenVPN keep in the PKI (ca.crt, server.crt, dh.pem,
-// ta.key, crl.pem, index.txt, users.db); a client with one of them would collide with or shadow them. Compared
+// ta.key, tls-crypt-v2-server.key, crl.pem, index.txt, users.db); a client with one of them would collide with or shadow them. Compared
 // without regard to case.
-var reservedUsernames = []string{"ca", "server", "dh", "ta", "crl", "index", "users"}
+var reservedUsernames = []string{"ca", "server", "dh", "ta", "tls-crypt-v2-server", "crl", "index", "users"}
 
 func isUsernameAlnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
