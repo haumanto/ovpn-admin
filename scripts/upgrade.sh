@@ -38,6 +38,7 @@ ASSUME_YES=0
 BACKUP_ONLY=0
 # --accept-client-reissue: the operator has read step 1 of the v0.4.4 to v0.5.0 note and tells the script to end every old client config
 ACCEPT_REISSUE=0
+ACCEPT_MOVED=0
 # the easy-rsa data directory (the bind mount of /etc/openvpn/easyrsa), absolute; set by detect_sources
 EASYRSA_RAW=""
 EASYRSA_DIR=""
@@ -92,6 +93,10 @@ Options:
   --accept-client-reissue go on although this upgrade ends every client config issued before it: the tls-crypt-v2 server key is
                           made (setup/tls-crypt-v2-init.sh, after the backup and the build, before the start) and every user needs a
                           new config. Needed only while the data has a PKI and no pki/tls-crypt-v2-server.key. --yes does not stand in for it
+  --accept-moved-checkout the containers of the project were started from a directory that no longer exists, and you assert that this
+                          checkout is that one, moved, renamed or restored from a copy: go on. Not a force: it does not clear containers
+                          started from a directory that still exists, a different compose file, or a different project. --yes does not
+                          stand in for it
   --yes                   do not ask for confirmation
   -h, --help              this text
 
@@ -263,6 +268,7 @@ while [[ $# -gt 0 ]]; do
     --previous-ref)   need_value "$@"; PREVIOUS_REF=$2; shift 2 ;;
     --backup-only)    BACKUP_ONLY=1; shift ;;
     --accept-client-reissue) ACCEPT_REISSUE=1; shift ;;
+    --accept-moved-checkout) ACCEPT_MOVED=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     --yes)            ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -305,6 +311,13 @@ PROJECT_DIR=$(realpath "$PROJECT_DIR")
 # comma list when the stack was started from several files; this run's file must be one of them). A label that is missing or empty (a
 # container that was not started by Compose, an old Compose) or not an absolute path says nothing about the target and never refuses: the
 # script goes on as before. A project with no container at all is the fresh start that preflight() warns about, also unchanged.
+#
+# A checkout that was moved, renamed or restored from a copy is refused by the same rule (its containers name the old directory), and no
+# argument of the run is wrong, so the refusal alone would be a dead end. --accept-moved-checkout is the one deliberate way past it, and it
+# clears a container ONLY when both hold: the recorded directory no longer exists on this host (a stack started from a directory that is
+# gone is the moved or restored checkout, not a second live stack), and the recorded compose file list names the moved equivalent of this
+# run's file (<recorded directory>/<--compose-file>). A recorded directory that still exists, another compose file, or a file-only mismatch
+# is refused with the flag set too, and the run that goes on prints one WARNING line that says so. It is not --force and --yes does not imply it.
 SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
 SYNC_PROXY_SERVICE="sync-proxy"
 if command -v docker >/dev/null 2>&1; then
@@ -320,9 +333,27 @@ if command -v docker >/dev/null 2>&1; then
   PROJECT_SERVICES=$(cut -d "$FIELD_SEP" -f 1 <<<"$PROJECT_ROWS")
 
   WANT_COMPOSE_PATH=$(realpath -m -- "$PROJECT_DIR/$COMPOSE_FILE")
-  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0
+  # true when the recorded file list does not contradict a moved checkout: no absolute entry (says nothing), or one of them is this run's
+  # file at the recorded directory
+  moved_files_agree() {
+    local dir=$1 files=$2 f known=0 want
+    want=$(realpath -m -- "$dir/$COMPOSE_FILE")
+    local -a list
+    IFS=',' read -r -a list <<<"$files"
+    for f in "${list[@]}"; do
+      [[ "$f" == /* ]] || continue
+      known=1
+      [[ "$(realpath -m -- "$f")" != "$want" ]] || return 0
+    done
+    [[ $known -eq 0 ]]
+  }
+  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0 MOVED=0 MOVED_DIR="" MOVED_FILES=""
   while IFS="$FIELD_SEP" read -r _ row_dir row_files; do
     if [[ "$row_dir" == /* ]] && [[ "$(realpath -m -- "$row_dir")" != "$PROJECT_DIR" ]]; then
+      if [[ $ACCEPT_MOVED -eq 1 && ! -e "$row_dir" ]] && moved_files_agree "$row_dir" "$row_files"; then
+        MOVED=1; MOVED_DIR=$row_dir; MOVED_FILES=$row_files
+        continue
+      fi
       FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
       break
     fi
@@ -341,7 +372,21 @@ if command -v docker >/dev/null 2>&1; then
     fi
   done <<<"$PROJECT_ROWS"
   if [[ $FOREIGN -eq 1 ]]; then
-    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file. Nothing was changed."
+    # what to do about it depends on what the recorded directory is now: gone (the moved or restored checkout), or still there
+    MOVED_ADVICE=""
+    if [[ "$FOREIGN_DIR" == /* && ! -e "$FOREIGN_DIR" ]]; then
+      if moved_files_agree "$FOREIGN_DIR" "$FOREIGN_FILES"; then
+        MOVED_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host: a stack started from a directory that is gone is a moved, renamed or restored checkout, not a second live stack. If this checkout is that one and --project-name, --project-dir and --compose-file name the right deployment, run the script again with --accept-moved-checkout (it asserts that you moved or restored this checkout; it is printed as a warning and changes nothing else)."
+      else
+        MOVED_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host, but the compose file differs ('$COMPOSE_FILE' is not in '$FOREIGN_FILES'), so this is not the moved checkout as named: --accept-moved-checkout does not clear a different compose file. Check --compose-file."
+      fi
+    elif [[ "$FOREIGN_DIR" == /* ]]; then
+      MOVED_ADVICE=" The directory '$FOREIGN_DIR' still exists on this host, so these are the containers of another live stack or of a checkout that is still there, not of a moved one: --accept-moved-checkout does not clear that."
+    fi
+    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file.${MOVED_ADVICE} Nothing was changed."
+  fi
+  if [[ $MOVED -eq 1 ]]; then
+    warn "--accept-moved-checkout: the containers of the compose project '$PROJECT_NAME' were started from another directory, '${MOVED_DIR}' (compose file '${MOVED_FILES:-(not recorded)}'), which no longer exists, not from this checkout '$PROJECT_DIR'. You asserted that you moved or restored this checkout, so the script goes on and will recreate those containers from '$WANT_COMPOSE_PATH' and this directory's bind mounts. If '$PROJECT_DIR' is not that checkout, stop now."
   fi
 fi
 if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2>&1; then

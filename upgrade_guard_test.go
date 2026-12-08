@@ -148,6 +148,7 @@ type guardOpts struct {
 	failPsWithoutA bool             // fault injection over the REAL docker: "docker ps" WITHOUT -a (the second guard read) exits 1; every other call is the real docker's
 	relDir         bool             // run from the directory above the project dir (so that "./proj" and "proj/" are real relative paths)
 	files          []string         // more files in the project dir (compose files the row names with --compose-file)
+	mkdirs         []string         // directories to create on this host before the run ({proj} and {link} expand): a recorded directory that EXISTS
 	args           []string         // {proj} and {link} in them are the project dir and a symlink to it
 }
 
@@ -460,6 +461,11 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 	}
 	for _, f := range o.files {
 		if err := os.WriteFile(filepath.Join(proj, f), []byte("services:\n  openvpn:\n    image: x\n  ovpn-admin:\n    image: y\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range o.mkdirs {
+		if err := os.MkdirAll(expand(d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1370,5 +1376,286 @@ func TestUpgradeSh_WhenTheSecondReadFailsTheProxyRefusalStillStandsWithItsMessag
 			// no hint: the refusal does not know the proxy is stopped, and says nothing of removing it
 			assertRefusedBeforeAnyComposeCommand(t, r, false)
 		})
+	}
+}
+
+// ---- a moved checkout (QA t_c9a1768f follow-up, card t_e347486c). The refusal above is right for another stack, and a dead end for a
+// checkout that was moved, renamed or restored from a copy: the containers name the OLD directory, every argument of the run is right, and
+// there was no way past. --accept-moved-checkout is the one deliberate way, and it is narrow. It clears a container ONLY when the recorded
+// directory no longer exists on this host AND the recorded compose file list names this run's file at that directory. Everything else
+// stays refused with the flag SET, and every row below that says so is run with the flag set, because a row run without it would pass
+// for a flag that is a blanket --force.
+//
+// Honest limit, not a row: a mistyped --project-name that reaches another stack whose directory is ALSO gone looks exactly like a moved
+// checkout, and that is what the flag asserts.
+
+const (
+	movedFlag = "--accept-moved-checkout"
+	// a directory that does not exist on this host: the old place of the moved checkout
+	goneDir = "/srv/checkout-that-was-moved-away"
+)
+
+// the stack the moved checkout used to run: both labels name the old directory
+func movedStack(cs []guardContainer) []guardContainer {
+	return startedFrom(goneDir, goneDir+"/docker-compose.yaml", cs)
+}
+
+// the acknowledgement: stderr says, in one loud line, that the containers were started from another directory and that the operator
+// asserted the move. Key phrases, so an honest rewording is not a failure.
+func assertMovedCheckoutAcknowledged(t *testing.T, r guardRun, what string) {
+	t.Helper()
+	var line string
+	for _, l := range strings.Split(r.stderr, "\n") {
+		if strings.Contains(l, movedFlag+":") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Errorf("%s: no acknowledgement line for the moved checkout:\n%s", what, r.stderr)
+		return
+	}
+	if !strings.HasPrefix(line, "WARNING: ") {
+		t.Errorf("%s: the acknowledgement is not a warning line: %q", what, line)
+	}
+	for _, w := range []string{"'" + r.project + "'", "started from another directory", goneDir, "no longer exists", "You asserted", "moved or restored this checkout", r.proj} {
+		if !strings.Contains(line, w) {
+			t.Errorf("%s: the acknowledgement does not say %q: %q", what, w, line)
+		}
+	}
+}
+
+func assertNoMovedAcknowledgement(t *testing.T, r guardRun, what string) {
+	t.Helper()
+	if strings.Contains(r.stderr, movedFlag+":") {
+		t.Errorf("%s: an acknowledgement of a moved checkout was printed where nothing was moved:\n%s", what, r.stderr)
+	}
+}
+
+// the refusal with the flag set must still be the refusal, with no acknowledgement and nothing read but the one docker ps -a
+func assertStillRefusedWithTheFlag(t *testing.T, r guardRun, what string, actual ...string) {
+	t.Helper()
+	assertRefusedAsAnotherCheckout(t, r, actual...)
+	assertNoMovedAcknowledgement(t, r, what)
+}
+
+// the moved checkout, without the flag: refused as before (the held behaviour), and the refusal now TEACHES the case: it says that the
+// directory is gone, that this is the moved or restored checkout and not a second live stack, and names the flag. --yes is on in every row of
+// this file, so this row also holds that --yes does not stand in for the flag.
+func TestUpgradeSh_AMovedCheckoutWithoutTheFlagIsRefusedAndTheRefusalTeachesTheCase(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{containers: movedStack(up("openvpn", "ovpn-admin"))})
+	assertRefusedAsAnotherCheckout(t, r, goneDir, goneDir+"/docker-compose.yaml")
+	for _, w := range []string{"no longer exists", "moved, renamed or restored checkout", "not a second live stack", movedFlag} {
+		if !strings.Contains(r.stderr, w) {
+			t.Errorf("the refusal does not teach the moved checkout, it does not say %q:\n%s", w, r.stderr)
+		}
+	}
+	assertNoMovedAcknowledgement(t, r, "no flag")
+}
+
+// the refusal of a stack whose directory STILL EXISTS does not offer the flag as the way out: it says the directory exists and the flag does
+// not clear it, and does not say the directory is gone
+func TestUpgradeSh_TheRefusalOfAStackWhoseDirectoryStillExistsDoesNotCallItAMovedCheckout(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{mkdirs: []string{"{proj}-2"}, containers: startedFrom("{proj}-2", "{proj}-2/docker-compose.yaml", up("openvpn", "ovpn-admin"))})
+	assertRefusedAsAnotherCheckout(t, r)
+	if !strings.Contains(r.stderr, "still exists on this host") || !strings.Contains(r.stderr, "another live stack") {
+		t.Errorf("the refusal does not say that the directory still exists and the stack is another live one:\n%s", r.stderr)
+	}
+	for _, w := range []string{"no longer exists", "not a second live stack", "run the script again with " + movedFlag} {
+		if strings.Contains(r.stderr, w) {
+			t.Errorf("the refusal of a live second stack says %q:\n%s", w, r.stderr)
+		}
+	}
+}
+
+// the moved checkout WITH the flag proceeds, and says so loudly. Each row is a way the old stack's labels can look; every one is the same
+// moved checkout.
+func TestUpgradeSh_AMovedCheckoutWithTheFlagProceedsAndSaysSo(t *testing.T) {
+	for name, o := range map[string]guardOpts{
+		"both labels name the old directory":      {containers: movedStack(up("openvpn", "ovpn-admin"))},
+		"a stopped stack":                         {containers: movedStack(down("openvpn", "ovpn-admin"))},
+		"a trailing slash on the old directory":   {containers: startedFrom(goneDir+"/", goneDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+		"only the directory label":                {containers: startedFrom(goneDir, "", up("openvpn", "ovpn-admin"))},
+		"the old file list holds this run's file": {containers: startedFrom(goneDir, goneDir+"/docker-compose.override.yaml,"+goneDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+		"the named file is the one it ran from":   {files: []string{"docker-compose.other.yaml"}, args: []string{"--compose-file", "docker-compose.other.yaml"}, containers: startedFrom(goneDir, goneDir+"/docker-compose.other.yaml", up("openvpn", "ovpn-admin"))},
+		"every container of the stack moved":      {containers: created(movedStack(up("openvpn")), movedStack(up("ovpn-admin")), up("ovpn-extra"))},
+		"the tracked proxy file next to it":       {proxyFile: true, containers: movedStack(up("openvpn", "ovpn-admin"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o.args = append(o.args, movedFlag)
+			r := runUpgradeGuard(t, o)
+			assertNotRefused(t, r, name)
+			assertMovedCheckoutAcknowledged(t, r, name)
+			// a dry run: the guard's read is the one docker ps -a, and the project dir is as the run found it
+			if len(r.calls) == 0 || !strings.HasPrefix(r.calls[0], "docker ps ") || !callHasWord(r.calls[0], "-a", "--all") {
+				t.Errorf("%s: the first docker call is not the guard's read-only ps -a: %v", name, r.calls)
+			}
+			if !reflect.DeepEqual(r.filesBefore, r.now) {
+				t.Errorf("%s: the dry run wrote in the project dir: %v -> %v", name, r.filesBefore, r.now)
+			}
+		})
+	}
+}
+
+// the flag does not become a bypass of the OTHER guard: a moved checkout whose stack runs the sync proxy is refused as a proxy master
+func TestUpgradeSh_TheFlagDoesNotClearTheSyncProxyRefusalOfAMovedStack(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{proxyFile: true, args: []string{movedFlag}, containers: movedStack(up("openvpn", "ovpn-admin", "sync-proxy"))})
+	assertRefusedBeforeAnyComposeCommand(t, r, false)
+	if !strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
+		t.Errorf("the moved stack with a sync proxy was not refused as a proxy master:\n%s", r.stderr)
+	}
+}
+
+// THE row that stops the flag becoming a bypass: ANOTHER STACK'S containers, the flag SET. The recorded directory exists on this host, so it
+// is a live stack (or a live copy), not a moved checkout. Each row is a different way it exists.
+func TestUpgradeSh_TheFlagDoesNotClearAnotherStacksContainers(t *testing.T) {
+	foreign := func(dir string, cs []guardContainer) []guardContainer {
+		return startedFrom(dir, dir+"/docker-compose.yaml", cs)
+	}
+	for name, o := range map[string]guardOpts{
+		"the directory is the parent of this one":                 {containers: foreign("{proj}/..", up("openvpn", "ovpn-admin"))},
+		"a sibling directory that exists":                         {mkdirs: []string{"{proj}-2"}, containers: foreign("{proj}-2", up("openvpn", "ovpn-admin"))},
+		"a stopped stack in a directory that exists":              {mkdirs: []string{"{proj}-2"}, containers: foreign("{proj}-2", down("openvpn", "ovpn-admin"))},
+		"only the directory label, and the directory exists":      {mkdirs: []string{"{proj}-2"}, containers: startedFrom("{proj}-2", "", up("openvpn", "ovpn-admin"))},
+		"the other stack runs a proxy":                            {proxyFile: true, mkdirs: []string{"{proj}-2"}, containers: foreign("{proj}-2", up("openvpn", "ovpn-admin", "sync-proxy"))},
+		"a live foreign container listed first, ours listed last": {mkdirs: []string{"{proj}-2"}, containers: created(ownStack(up("openvpn")), foreign("{proj}-2", up("ovpn-admin")))},
+		"a live foreign container listed last, ours listed first": {mkdirs: []string{"{proj}-2"}, containers: created(foreign("{proj}-2", up("ovpn-admin")), ownStack(up("openvpn")))},
+		"a live foreign container among unlabelled ones":          {mkdirs: []string{"{proj}-2"}, containers: created(up("openvpn"), foreign("{proj}-2", up("ovpn-admin")), up("ovpn-extra"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o.args = append(o.args, movedFlag)
+			r := runUpgradeGuard(t, o)
+			assertStillRefusedWithTheFlag(t, r, name)
+			if !strings.Contains(r.stderr, "still exists on this host") && !strings.Contains(r.stderr, "were not started from this checkout") {
+				t.Errorf("%s: the refusal is not the wrong-target refusal:\n%s", name, r.stderr)
+			}
+		})
+	}
+}
+
+// one moved container does not carry a foreign one past the guard: the flag is judged container by container, and one container that is not
+// a moved checkout's is enough, wherever it is listed (docker lists the newest first)
+func TestUpgradeSh_AMovedContainerDoesNotCarryAForeignOnePastTheGuard(t *testing.T) {
+	foreignLive := startedFrom("{proj}-2", "{proj}-2/docker-compose.yaml", up("ovpn-admin"))
+	foreignGone := startedFrom("/srv/another-gone-stack", "/srv/another-gone-stack/other.yaml", up("ovpn-admin"))
+	for name, o := range map[string]guardOpts{
+		"moved listed first, a live foreign one last":    {mkdirs: []string{"{proj}-2"}, containers: created(foreignLive, movedStack(up("openvpn")))},
+		"moved listed last, a live foreign one first":    {mkdirs: []string{"{proj}-2"}, containers: created(movedStack(up("openvpn")), foreignLive)},
+		"moved listed first, one with another file last": {containers: created(foreignGone, movedStack(up("openvpn")))},
+		"moved listed last, one with another file first": {containers: created(movedStack(up("openvpn")), foreignGone)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o.args = append(o.args, movedFlag)
+			r := runUpgradeGuard(t, o)
+			assertStillRefusedWithTheFlag(t, r, name)
+		})
+	}
+}
+
+// the flag does not clear a wrong --compose-file, whether the directory is this one, gone, or a list that does not hold the file
+func TestUpgradeSh_TheFlagDoesNotClearAWrongComposeFile(t *testing.T) {
+	for name, o := range map[string]struct {
+		o       guardOpts
+		message string // a key phrase the refusal must carry, "" for none
+	}{
+		"the directory is this one, another file named": {guardOpts{
+			files: []string{"docker-compose.other.yaml"}, args: []string{"--compose-file", "docker-compose.other.yaml"},
+			containers: ownStack(up("openvpn", "ovpn-admin"))}, ""},
+		"the directory is gone, another file named": {guardOpts{
+			files: []string{"docker-compose.other.yaml"}, args: []string{"--compose-file", "docker-compose.other.yaml"},
+			containers: movedStack(up("openvpn", "ovpn-admin"))}, "does not clear a different compose file"},
+		"the directory is gone, a list that does not hold this file": {guardOpts{
+			containers: startedFrom(goneDir, goneDir+"/a.yaml,"+goneDir+"/b.yaml", up("openvpn", "ovpn-admin"))}, "does not clear a different compose file"},
+		// the file has this run's NAME but is in another directory than the recorded one: the moved equivalent is <recorded dir>/<file>
+		"the directory is gone, the file of that name is somewhere else": {guardOpts{
+			containers: startedFrom(goneDir, "/srv/elsewhere/docker-compose.yaml", up("openvpn", "ovpn-admin"))}, "does not clear a different compose file"},
+		"only the file label, and it is not ours": {guardOpts{
+			containers: startedFrom("", goneDir+"/a.yaml", up("openvpn", "ovpn-admin"))}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o.o.args = append(o.o.args, movedFlag)
+			r := runUpgradeGuard(t, o.o)
+			assertStillRefusedWithTheFlag(t, r, name)
+			if o.message != "" && !strings.Contains(r.stderr, o.message) {
+				t.Errorf("%s: the refusal does not say %q:\n%s", name, o.message, r.stderr)
+			}
+		})
+	}
+}
+
+// the right checkout, the flag ABSENT: exactly as before. Nothing is refused, no acknowledgement is printed, and the refusal's advice about
+// the flag is not on a run that was not refused. (TheContainersOfThisCheckoutAreNotRefused holds the same without checking the output.)
+func TestUpgradeSh_TheRightCheckoutWithoutTheFlagRunsAsBeforeAndSaysNothingOfIt(t *testing.T) {
+	for name, o := range map[string]guardOpts{
+		"its own labels":                {containers: ownStack(up("openvpn", "ovpn-admin"))},
+		"a stopped stack of its own":    {proxyFile: true, containers: ownStack(down("openvpn", "ovpn-admin"))},
+		"no labels":                     {containers: up("openvpn", "ovpn-admin")},
+		"its own labels through a link": {containers: startedFrom("{link}", "{link}/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, o)
+			assertNotRefused(t, r, name)
+			assertNoMovedAcknowledgement(t, r, name)
+			if strings.Contains(r.stderr, movedFlag) {
+				t.Errorf("%s: the run says something of the flag:\n%s", name, r.stderr)
+			}
+		})
+	}
+}
+
+// the flag where nothing was moved: it is an acknowledgement of a move, not a switch. The right checkout with the flag set goes on and
+// prints no acknowledgement (nothing was acknowledged).
+func TestUpgradeSh_TheFlagOnTheRightCheckoutIsNotAnAcknowledgementOfAnything(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{args: []string{movedFlag}, containers: ownStack(up("openvpn", "ovpn-admin"))})
+	assertNotRefused(t, r, "the flag on the right checkout")
+	assertNoMovedAcknowledgement(t, r, "the flag on the right checkout")
+}
+
+// the whole run: the flag on a moved checkout takes the run past the guard to the plan, with the acknowledgement on stderr and nothing taken;
+// the same flag against a stack whose directory exists stops before the preflight, with nothing written
+func TestUpgradeSh_AWholeRunOfAMovedCheckoutWithTheFlagReachesThePlanAndAnotherStackDoesNot(t *testing.T) {
+	r, l := newRealPsRig(t)
+	l.createAll(movedStack(up("openvpn", "ovpn-admin")))
+	rc, stdout, stderr, calls := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project, movedFlag)
+	if rc != 0 {
+		t.Fatalf("the moved checkout with the flag: rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	if strings.Contains(stderr, "were not started from this checkout") {
+		t.Errorf("the guard refused the moved checkout with the flag:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, movedFlag+":") || !strings.Contains(stderr, "started from another directory") || !strings.Contains(stderr, goneDir) {
+		t.Errorf("no acknowledgement of the moved checkout on stderr:\n%s", stderr)
+	}
+	if !strings.Contains(stdout, "== Plan") {
+		t.Errorf("the run did not reach the plan:\n%s", stdout)
+	}
+	if len(r.backups()) != 0 {
+		t.Errorf("the dry run took a backup")
+	}
+	_ = calls
+
+	r2, l2 := newRealPsRig(t)
+	realProj, err := filepath.EvalSymlinks(r2.proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Dir(realProj) // exists on this host
+	l2.createAll(startedFrom(other, other+"/docker-compose.yaml", up("openvpn", "ovpn-admin")))
+	rc, stdout, stderr, calls = r2.run(dockerEnv(l2.docker), "--dry-run", "--accept-client-reissue", "--project-name", l2.project, movedFlag)
+	if rc == 0 {
+		t.Fatalf("rc 0: the flag took the run past another stack's containers\n%s\n%s", stdout, stderr)
+	}
+	if !strings.Contains(stderr, "were not started from this checkout") || !strings.Contains(stderr, "Nothing was changed.") {
+		t.Errorf("not the wrong-target refusal:\n%s", stderr)
+	}
+	if strings.Contains(stderr, movedFlag+":") || strings.Contains(stdout, "== Preflight") || strings.Contains(stdout, "== Plan") {
+		t.Errorf("the run acknowledged a move or went on to its preflight or plan:\n%s\n%s", stdout, stderr)
+	}
+	for _, c := range calls {
+		if isComposeCall(c) || !strings.HasPrefix(c, "docker ps ") {
+			t.Errorf("a docker call that is not the read-only ps ran before the refusal: %q", c)
+		}
+	}
+	if len(r2.backups()) != 0 {
+		t.Errorf("a backup was taken")
 	}
 }
