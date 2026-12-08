@@ -38,7 +38,6 @@ ASSUME_YES=0
 BACKUP_ONLY=0
 # --accept-client-reissue: the operator has read step 1 of the v0.4.4 to v0.5.0 note and tells the script to end every old client config
 ACCEPT_REISSUE=0
-ACCEPT_MOVED=0
 # the easy-rsa data directory (the bind mount of /etc/openvpn/easyrsa), absolute; set by detect_sources
 EASYRSA_RAW=""
 EASYRSA_DIR=""
@@ -93,10 +92,6 @@ Options:
   --accept-client-reissue go on although this upgrade ends every client config issued before it: the tls-crypt-v2 server key is
                           made (setup/tls-crypt-v2-init.sh, after the backup and the build, before the start) and every user needs a
                           new config. Needed only while the data has a PKI and no pki/tls-crypt-v2-server.key. --yes does not stand in for it
-  --accept-moved-checkout the containers of the project were started from a directory that no longer exists, and you assert that this
-                          checkout is that one, moved, renamed or restored from a copy: go on. Not a force: it does not clear containers
-                          started from a directory that still exists, a different compose file, or a different project. --yes does not
-                          stand in for it
   --yes                   do not ask for confirmation
   -h, --help              this text
 
@@ -268,7 +263,6 @@ while [[ $# -gt 0 ]]; do
     --previous-ref)   need_value "$@"; PREVIOUS_REF=$2; shift 2 ;;
     --backup-only)    BACKUP_ONLY=1; shift ;;
     --accept-client-reissue) ACCEPT_REISSUE=1; shift ;;
-    --accept-moved-checkout) ACCEPT_MOVED=1; shift ;;
     --dry-run)        DRY_RUN=1; shift ;;
     --yes)            ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -307,89 +301,105 @@ PROJECT_DIR=$(realpath "$PROJECT_DIR")
 # com.docker.compose.project.working_dir and com.docker.compose.project.config_files, and one --format asks for them together with the service,
 # in the one docker ps -a (no second call, nothing but a read). The script refuses, before any backup, build or compose command, only when a
 # container of the project carries one of those labels and the label NAMES something else than this run uses: the directory (both sides
-# through realpath, so a trailing slash, a relative --project-dir or a symlink is the same directory) or the compose file (the label is a
-# comma list when the stack was started from several files; this run's file must be one of them). A label that is missing or empty (a
-# container that was not started by Compose, an old Compose) or not an absolute path says nothing about the target and never refuses: the
-# script goes on as before. A project with no container at all is the fresh start that preflight() warns about, also unchanged.
+# through realpath, so a trailing slash, a relative --project-dir or a symlink is the same directory) or the compose file. A label that is
+# missing or empty (a container that was not started by Compose, an old Compose) or a single entry that is not an absolute path says nothing
+# about the target and never refuses: the script goes on as before. A project with no container at all is the fresh start that preflight()
+# warns about, also unchanged.
 #
-# A checkout that was moved, renamed or restored from a copy is refused by the same rule (its containers name the old directory), and no
-# argument of the run is wrong, so the refusal alone would be a dead end. --accept-moved-checkout is the one deliberate way past it, and it
-# clears a container ONLY when both hold: the recorded directory no longer exists on this host (a stack started from a directory that is
-# gone is the moved or restored checkout, not a second live stack), and the recorded compose file list names the moved equivalent of this
-# run's file (<recorded directory>/<--compose-file>). A recorded directory that still exists, another compose file, or a file-only mismatch
-# is refused with the flag set too, and the run that goes on prints one WARNING line that says so. It is not --force and --yes does not imply it.
+# What the guard accepts is what it can PROVE is this checkout, and it does not guess. Two consequences:
+#
+# 1. The compose file list is compared by EQUALITY, not membership. compose() passes ONE -f, so a stack started from several files (a base file
+#    plus an overlay that binds another PKI, or the proxy overlay) would be recreated from the base file alone, without the overlay's bind
+#    mounts, ports and settings, and the backup would be taken from the one file, so what only the overlay mounts would not be in it. The
+#    recorded list must therefore be exactly this run's one file; a list that names more files is refused (a list without this run's file is
+#    the wrong-target refusal above). The sync-proxy refusal below comes first for a proxy master, because it explains that case.
+#
+# 2. A checkout that was moved, renamed or restored from a copy is refused too, because its containers name the old directory, and the labels
+#    cannot tell that old directory's stack from this one once the directory is gone: there is nothing left to compare, and a file of the
+#    same name in another checkout proves nothing. There is no flag, variable or option that waves it through. The refusal teaches the two
+#    deliberate routes instead: the old path put back as a symlink to this checkout (the operator saying "this is the same place": both
+#    paths resolve to one directory and the run goes on with no flag), or the old containers removed (no container of the project, and
+#    preflight() warns about that). A directory that cannot be checked (stat fails for a reason other than "no such file") is not called
+#    gone either.
 SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
 SYNC_PROXY_SERVICE="sync-proxy"
 if command -v docker >/dev/null 2>&1; then
   # fields are separated by the unit separator (not whitespace, so an empty label stays an empty field): service, working_dir, config_files
   FIELD_SEP=$'\x1f'
   PS_FORMAT='{{.Label "com.docker.compose.service"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.working_dir"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.config_files"}}'
-  PROJECT_ROWS=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format "$PS_FORMAT") || {
-    # the sync-proxy guard below is off when the proxy file itself is named, and that run never asked docker here: it stays as it was
-    [[ "$COMPOSE_FILE" == "$SYNC_PROXY_FILE" ]] \
-      || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
-    PROJECT_ROWS=""
-  }
+  # Always asked, whatever the compose file is called: a file name proves nothing about the stack (a self-contained file may be named
+  # docker-compose.sync-proxy.yaml), so no name skips this read or the proxy checks below.
+  PROJECT_ROWS=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format "$PS_FORMAT") \
+    || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
   PROJECT_SERVICES=$(cut -d "$FIELD_SEP" -f 1 <<<"$PROJECT_ROWS")
 
   WANT_COMPOSE_PATH=$(realpath -m -- "$PROJECT_DIR/$COMPOSE_FILE")
-  # true when the recorded file list does not contradict a moved checkout: no absolute entry (says nothing), or one of them is this run's
-  # file at the recorded directory
-  moved_files_agree() {
-    local dir=$1 files=$2 f known=0 want
-    want=$(realpath -m -- "$dir/$COMPOSE_FILE")
-    local -a list
-    IFS=',' read -r -a list <<<"$files"
-    for f in "${list[@]}"; do
-      [[ "$f" == /* ]] || continue
-      known=1
-      [[ "$(realpath -m -- "$f")" != "$want" ]] || return 0
-    done
-    [[ $known -eq 0 ]]
+  # gone | exists | unknown. "gone" is ONLY what stat reports as "No such file or directory": a directory that stat cannot look at (no
+  # search permission on a parent, a symlink loop, an I/O error) is unknown, and is never called gone.
+  path_state() {
+    local err
+    if err=$(LC_ALL=C stat -- "$1" 2>&1 >/dev/null); then
+      echo exists
+    elif [[ "$err" == *"No such file or directory"* ]]; then
+      echo gone
+    else
+      echo "unknown:${err##*: }"
+    fi
   }
-  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0 MOVED=0 MOVED_DIR="" MOVED_FILES=""
+  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0 MULTI=0 MULTI_FILES=""
   while IFS="$FIELD_SEP" read -r _ row_dir row_files; do
-    if [[ "$row_dir" == /* ]] && [[ "$(realpath -m -- "$row_dir")" != "$PROJECT_DIR" ]]; then
-      if [[ $ACCEPT_MOVED -eq 1 && ! -e "$row_dir" ]] && moved_files_agree "$row_dir" "$row_files"; then
-        MOVED=1; MOVED_DIR=$row_dir; MOVED_FILES=$row_files
-        continue
-      fi
+    if [[ "$row_dir" == /* ]] && [[ "$(realpath -m -- "$row_dir" 2>/dev/null)" != "$PROJECT_DIR" ]]; then
       FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
       break
     fi
-    if [[ "$row_files" == /* ]]; then
-      file_known=0 file_same=0
-      IFS=',' read -r -a row_file_list <<<"$row_files"
-      for f in "${row_file_list[@]}"; do
-        [[ "$f" == /* ]] || continue
+    # the recorded files, each resolved like this run's file; distinct = how many different files the stack was started from
+    file_known=0 file_same=0 file_distinct=0 file_seen=$'\n'
+    IFS=',' read -r -a row_file_list <<<"$row_files"
+    for f in "${row_file_list[@]}"; do
+      [[ -n "$f" ]] || continue
+      if [[ "$f" == /* ]]; then
         file_known=1
-        [[ "$(realpath -m -- "$f")" != "$WANT_COMPOSE_PATH" ]] || file_same=1
-      done
-      if [[ $file_known -eq 1 && $file_same -eq 0 ]]; then
-        FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
-        break
+        f=$(realpath -m -- "$f" 2>/dev/null) || f=$f
+        [[ "$f" != "$WANT_COMPOSE_PATH" ]] || file_same=1
       fi
+      if [[ "$file_seen" != *$'\n'"$f"$'\n'* ]]; then
+        file_seen+="$f"$'\n'
+        file_distinct=$((file_distinct + 1))
+      fi
+    done
+    if [[ $file_known -eq 1 && $file_same -eq 0 ]]; then
+      FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
+      break
+    fi
+    # more than one file: equality, not membership. Remembered, not refused here: the sync-proxy refusal below explains a proxy master
+    if [[ $file_distinct -gt 1 && $MULTI -eq 0 ]]; then
+      MULTI=1; MULTI_FILES=$row_files
     fi
   done <<<"$PROJECT_ROWS"
   if [[ $FOREIGN -eq 1 ]]; then
-    # what to do about it depends on what the recorded directory is now: gone (the moved or restored checkout), or still there
-    MOVED_ADVICE=""
-    if [[ "$FOREIGN_DIR" == /* && ! -e "$FOREIGN_DIR" ]]; then
-      if moved_files_agree "$FOREIGN_DIR" "$FOREIGN_FILES"; then
-        MOVED_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host: a stack started from a directory that is gone is a moved, renamed or restored checkout, not a second live stack. If this checkout is that one and --project-name, --project-dir and --compose-file name the right deployment, run the script again with --accept-moved-checkout (it asserts that you moved or restored this checkout; it is printed as a warning and changes nothing else)."
-      else
-        MOVED_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host, but the compose file differs ('$COMPOSE_FILE' is not in '$FOREIGN_FILES'), so this is not the moved checkout as named: --accept-moved-checkout does not clear a different compose file. Check --compose-file."
-      fi
-    elif [[ "$FOREIGN_DIR" == /* ]]; then
-      MOVED_ADVICE=" The directory '$FOREIGN_DIR' still exists on this host, so these are the containers of another live stack or of a checkout that is still there, not of a moved one: --accept-moved-checkout does not clear that."
+    # what to do about it depends on what the recorded directory is now
+    DIR_ADVICE=""
+    if [[ "$FOREIGN_DIR" == /* ]]; then
+      DIR_STATE=$(path_state "$FOREIGN_DIR")
+      case "$DIR_STATE" in
+        gone)
+          DIR_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host. That can be a checkout that was moved, renamed or restored from a copy, but the labels cannot prove it: once the directory is gone there is nothing left to compare, and a compose file of the same name in this checkout proves nothing, so this script does not guess and has no flag for it. Two deliberate routes. (1) Put the old path back as a symlink to this checkout (ln -s '$PROJECT_DIR' '${FOREIGN_DIR%/}'; the parent of the old path must exist), then run the script again with the same arguments: both paths resolve to one directory, and the link is you saying that this is the same place. (2) Stop and remove the old containers yourself (docker ps -a --filter label=com.docker.compose.project=$PROJECT_NAME lists them), then run the script again: with no container of the project it goes on, and preflight warns that none exists. A running container keeps its bind mounts even when the directory it was started from is gone, so a moved checkout whose containers are still up is a live stack: stop it deliberately first, never assume it is stale. Either route clears only a wrong directory: --compose-file must still be the file the stack was started from."
+          ;;
+        exists)
+          # the same directory with another compose file is not "another stack in another directory"
+          if [[ "$(realpath -m -- "$FOREIGN_DIR" 2>/dev/null)" != "$PROJECT_DIR" ]]; then
+            DIR_ADVICE=" The directory '$FOREIGN_DIR' still exists on this host, so these are the containers of another live stack or of a checkout that is still there, not of a moved one."
+          fi
+          ;;
+        *)
+          DIR_ADVICE=" The directory '$FOREIGN_DIR' cannot be checked from here (stat said: ${DIR_STATE#unknown:}), so the script cannot tell whether it still exists and does not treat it as gone. Make it reachable for the user that runs this script, then run it again."
+          ;;
+      esac
     fi
-    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file.${MOVED_ADVICE} Nothing was changed."
-  fi
-  if [[ $MOVED -eq 1 ]]; then
-    warn "--accept-moved-checkout: the containers of the compose project '$PROJECT_NAME' were started from another directory, '${MOVED_DIR}' (compose file '${MOVED_FILES:-(not recorded)}'), which no longer exists, not from this checkout '$PROJECT_DIR'. You asserted that you moved or restored this checkout, so the script goes on and will recreate those containers from '$WANT_COMPOSE_PATH' and this directory's bind mounts. If '$PROJECT_DIR' is not that checkout, stop now."
+    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file.${DIR_ADVICE} Nothing was changed."
   fi
 fi
-if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1; then
   if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then
     # A STOPPED proxy container is refused too (-a above): "docker compose up" on the base file would leave it behind, and a later start of
     # it would come back in the old namespace. Say so only when every proxy container of the project is stopped (none is in the running
@@ -401,9 +411,14 @@ if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2
     fi
     die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files ($SYNC_PROXY_FILE and the base file), and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace.${STOPPED_HINT} Nothing was changed. Follow README.md under \"Upgrading\" by hand."
   fi
+  # a stack started from several compose files: this script passes one -f
+  if [[ $MULTI -eq 1 ]]; then
+    die "the containers of the compose project '$PROJECT_NAME' were started from several compose files, '$MULTI_FILES' (Compose label com.docker.compose.project.config_files), and this script passes only one -f ('$WANT_COMPOSE_PATH'). Recreating them from that one file would recreate the stack without the others: the bind mounts, ports and settings that only the other files set would be dropped, and the backup would be taken from the one file, so what only the others mount would not be in it. This script cannot upgrade a stack started from several compose files in this version. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+  fi
   # The claim "this stack does not use it" is true only when the stack exists: at least one container of the project, none of them the proxy.
-  # With no container at all the script cannot know, and preflight() says so (the one voice about an empty project).
-  if [[ -n "$PROJECT_SERVICES" ]] && [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
+  # With no container at all the script cannot know, and preflight() says so (the one voice about an empty project). Not said when the proxy
+  # file is the one named: the line would call the file in use "not in use" (the checks above ran whatever the file is called).
+  if [[ -n "$PROJECT_SERVICES" && "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
     log "note: $SYNC_PROXY_FILE is in the project dir, but no container of the project '$PROJECT_NAME' is the $SYNC_PROXY_SERVICE service, so this stack does not use it: the script goes on, and $COMPOSE_FILE is the file the stack uses."
   fi
 fi
