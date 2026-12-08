@@ -27,6 +27,11 @@ package main
 // one file was written in the project dir. The rule these rows hold: a change that makes the guard WEAKER, or reads it in a way real docker
 // answers differently, turns a row red (the weakened guards QA built are named at the rows that kill them).
 //
+// The second guard in the same read (the wrong-target guard, the rows at the end of this file): the named project's containers must come from
+// THIS checkout (the Compose labels working_dir and config_files), or the script refuses before any backup. Those rows use the same real
+// docker and the same wrapper; the one wrapper with a fault in it (guardFaultSecondReadWrapper) is for the row that needs the second read of
+// the sync-proxy guard to fail.
+//
 // Not covered here: a proxy service renamed away from "sync-proxy" is not seen (L5, a known limit of the guard, recorded in the release note).
 
 import (
@@ -60,6 +65,20 @@ fi
 exec "$(dirname "$0")/docker.up" "$@"
 `
 
+// the same wrapper with ONE injected fault, for the row that needs the second guard read to fail: real docker cannot be made to answer the
+// first "docker ps -a" and fail the next "docker ps" on demand. Nothing is answered by the wrapper: the faulted call exits 1 and prints
+// nothing, every other call is the real docker's.
+const guardFaultSecondReadWrapper = `#!/bin/sh
+printf '%s\n' "docker $*" >> "$SHIM_CALLS"
+if [ "$1" = "ps" ]; then
+  case " $* " in
+    *" -a "*) ;;
+    *) exit 1 ;;
+  esac
+fi
+exec "$GUARD_REAL_DOCKER" "$@"
+`
+
 // the one shim that is left: docker is installed but does not answer
 const guardShim = `#!/bin/sh
 printf '%s\n' "docker $*" >> "$SHIM_CALLS"
@@ -75,6 +94,9 @@ type guardContainer struct {
 	service string
 	stopped bool
 	project string // "" is the project under test; otherwise a project name in which "%s" stands for it (for example "%s-x")
+	// the Compose labels that say where the stack was started (com.docker.compose.project.working_dir / .config_files); "" = the label is not
+	// set, as on a container Compose did not start. {proj} is the project dir of the run, {link} a symlink to it (see expandGuardPaths).
+	workingDir, configFiles string
 }
 
 func up(services ...string) []guardContainer {
@@ -100,6 +122,15 @@ func inProject(project string, cs []guardContainer) []guardContainer {
 	return cs
 }
 
+// startedFrom gives the containers the labels Compose puts on every container it starts: the directory and the compose file(s) (a comma
+// list for a stack started from several files). Either may be "" (label absent).
+func startedFrom(workingDir, configFiles string, cs []guardContainer) []guardContainer {
+	for i := range cs {
+		cs[i].workingDir, cs[i].configFiles = workingDir, configFiles
+	}
+	return cs
+}
+
 // the containers of a row, in the order they are created
 func created(parts ...[]guardContainer) []guardContainer {
 	var out []guardContainer
@@ -110,15 +141,19 @@ func created(parts ...[]guardContainer) []guardContainer {
 }
 
 type guardOpts struct {
-	proxyFile  bool             // docker-compose.sync-proxy.yaml is in the project dir (every git checkout has it)
-	containers []guardContainer // created in this order, on the real docker, in the project the script is given
-	psRC       string           // the rc of "docker ps": docker is installed but does not answer (the shim row)
-	noDocker   bool             // docker is not in PATH (the other shim row)
-	args       []string
+	proxyFile      bool             // docker-compose.sync-proxy.yaml is in the project dir (every git checkout has it)
+	containers     []guardContainer // created in this order, on the real docker, in the project the script is given
+	psRC           string           // the rc of "docker ps": docker is installed but does not answer (the shim row)
+	noDocker       bool             // docker is not in PATH (the other shim row)
+	failPsWithoutA bool             // fault injection over the REAL docker: "docker ps" WITHOUT -a (the second guard read) exits 1; every other call is the real docker's
+	relDir         bool             // run from the directory above the project dir (so that "./proj" and "proj/" are real relative paths)
+	files          []string         // more files in the project dir (compose files the row names with --compose-file)
+	args           []string         // {proj} and {link} in them are the project dir and a symlink to it
 }
 
 type guardRun struct {
 	project          string
+	proj             string // the project dir of the run, symlinks resolved (what the script resolves it to)
 	rc               int
 	stdout, stderr   string
 	calls            []string
@@ -236,9 +271,16 @@ func (l *guardLab) create(c guardContainer) {
 	name := fmt.Sprintf("%s-%s-%d", project, regexp.MustCompile(`[^A-Za-z0-9_.-]`).ReplaceAllString(c.service, "_"), len(l.made)+1)
 	// recorded before the call: a create that fails half way is still removed by the cleanup
 	l.made = append(l.made, guardMade{name: name, project: project, service: c.service, stopped: c.stopped})
-	l.dock("run", "-d", "--name", name, "--network", "none",
-		"--label", "com.docker.compose.project="+project, "--label", "com.docker.compose.service="+c.service,
-		"--label", guardOwnerLabel+"="+l.project, "alpine:3", "sleep", "600")
+	args := []string{"run", "-d", "--name", name, "--network", "none",
+		"--label", "com.docker.compose.project=" + project, "--label", "com.docker.compose.service=" + c.service,
+		"--label", guardOwnerLabel + "=" + l.project}
+	if c.workingDir != "" {
+		args = append(args, "--label", "com.docker.compose.project.working_dir="+c.workingDir)
+	}
+	if c.configFiles != "" {
+		args = append(args, "--label", "com.docker.compose.project.config_files="+c.configFiles)
+	}
+	l.dock(append(args, "alpine:3", "sleep", "600")...)
 	if c.stopped {
 		l.dock("stop", "-t", "0", name)
 	}
@@ -369,6 +411,17 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 			t.Fatal(err)
 		}
 	}
+	// the script resolves the project dir with realpath: the rows compare with the same resolved path, and a symlink to it exists for the
+	// rows about "the same directory reached by another path"
+	proj, err = filepath.EvalSymlinks(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(proj, link); err != nil {
+		t.Fatal(err)
+	}
+	expand := strings.NewReplacer("{proj}", proj, "{link}", link).Replace
 	calls := filepath.Join(dir, "docker.calls")
 	path := shim + ":" + os.Getenv("PATH")
 	switch {
@@ -382,8 +435,17 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 	default:
 		lab := newGuardLab(t)
 		project = lab.project
-		lab.createAll(o.containers)
-		if err := os.WriteFile(filepath.Join(shim, "docker"), []byte(guardDockerWrapper), 0o755); err != nil {
+		var cs []guardContainer
+		for _, c := range o.containers {
+			c.workingDir, c.configFiles = expand(c.workingDir), expand(c.configFiles)
+			cs = append(cs, c)
+		}
+		lab.createAll(cs)
+		wrapper := guardDockerWrapper
+		if o.failPsWithoutA {
+			wrapper = guardFaultSecondReadWrapper
+		}
+		if err := os.WriteFile(filepath.Join(shim, "docker"), []byte(wrapper), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		env = append(env, dockerEnv(lab.docker)...)
@@ -396,14 +458,25 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 			t.Fatal(err)
 		}
 	}
-	args := append([]string{script, "--project-dir", proj, "--project-name", project, "--dry-run", "--yes"}, o.args...)
+	for _, f := range o.files {
+		if err := os.WriteFile(filepath.Join(proj, f), []byte("services:\n  openvpn:\n    image: x\n  ovpn-admin:\n    image: y\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{script, "--project-dir", proj, "--project-name", project, "--dry-run", "--yes"}
+	for _, a := range o.args {
+		args = append(args, expand(a))
+	}
 	cmd := exec.Command("bash", args...)
+	if o.relDir {
+		cmd.Dir = dir
+	}
 	cmd.Env = append([]string{"PATH=" + path, "HOME=" + dir, "SHIM_CALLS=" + calls}, env...)
 	var outb, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &outb, &errb
 	before := projectFiles(t, proj)
 	runErr := cmd.Run()
-	r := guardRun{project: project, stdout: outb.String(), stderr: errb.String(), filesBefore: before, now: projectFiles(t, proj)}
+	r := guardRun{project: project, proj: proj, stdout: outb.String(), stderr: errb.String(), filesBefore: before, now: projectFiles(t, proj)}
 	if ee, ok := runErr.(*exec.ExitError); ok {
 		r.rc = ee.ExitCode()
 	} else if runErr != nil {
@@ -472,8 +545,32 @@ func assertGuardReadsAreFormatReads(t *testing.T, calls []string) {
 // refusal must carry the L3 clause (every proxy container of the project is stopped) or must not (a proxy container runs).
 func assertRefusedBeforeAnyComposeCommand(t *testing.T, r guardRun, stoppedHint bool) {
 	t.Helper()
+	assertOnlyReadsBeforeTheRefusal(t, r)
+	for _, want := range []string{"service 'sync-proxy'", "docker-compose.sync-proxy.yaml", "runs the sync proxy", "cannot upgrade a master that runs the sync proxy in this version", `README.md under "Upgrading" by hand`, "Nothing was changed"} {
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("the message does not say %q:\n%s", want, r.stderr)
+		}
+	}
+	if stoppedHint {
+		// L3: every proxy container of the project is stopped, so say that, and that docker rm is what clears the refusal
+		for _, want := range []string{"is stopped", "'docker rm' on it clears this refusal", "once you are sure you no longer need the sync proxy"} {
+			if !strings.Contains(r.stderr, want) {
+				t.Errorf("a refusal caused by a stopped proxy does not say %q:\n%s", want, r.stderr)
+			}
+		}
+	} else if strings.Contains(r.stderr, "docker rm") || strings.Contains(r.stderr, "is stopped") {
+		// a proxy that runs is refused for a real reason: no word about removing it
+		t.Errorf("a refusal with a running proxy container carries advice for a stopped one:\n%s", r.stderr)
+	}
+}
+
+// assertOnlyReadsBeforeTheRefusal holds for EVERY refusal of the guard, the sync-proxy one and the wrong-target one: the script stopped
+// (rc != 0), docker was asked, and everything it asked was the read-only "docker ps" scoped to the project with --format (never a compose
+// subcommand, never a verb that changes a container), and not one file or directory was written in the project dir (backups/ included).
+func assertOnlyReadsBeforeTheRefusal(t *testing.T, r guardRun) {
+	t.Helper()
 	if r.rc == 0 {
-		t.Errorf("exit 0: the script went on with a sync-proxy service in the project\n%s", r.stderr)
+		t.Errorf("exit 0: the script went on\n%s", r.stderr)
 	}
 	if len(r.calls) == 0 {
 		t.Errorf("docker was never asked: the guard did not read the project's containers")
@@ -501,29 +598,45 @@ func assertRefusedBeforeAnyComposeCommand(t *testing.T, r guardRun, stoppedHint 
 	if !reflect.DeepEqual(r.filesBefore, r.now) {
 		t.Errorf("a file or directory was written in the project dir before the refusal (backups/ included):\nbefore %v\nafter  %v", r.filesBefore, r.now)
 	}
-	for _, want := range []string{"service 'sync-proxy'", "docker-compose.sync-proxy.yaml", "runs the sync proxy", "cannot upgrade a master that runs the sync proxy in this version", `README.md under "Upgrading" by hand`, "Nothing was changed"} {
-		if !strings.Contains(r.stderr, want) {
-			t.Errorf("the message does not say %q:\n%s", want, r.stderr)
-		}
+}
+
+// the wrong-target refusal: the named project's containers were started from somewhere else. The message must carry the substance (match
+// on key phrases, so an honest rewording is not a failure): the project, where the containers really came from, what this run would use, the
+// flags to check, and that nothing was changed.
+func assertRefusedAsAnotherCheckout(t *testing.T, r guardRun, actual ...string) {
+	t.Helper()
+	assertOnlyReadsBeforeTheRefusal(t, r)
+	// the read is ONE docker ps -a, and that one read carries the labels: no second call, no inspect
+	if len(r.calls) != 1 || !callHasWord(r.calls[0], "-a", "--all") {
+		t.Errorf("the wrong-target guard must decide from the one docker ps -a that lists the containers: %v", r.calls)
 	}
-	if stoppedHint {
-		// L3: every proxy container of the project is stopped, so say that, and that docker rm is what clears the refusal
-		for _, want := range []string{"is stopped", "'docker rm' on it clears this refusal", "once you are sure you no longer need the sync proxy"} {
-			if !strings.Contains(r.stderr, want) {
-				t.Errorf("a refusal caused by a stopped proxy does not say %q:\n%s", want, r.stderr)
+	if len(r.calls) > 0 {
+		for _, label := range []string{"com.docker.compose.project.working_dir", "com.docker.compose.project.config_files"} {
+			if !strings.Contains(r.calls[0], label) {
+				t.Errorf("the read does not ask for the label %s: %q", label, r.calls[0])
 			}
 		}
-	} else if strings.Contains(r.stderr, "docker rm") || strings.Contains(r.stderr, "is stopped") {
-		// a proxy that runs is refused for a real reason: no word about removing it
-		t.Errorf("a refusal with a running proxy container carries advice for a stopped one:\n%s", r.stderr)
+	}
+	want := append([]string{"'" + r.project + "'", "were not started from this checkout", r.proj, "Nothing was changed.", "--project-name", "--project-dir", "--compose-file"}, actual...)
+	for _, w := range want {
+		w = strings.ReplaceAll(w, "{proj}", r.proj)
+		if !strings.Contains(r.stderr, w) {
+			t.Errorf("the message does not say %q:\n%s", w, r.stderr)
+		}
+	}
+	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
+		t.Errorf("the wrong-target refusal is told as a sync-proxy refusal:\n%s", r.stderr)
 	}
 }
 
-// the script went on: no refusal, and it reached its first compose call
+// the script went on: no refusal of either guard, and it reached its first compose call
 func assertNotRefused(t *testing.T, r guardRun, what string) {
 	t.Helper()
 	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
 		t.Errorf("%s: the guard refused:\n%s", what, r.stderr)
+	}
+	if strings.Contains(r.stderr, "were not started from this checkout") {
+		t.Errorf("%s: the wrong-target guard refused:\n%s", what, r.stderr)
 	}
 	if callIndex(r.calls, "compose version") < 0 {
 		t.Errorf("%s: the script never reached its first compose call (compose version): %v\n%s", what, r.calls, r.stderr)
@@ -979,5 +1092,283 @@ func TestUpgradeSh_ACheckoutWithTheTrackedProxyFileReachesThePlanOnADryRun(t *te
 	}
 	if len(r.backups()) != 0 {
 		t.Errorf("the dry run took a backup")
+	}
+}
+
+// ---- the wrong-target guard (QA t_c9a1768f). The script asked only WHETHER the named project has a container, never WHOSE. A --project-name
+// that names another stack was upgraded with THIS checkout's compose file and bind mounts: a backup, then "up -d" on the other stack's
+// openvpn. Compose records where it started every container (the labels com.docker.compose.project.working_dir and .config_files), so the
+// containers are made here with those labels on the real docker, and the script is run against them.
+//
+// The rule these rows hold, in both directions, because the false refusal is as bad as the missing one:
+//   - a label that is PRESENT and NAMES something else (the directory, or a compose file that is not this run's) refuses, before any compose
+//     command, backup or file;
+//   - a label that is missing, empty or not an absolute path says nothing, and the script goes on as before;
+//   - a project with no container at all is the fresh start preflight() warns about, and goes on as before (rows above);
+//   - the same directory by another path (a trailing slash, a relative --project-dir, a symlink, a ".." in the label) is the same directory.
+
+const otherStackDir = "/srv/another-stack-of-this-host"
+
+// the stack this checkout really started: both labels are this run's
+func ownStack(cs []guardContainer) []guardContainer {
+	return startedFrom("{proj}", "{proj}/docker-compose.yaml", cs)
+}
+
+func TestUpgradeSh_AProjectNameOfAnotherStacksContainersIsRefusedBeforeAnyBackup(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{containers: startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin"))})
+	// the message names the directory and the file the containers really came from AND the directory and file this run would use
+	assertRefusedAsAnotherCheckout(t, r, otherStackDir, otherStackDir+"/docker-compose.yaml", r.proj+"/docker-compose.yaml")
+}
+
+// the other stack's directory EXISTS on this host (here: the parent of the project dir): a real second checkout is refused as well, and so is
+// a stack whose label records only the directory (the file label is absent) or only the file
+func TestUpgradeSh_AnotherStackIsRefusedWhicheverLabelNamesIt(t *testing.T) {
+	for name, cs := range map[string][]guardContainer{
+		"directory exists on this host":                startedFrom("{proj}/..", "{proj}/../docker-compose.yaml", up("openvpn", "ovpn-admin")),
+		"only the directory label":                     startedFrom(otherStackDir, "", up("openvpn", "ovpn-admin")),
+		"only the file label":                          startedFrom("", otherStackDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin")),
+		"a stopped stack":                              startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", down("openvpn", "ovpn-admin")),
+		"the directory differs only by a sibling name": startedFrom("{proj}-2", "{proj}-2/docker-compose.yaml", up("openvpn")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{containers: cs})
+			assertRefusedAsAnotherCheckout(t, r)
+		})
+	}
+}
+
+// ONE foreign container among the project's containers is enough, wherever it is listed (docker lists the newest first): a guard that reads
+// the first line only, or the last, passes one of these two.
+func TestUpgradeSh_OneForeignContainerAnywhereInTheReadIsRefused(t *testing.T) {
+	foreign := func(s string) []guardContainer {
+		return startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", up(s))
+	}
+	own := func(s string) []guardContainer { return ownStack(up(s)) }
+	for name, cs := range map[string][]guardContainer{
+		"foreign listed first":  created(own("openvpn"), foreign("ovpn-admin")),
+		"foreign listed last":   created(foreign("ovpn-admin"), own("openvpn")),
+		"foreign in the middle": created(own("openvpn"), foreign("ovpn-admin"), own("ovpn-extra")),
+		"foreign after hand-started containers that carry no label":  created(foreign("ovpn-admin"), up("openvpn"), up("ovpn-extra")),
+		"foreign before hand-started containers that carry no label": created(up("openvpn"), up("ovpn-extra"), foreign("ovpn-admin")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{containers: cs})
+			assertRefusedAsAnotherCheckout(t, r, otherStackDir)
+		})
+	}
+}
+
+// the wrong stack is told as the wrong stack, whatever else it runs: the proxy refusal would say "this master runs the sync proxy" of a
+// master that is somebody else's
+func TestUpgradeSh_AnotherStacksProxyIsTheWrongTargetNotTheSyncProxyRefusal(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))})
+	assertRefusedAsAnotherCheckout(t, r, otherStackDir)
+}
+
+// --compose-file is the v0.4.4 shape of the same wrong target: the stack was started from docker-compose.yaml, this run names another file of
+// the same directory, so the containers would be recreated from a different file
+func TestUpgradeSh_ANamedComposeFileThatIsNotTheOneTheStackWasStartedFromIsRefused(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{
+		files:      []string{"docker-compose.other.yaml"},
+		args:       []string{"--compose-file", "docker-compose.other.yaml"},
+		containers: ownStack(up("openvpn", "ovpn-admin"))})
+	// the directory is the same: what the message must name is the file the containers came from and the file this run would use
+	assertRefusedAsAnotherCheckout(t, r, "{proj}/docker-compose.yaml", "{proj}/docker-compose.other.yaml")
+}
+
+// ---- the rows that must NOT refuse. A refusal of the right stack is the defect this release spent a week removing once already.
+
+// the normal upgrade: the containers were started from this directory with this file
+func TestUpgradeSh_TheContainersOfThisCheckoutAreNotRefused(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{containers: ownStack(up("openvpn", "ovpn-admin"))})
+	assertNotRefused(t, r, "containers whose labels are this checkout's")
+	if !strings.Contains(r.stdout, "== Preflight") {
+		t.Errorf("the script did not reach the preflight:\n%s\n%s", r.stdout, r.stderr)
+	}
+	// a stopped stack, and a stack with the tracked proxy file next to it, are the same stack
+	r = runUpgradeGuard(t, guardOpts{proxyFile: true, containers: ownStack(down("openvpn", "ovpn-admin"))})
+	assertNotRefused(t, r, "a stopped stack of this checkout")
+}
+
+// a container with no label that says where it was started (an older Compose, a hand-started container) is not evidence of a wrong target
+func TestUpgradeSh_ContainersWithNoLocationLabelAreNotRefused(t *testing.T) {
+	for name, cs := range map[string][]guardContainer{
+		"no label at all":                          up("openvpn", "ovpn-admin"),
+		"only the directory label, and it is ours": startedFrom("{proj}", "", up("openvpn", "ovpn-admin")),
+		"only the file label, and it is ours":      startedFrom("", "{proj}/docker-compose.yaml", up("openvpn", "ovpn-admin")),
+		// a value that is not an absolute path cannot be compared, and says nothing
+		"a relative directory label": startedFrom("some/where/else", "", up("openvpn")),
+		"a relative file label":      startedFrom("", "other/docker-compose.yaml", up("openvpn")),
+		// one container of the project has labels and the other does not: the one that does is ours
+		"labelled and unlabelled containers": created(up("openvpn"), ownStack(up("ovpn-admin"))),
+		"unlabelled and labelled containers": created(ownStack(up("ovpn-admin")), up("openvpn")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{containers: cs})
+			assertNotRefused(t, r, name)
+		})
+	}
+}
+
+// the same directory by another path is the same directory. Each row is one way of writing it; the labels and the arguments are resolved
+// on both sides, so none of them is a mismatch.
+func TestUpgradeSh_TheSameDirectoryByAnotherPathIsNotRefused(t *testing.T) {
+	for name, o := range map[string]guardOpts{
+		"label through a symlink to the directory":                           {containers: startedFrom("{link}", "{link}/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+		"label with a trailing slash":                                        {containers: startedFrom("{proj}/", "{proj}/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+		"label with a dot-dot that comes back":                               {containers: startedFrom("{proj}/../proj", "{proj}/../proj/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+		"the file label alone, through the symlink":                          {containers: startedFrom("", "{link}/docker-compose.yaml", up("openvpn"))},
+		"a relative --project-dir":                                           {relDir: true, args: []string{"--project-dir", "./proj"}, containers: ownStack(up("openvpn", "ovpn-admin"))},
+		"a relative --project-dir with a trailing slash":                     {relDir: true, args: []string{"--project-dir", "proj/"}, containers: ownStack(up("openvpn", "ovpn-admin"))},
+		"--project-dir through the symlink":                                  {args: []string{"--project-dir", "{link}"}, containers: ownStack(up("openvpn", "ovpn-admin"))},
+		"--project-dir through the symlink and labels through the real path": {args: []string{"--project-dir", "{link}/"}, containers: startedFrom("{proj}", "{proj}/docker-compose.yaml", up("openvpn"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, o)
+			assertNotRefused(t, r, name)
+		})
+	}
+}
+
+// --compose-file naming another file is not a mismatch when the stack WAS started from that file; a stack started from several files (the
+// proxy master, or a base file with an override) lists them with commas, and a run whose file is one of them is not refused by THIS guard
+func TestUpgradeSh_TheComposeFileTheStackWasStartedFromIsNotRefused(t *testing.T) {
+	for name, o := range map[string]guardOpts{
+		"the stack was started from the named file": {files: []string{"docker-compose.other.yaml"}, args: []string{"--compose-file", "docker-compose.other.yaml"},
+			containers: startedFrom("{proj}", "{proj}/docker-compose.other.yaml", up("openvpn", "ovpn-admin"))},
+		"the named file is one of several the stack was started from": {containers: startedFrom("{proj}", "{proj}/docker-compose.yaml,{proj}/docker-compose.override.yaml", up("openvpn", "ovpn-admin"))},
+		"the named file is the second of several":                     {containers: startedFrom("{proj}", "{proj}/docker-compose.override.yaml,{proj}/docker-compose.yaml", up("openvpn", "ovpn-admin"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, o)
+			assertNotRefused(t, r, name)
+		})
+	}
+}
+
+// the other half of the multi-file row: a list that does NOT contain this run's file is another stack
+func TestUpgradeSh_AListOfComposeFilesWithoutThisRunsFileIsRefused(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{containers: startedFrom("{proj}", "{proj}/a.yaml,{proj}/b.yaml", up("openvpn", "ovpn-admin"))})
+	assertRefusedAsAnotherCheckout(t, r, "{proj}/a.yaml,{proj}/b.yaml")
+}
+
+// the whole-run rig (real "docker ps", the rig's stand-in for compose): a checkout whose containers carry its own labels, and a checkout
+// with the tracked proxy file and no proxy container, both reach the plan. This is the 5da0e6b row again with labels on the containers.
+func TestUpgradeSh_ACheckoutWithItsOwnLabelsReachesThePlanOnADryRun(t *testing.T) {
+	r, l := newRealPsRig(t)
+	realProj, err := filepath.EvalSymlinks(r.proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.createAll(startedFrom(realProj, realProj+"/docker-compose.yaml", up("openvpn", "ovpn-admin")))
+	rc, stdout, stderr, _ := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project)
+	if rc != 0 {
+		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	if strings.Contains(stderr, "were not started from this checkout") || strings.Contains(stderr, "cannot upgrade a master that runs the sync proxy") {
+		t.Errorf("the guard refused:\n%s", stderr)
+	}
+	if !strings.Contains(stdout, "== Plan") || !strings.Contains(stdout, "tls-crypt-v2-init.sh") {
+		t.Errorf("the run did not reach the plan:\n%s", stdout)
+	}
+	if strings.Contains(stderr, "no containers belong to the compose project") {
+		t.Errorf("preflight warns of an empty project although the project has containers:\n%s", stderr)
+	}
+	if len(r.backups()) != 0 {
+		t.Errorf("the dry run took a backup")
+	}
+}
+
+// and the same rig refuses the other stack's containers, before the plan, with nothing written
+func TestUpgradeSh_AWholeRunAgainstAnotherStacksContainersStopsBeforeThePlan(t *testing.T) {
+	r, l := newRealPsRig(t)
+	l.createAll(startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin")))
+	rc, stdout, stderr, calls := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project)
+	if rc == 0 {
+		t.Fatalf("rc 0: the run went on against another stack's containers\n%s\n%s", stdout, stderr)
+	}
+	for _, want := range []string{"were not started from this checkout", otherStackDir, "Nothing was changed."} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the message does not say %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stdout, "== Preflight") || strings.Contains(stdout, "== Plan") {
+		t.Errorf("the run printed its preflight or plan before the refusal:\n%s", stdout)
+	}
+	for _, c := range calls {
+		if isComposeCall(c) || !strings.HasPrefix(c, "docker ps ") {
+			t.Errorf("a docker call that is not the read-only ps ran before the refusal: %q", c)
+		}
+	}
+	if len(r.backups()) != 0 {
+		t.Errorf("a backup was taken")
+	}
+}
+
+// ---- the refusal of the sync proxy says what it claims (QA's C1 and C2, and the message that no row held)
+
+// What the operator must read: the CAUSE (a container of the service sync-proxy exists in the project), BOTH compose files (the proxy file
+// the master needs and the file this run names), the project, and that nothing was changed. Key phrases only, so an honest rewording is not a
+// failure. docker-compose.yaml is not a substring of docker-compose.sync-proxy.yaml, so each file is asserted on its own; and a custom
+// --compose-file is named as given, not as the default.
+func TestUpgradeSh_TheSyncProxyRefusalNamesTheCauseBothComposeFilesAndThatNothingChanged(t *testing.T) {
+	for name, o := range map[string]struct {
+		opts  guardOpts
+		named string
+	}{
+		"the default file": {guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")}, "docker-compose.yaml"},
+		"a custom file": {guardOpts{proxyFile: true, files: []string{"docker-compose.custom.yaml"}, args: []string{"--compose-file", "docker-compose.custom.yaml"},
+			containers: up("openvpn", "ovpn-admin", "sync-proxy")}, "docker-compose.custom.yaml"},
+		// a real proxy master as Compose labels it: started from both files in this directory. The wrong-target guard must let it through to
+		// the proxy refusal, which is the one that explains it.
+		"a proxy master with its Compose labels": {guardOpts{proxyFile: true,
+			containers: startedFrom("{proj}", "{proj}/docker-compose.yaml,{proj}/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))}, "docker-compose.yaml"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, o.opts)
+			assertRefusedBeforeAnyComposeCommand(t, r, false)
+			for _, want := range []string{
+				"'" + r.project + "'",            // the project
+				"service 'sync-proxy'",           // the cause
+				"docker-compose.sync-proxy.yaml", // the file the proxy master needs
+				o.named,                          // the file this run names
+				"names only " + o.named,          // ... as the one file it names
+				"Nothing was changed.",
+			} {
+				if !strings.Contains(r.stderr, want) {
+					t.Errorf("the sync-proxy refusal does not say %q:\n%s", want, r.stderr)
+				}
+			}
+			if strings.Contains(r.stderr, "were not started from this checkout") {
+				t.Errorf("a proxy master of this checkout is told it is another stack:\n%s", r.stderr)
+			}
+		})
+	}
+}
+
+// QA's C2: the hint for a stopped proxy is true when no RUNNING container is the proxy. A running service whose name only CONTAINS sync-proxy
+// (sync-proxy-2) is not the proxy, so with the proxy stopped the hint is still required. A substring match on the second read drops it.
+func TestUpgradeSh_AStoppedProxyNextToARunningNearNameStillGetsTheHint(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn", "sync-proxy-2"), down("sync-proxy"))})
+	assertRefusedBeforeAnyComposeCommand(t, r, true)
+}
+
+// QA's C1: when the SECOND read (the running containers, for the hint) fails, the refusal stands, with its whole message, and without the
+// hint (the script cannot tell that the proxy is stopped). Left unguarded, "set -e" ends the script at the bare assignment: exit 1 with an
+// EMPTY error line, no reason given. Real docker cannot fail the second read on demand, so the ONE fault is injected: the wrapper of this
+// row is the real docker, except that "docker ps" without -a exits 1.
+func TestUpgradeSh_WhenTheSecondReadFailsTheProxyRefusalStillStandsWithItsMessage(t *testing.T) {
+	for name, cs := range map[string][]guardContainer{
+		"running proxy": up("openvpn", "sync-proxy"),
+		"stopped proxy": created(up("openvpn"), down("sync-proxy")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{proxyFile: true, failPsWithoutA: true, containers: cs})
+			if len(r.calls) != 2 || callHasWord(r.calls[1], "-a", "--all") {
+				t.Fatalf("the row's premise: the guard makes its first read (ps -a) and then the second one (ps, which the wrapper fails): %v", r.calls)
+			}
+			// no hint: the refusal does not know the proxy is stopped, and says nothing of removing it
+			assertRefusedBeforeAnyComposeCommand(t, r, false)
+		})
 	}
 }

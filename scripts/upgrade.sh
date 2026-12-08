@@ -294,11 +294,57 @@ PROJECT_DIR=$(realpath "$PROJECT_DIR")
 # labels): the stack runs the proxy when a container of the project has the service name sync-proxy. No compose command may run here:
 # compose reads files, and would give back the answer of the file test. With no container of the project there is no proxy to drop, and
 # preflight() warns about that. docker installed but not answering is not "no containers": the guard then stops, changing nothing.
+#
+# The same read answers a second question, WHOSE containers they are (the wrong-target guard). A --project-name that names another stack (or a
+# mistyped one that happens to exist; the default is the name start.sh uses) would otherwise be upgraded with THIS checkout's compose file and
+# bind mounts: a backup, then "up -d" on the other stack's openvpn. Compose records where it started every container, in the labels
+# com.docker.compose.project.working_dir and com.docker.compose.project.config_files, and one --format asks for them together with the service,
+# in the one docker ps -a (no second call, nothing but a read). The script refuses, before any backup, build or compose command, only when a
+# container of the project carries one of those labels and the label NAMES something else than this run uses: the directory (both sides
+# through realpath, so a trailing slash, a relative --project-dir or a symlink is the same directory) or the compose file (the label is a
+# comma list when the stack was started from several files; this run's file must be one of them). A label that is missing or empty (a
+# container that was not started by Compose, an old Compose) or not an absolute path says nothing about the target and never refuses: the
+# script goes on as before. A project with no container at all is the fresh start that preflight() warns about, also unchanged.
 SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
 SYNC_PROXY_SERVICE="sync-proxy"
+if command -v docker >/dev/null 2>&1; then
+  # fields are separated by the unit separator (not whitespace, so an empty label stays an empty field): service, working_dir, config_files
+  FIELD_SEP=$'\x1f'
+  PS_FORMAT='{{.Label "com.docker.compose.service"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.working_dir"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.config_files"}}'
+  PROJECT_ROWS=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format "$PS_FORMAT") || {
+    # the sync-proxy guard below is off when the proxy file itself is named, and that run never asked docker here: it stays as it was
+    [[ "$COMPOSE_FILE" == "$SYNC_PROXY_FILE" ]] \
+      || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
+    PROJECT_ROWS=""
+  }
+  PROJECT_SERVICES=$(cut -d "$FIELD_SEP" -f 1 <<<"$PROJECT_ROWS")
+
+  WANT_COMPOSE_PATH=$(realpath -m -- "$PROJECT_DIR/$COMPOSE_FILE")
+  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0
+  while IFS="$FIELD_SEP" read -r _ row_dir row_files; do
+    if [[ "$row_dir" == /* ]] && [[ "$(realpath -m -- "$row_dir")" != "$PROJECT_DIR" ]]; then
+      FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
+      break
+    fi
+    if [[ "$row_files" == /* ]]; then
+      file_known=0 file_same=0
+      IFS=',' read -r -a row_file_list <<<"$row_files"
+      for f in "${row_file_list[@]}"; do
+        [[ "$f" == /* ]] || continue
+        file_known=1
+        [[ "$(realpath -m -- "$f")" != "$WANT_COMPOSE_PATH" ]] || file_same=1
+      done
+      if [[ $file_known -eq 1 && $file_same -eq 0 ]]; then
+        FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
+        break
+      fi
+    fi
+  done <<<"$PROJECT_ROWS"
+  if [[ $FOREIGN -eq 1 ]]; then
+    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file. Nothing was changed."
+  fi
+fi
 if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2>&1; then
-  PROJECT_SERVICES=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}') \
-    || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
   if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then
     # A STOPPED proxy container is refused too (-a above): "docker compose up" on the base file would leave it behind, and a later start of
     # it would come back in the old namespace. Say so only when every proxy container of the project is stopped (none is in the running
