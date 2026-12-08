@@ -300,9 +300,19 @@ if [[ "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && command -v docker >/dev/null 2
   PROJECT_SERVICES=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}') \
     || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
   if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then
-    die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files ($SYNC_PROXY_FILE and the base file), and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+    # A STOPPED proxy container is refused too (-a above): "docker compose up" on the base file would leave it behind, and a later start of
+    # it would come back in the old namespace. Say so only when every proxy container of the project is stopped (none is in the running
+    # list, a second read-only docker ps without -a); a running proxy is refused for a real reason and is never to be removed on this advice.
+    STOPPED_HINT=""
+    if RUNNING_SERVICES=$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null) \
+      && ! grep -qx "$SYNC_PROXY_SERVICE" <<<"$RUNNING_SERVICES"; then
+      STOPPED_HINT=" The $SYNC_PROXY_SERVICE container of this project is stopped, and that stopped container is what stopped this script: once you are sure you no longer need the sync proxy, 'docker rm' on it clears this refusal."
+    fi
+    die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files ($SYNC_PROXY_FILE and the base file), and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace.${STOPPED_HINT} Nothing was changed. Follow README.md under \"Upgrading\" by hand."
   fi
-  if [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
+  # The claim "this stack does not use it" is true only when the stack exists: at least one container of the project, none of them the proxy.
+  # With no container at all the script cannot know, and preflight() says so (the one voice about an empty project).
+  if [[ -n "$PROJECT_SERVICES" ]] && [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
     log "note: $SYNC_PROXY_FILE is in the project dir, but no container of the project '$PROJECT_NAME' is the $SYNC_PROXY_SERVICE service, so this stack does not use it: the script goes on, and $COMPOSE_FILE is the file the stack uses."
   fi
 fi
@@ -349,7 +359,10 @@ preflight() {
   if docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" -q 2>/dev/null | grep -q .; then
     log "project '${PROJECT_NAME}': existing containers found"
   else
-    warn "no containers belong to the compose project '${PROJECT_NAME}' (or docker is not reachable). This would be a fresh start, not an upgrade. Check --project-name."
+    # one message, before the backup: what is wrong and what the script will do anyway (a stopped stack legitimately has no container, so no refusal)
+    local fetch=pull
+    [[ $HAS_BUILD -eq 1 ]] && fetch=build
+    warn "no containers belong to the compose project '${PROJECT_NAME}' (or docker is not reachable). This would be a fresh start, not an upgrade. Check --project-name. The consequence: no container of the project '${PROJECT_NAME}' exists, so this script cannot tell whether the stack you mean runs the sync proxy, and it will back up ${SOURCES[*]} and then ${fetch} and start the project under the name '${PROJECT_NAME}'."
   fi
 }
 
