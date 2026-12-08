@@ -1,10 +1,11 @@
 # Upgrading ovpn-admin (docker compose)
 
-One script covers every version: `scripts/upgrade.sh`. It backs up the bind-mounted data, builds or pulls the images, starts `openvpn`, waits for its management interface, then starts `ovpn-admin` and waits for `/ping`. The version you upgrade to comes from the compose file and the checkout you are on; `--target-version` (default `v0.1.3`) only changes the text of the messages, the name of the backup archive and the rollback text.
+One script covers every version of a master that was started from one compose file and runs no sync proxy: `scripts/upgrade.sh`. (It refuses any other master. For v0.5.0 see the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master).) It backs up the PKI, ccd and audit directories that its compose file mounts (not the state directory), builds or pulls the images, starts `openvpn`, waits for its management interface, then starts `ovpn-admin` and waits for `/ping`. The version you upgrade to comes from the compose file and the checkout you are on; `--target-version` (default `v0.1.3`) only changes the text of the messages, the name of the backup archive and the rollback text.
 
 Pick your section:
 
 * [v0.4.4 → v0.5.0](#v044--v050)
+  * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
 * [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
@@ -42,7 +43,7 @@ What changes: the VPN port now takes `tls-crypt-v2`. Every downloaded config car
 
    Pick a channel for the new files that does not need the VPN. Each user is without the VPN from the upgrade until they import their new file.
 2. **Note your current version** (`git describe --tags --always`). You need it for a rollback.
-3. **Update the checkout**: `git fetch --tags && git checkout v0.5.0`.
+3. **Update the checkout**: `git fetch --tags && git checkout v0.5.0`. **If your master was started from more than one compose file, or runs the sync proxy, do part A of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master) first.** The checkout changes the files that describe your stack, and part A captures the running stack, and backs it up, before they change.
 4. **If you mount your own `openvpn.conf`**: replace the `tls-auth` and `key-direction 0` lines by `tls-crypt-v2 /etc/openvpn/easyrsa/pki/tls-crypt-v2-server.key` and `auth SHA256`. The container refuses to start, and says why, with a `tls-auth` line left in, with a `tls-crypt` line, with no `tls-crypt-v2` line or more than one, and with an `auth` line that is missing, doubled or names anything but SHA256, SHA384 or SHA512. Write each of these options plainly: one per line, no `--` in front, no quotes. (The check takes one `--` in front; this advice is stricter on purpose.) The container also refuses, and names the line: a `config` line that includes another file; a `setenv opt` line, and any `setenv` line with a quote or a backslash in it; a quote, a backslash or an angle bracket in the first word of any line, so no quoted option name and no inline block such as `<ca>` (name the file by its path); a line longer than 255 bytes; and any character that is not a printable ASCII character, a tab or a line end, in a comment too. That last one refuses accented and other non-ASCII characters, and also control characters you cannot see: a form feed, a vertical tab, a carriage return in the middle of a line. A file saved with Windows line ends (CRLF) is fine. The invisible byte order mark some Windows editors put at the start of a file is not: save it as plain ASCII, or as UTF-8 without BOM.
 5. **If you use your own client template**: replace `key-direction 1` by `auth SHA256`, and the `<tls-auth>` block by
    ```
@@ -52,25 +53,214 @@ What changes: the VPN port now takes `tls-crypt-v2`. Every downloaded config car
    ```
    With the old block left in, every download answers 503 and says so.
 6. **Upgrade every slave first, then the master. The master's step is the one that ends every old config.**
-   - *Every slave first, by hand* (the script does not upgrade a slave): on each slave update the checkout as in steps 2 and 3, build both images, start `openvpn` and then `ovpn-admin`. The slave's VPN port stays closed and its log says once a minute that it waits for the master's key. That is the plan: from now on the slave serves nobody, so no old config can go on working through it after the master has moved. Your users stay on the master. If you run UDP, a user whose config lists a waiting slave first may wait about a minute there before the client moves on (reasoned, not measured). Do not run the key command on a slave: the key comes from the master, and the command refuses.
-   - *With the script* (a master started from one compose file): `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.5.0 --accept-client-reissue`. It takes the backup, builds, creates the server key, and starts `openvpn` and then `ovpn-admin`. Without the flag it stops before it changes anything and tells you what step 1 told you.
-   - *By hand* (the script refuses a master that runs the sync proxy, and also refuses a stack that was started from more than one compose file): take the backup, build both images with **all** the compose files your stack uses (`-f docker-compose.yaml -f your-overlay.yaml`), then create the server key once:
-     `docker compose -p openvpn-master -f docker-compose.yaml run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn`
-     **Add your own `-f` files to that command too**, and to every command below, if you started the stack from more than the base file: without them Compose reads a different set of mounts and services than your stack runs with. It prints `tls-crypt-v2 server key created`. Then start `openvpn`, wait for it, and start `ovpn-admin`. **If you skip that command the new `openvpn` container does not start, and its log tells you to run it.**
+   - *Every slave first, by hand* (the script does not upgrade a slave): on each slave update the checkout as in steps 2 and 3, build both images, and recreate both together with the slave's own project name and compose files: `docker compose -p openvpn-slave -f docker-compose-slave.yaml build --pull openvpn ovpn-admin`, then `docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recreate openvpn ovpn-admin` (the slave's panel runs in the network namespace of its `openvpn` container too, so recreating `openvpn` alone strands it; these two commands are written from the compose file and have not been run end to end). The slave's VPN port stays closed and its log says once a minute that it waits for the master's key. That is the plan: from now on the slave serves nobody, so no old config can go on working through it after the master has moved. Your users stay on the master. If you run UDP, a user whose config lists a waiting slave first may wait about a minute there before the client moves on (reasoned, not measured). Do not run the key command on a slave: the key comes from the master, and the command refuses.
+   - *With the script* (a master started from one compose file): `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.5.0 --accept-client-reissue`. It takes the backup (the PKI, ccd and audit directories its compose file mounts, not the state directory: copy that yourself, see the README), builds, creates the server key, and starts `openvpn` and then `ovpn-admin`. Without the flag it stops before it changes anything and tells you what step 1 told you.
+   - *By hand* (a master the script refuses: it runs the sync proxy, or it was started from more than one compose file): follow the [by-hand upgrade of a multi-file master](#by-hand-upgrade-of-a-multi-file-master). It gives the backup (part A, before step 3), the build, the key init, the recreation of every service that takes part, and the checks, each with your own project name, your own `-f` files in their order and your own environment. **Nobody has run it end to end yet.** The key init is part C. **If you skip it, the new `openvpn` container does not start, and its log tells you to run it.**
 
-   The key is `easyrsa_master/pki/tls-crypt-v2-server.key`. Every tunnel drops at the restart.
+   The key is `pki/tls-crypt-v2-server.key` in the PKI directory that your stack mounts at `/etc/openvpn/easyrsa`: `easyrsa_master` in the shipped compose files, but an overlay can mount another directory there. Every tunnel drops at the restart.
 
-   **The key has a file beside it: `tls-crypt-v2-server.key.sha256`, its sha256, written when the key is made.** Every start of the `openvpn` container reads the whole key and compares it with that file, on the master and on every slave. On the master it stops, and the log names the reason, and a slave keeps waiting with its VPN port closed, when the key is cut short, has a line missing, has text after the last line, has one character changed, is a symbolic link, or has no `.sha256` file. A key with one character changed is the case that matters: the server would load it without a word, as a different key, and every new config would be refused while the self-test said PASS. If the key is the good one and only the `.sha256` file is missing (a key made by hand, or restored without it), record it once and start again: `docker compose -p openvpn-master run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'`. The start never records it for you: a damaged key would then vouch for itself. A key that was already damaged before the `.sha256` file was written is not caught by this.
-7. **Check it.** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest` shows 16 checks. `handshake_wrap` must say PASS. (`control_channel` is an older check with a similar name: it shows the TLS version, not this.) If it says `there is no record handshake-wrap`, the `openvpn` container was not recreated from the new image: rebuild and start it. If it says WARN for `a caller with no release marker`, a slave is still on the old version, or a script of yours fetches the sync archive: step 9.
+   **The key has a file beside it: `tls-crypt-v2-server.key.sha256`, its sha256, written when the key is made.** Every start of the `openvpn` container reads the whole key and compares it with that file, on the master and on every slave. On the master it stops, and the log names the reason, and a slave keeps waiting with its VPN port closed, when the key is cut short, has a line missing, has text after the last line, has one character changed, is a symbolic link, or has no `.sha256` file. A key with one character changed is the case that matters: the server would load it without a word, as a different key, and every new config would be refused while the self-test said PASS. If the key is the good one and only the `.sha256` file is missing (a key made by hand, or restored without it), record it once and start again: `docker compose -p openvpn-master run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'` (with your own project name and all your `-f` files, if they differ from this: part F of the by-hand procedure). The start never records it for you: a damaged key would then vouch for itself. A key that was already damaged before the `.sha256` file was written is not caught by this.
+7. **Check it.** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest` shows 16 checks. (Use your own project name and your `-f` files here if they differ: on the by-hand route, `"${DC[@]}"` instead of `docker compose -p openvpn-master`.) `handshake_wrap` must say PASS. (`control_channel` is an older check with a similar name: it shows the TLS version, not this.) If it says `there is no record handshake-wrap`, the `openvpn` container was not recreated from the new image: rebuild and start it. If it says WARN for `a caller with no release marker`, a slave is still on the old version, or a script of yours fetches the sync archive: step 9.
 8. **Download a new config for every user** in the panel ("Download config", one user at a time) and send each to its user. Two downloads for one user give two different files; both work.
-9. **Check every slave.** After the master's first start on v0.5.0 each slave fetches the key with its next sync (at most 10 minutes with the default setting) and opens its VPN port by itself. Run the slave's self-test with the flags that the slave's compose file gives its panel (the self-test is a new process in the container and does not get the flags of the compose command, so without them it does not read the slave's role and paths): `docker compose -p openvpn-slave -f docker-compose-slave.yaml exec ovpn-admin /app/ovpn-admin --selftest --role=slave --easyrsa.path=/mnt/easyrsa --ccd.path=/mnt/ccd`. `handshake_wrap` must say PASS. **If you upgraded the master before a slave:** that slave still takes the old configs and refuses the new ones, and it keeps the new key in a file that is readable beyond root. The master's self-test says WARN and names the address it saw; a day after the upgrade it says FAIL. Upgrade that slave now. If the address is not a slave but a script of your own that holds the sync token (a backup job), let it send the header `X-OVPN-Release` with a short word, for example `backup`: the warning is gone within the hour.
+9. **Check every slave.** After the master's first start on v0.5.0 each slave fetches the key with its next sync (at most 10 minutes with the default setting) and opens its VPN port by itself. Run the slave's self-test with the flags that the slave's compose file gives its panel (the self-test is a new process in the container and does not get the flags of the compose command, so without them it does not read the slave's role and paths): `docker compose -p openvpn-slave -f docker-compose-slave.yaml exec ovpn-admin /app/ovpn-admin --selftest --role=slave --easyrsa.path=/mnt/easyrsa --ccd.path=/mnt/ccd`. Use each slave's **own** project name, compose files and flags in that command: the ones shown are the shipped defaults, and the master's project name or overlay list is never right for a slave. `handshake_wrap` must say PASS. **If you upgraded the master before a slave:** that slave still takes the old configs and refuses the new ones, and it keeps the new key in a file that is readable beyond root. The master's self-test says WARN and names the address it saw; a day after the upgrade it says FAIL. Upgrade that slave now. If the address is not a slave but a script of your own that holds the sync token (a backup job), let it send the header `X-OVPN-Release` with a short word, for example `backup`: the warning is gone within the hour.
 10. **Look for users you missed.** Each attempt with an old config writes `TLS Error: could not determine wrapping from <address>` to the OpenVPN log. The server knows the address, not the user. The admin audit trail lists every config you downloaded, with the user and the time.
-11. **Keep the server key in your backups from now on, with the `.sha256` file beside it.** Both are in `easyrsa_master`, which the backup already covers. If the key is lost or replaced, every config stops working again.
+11. **Keep the server key in your backups from now on, with the `.sha256` file beside it.** Both are in the PKI directory (`easyrsa_master` in the shipped compose files; an overlay can mount another one there). Your backups must list that directory: check it against the mounts of the running `openvpn` container (part A of the by-hand procedure shows how). The backup taken before this upgrade does not hold the key, because the key did not exist yet. If the key is lost or replaced, every config stops working again.
 12. **Post-quantum.** Nothing to do. A client with OpenSSL 3.5 or newer already negotiated the hybrid key agreement `X25519MLKEM768` with a v0.4.4 server and still does; an older client falls back to a classical one and still connects. v0.5.0 does not add this and does not enforce it.
-13. **Rollback.** Check out `v0.4.4`, rebuild both images, start `openvpn` and then `ovpn-admin`, on the master and on every slave. **Do not restore the data backup and do not delete `tls-crypt-v2-server.key`.** If `scripts/upgrade.sh` failed after it made the key, its own rollback text says the same. After a rollback the old configs work again, for every user who kept theirs. **A rollback cannot restore a user who has only a new config**, including every user created on v0.5.0: download a v0.4.4 config for them. If you do restore the backup and upgrade again later, you create a new server key and every v0.5.0 config already handed out stops working: you would re-issue a second time. The same holds if the key file is ever lost: the server then refuses to start, and the only way on is a new key and a new file for every user. When you are sure you will not roll back, delete `pki/ta.key` on the master and on every slave: nothing in v0.5.0 reads it, and from day 30 the master's self-test reminds you.
+13. **Rollback.** Check out `v0.4.4`, rebuild both images, start `openvpn` and then `ovpn-admin`, on the master and on every slave. On a master started from more than one compose file, or running the sync proxy, use the rollback of part F of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master): recreate `openvpn`, `ovpn-admin` and `sync-proxy` together, with the same ordered `-f` list. **Do not restore the data backup and do not delete `tls-crypt-v2-server.key`.** If `scripts/upgrade.sh` failed after it made the key, its own rollback text says the same. After a rollback the old configs work again, for every user who kept theirs. **A rollback cannot restore a user who has only a new config**, including every user created on v0.5.0: download a v0.4.4 config for them. If you do restore the backup and upgrade again later, you create a new server key and every v0.5.0 config already handed out stops working: you would re-issue a second time. The same holds if the key file is ever lost: the server then refuses to start, and the only way on is a new key and a new file for every user. When you are sure you will not roll back, delete `pki/ta.key` on the master and on every slave: the server does not use it for the handshake and no config carries it (the sync archive still copies it, and the self-test only checks that it is there), and from day 30 the master's self-test reminds you.
 14. **`--storage.backend=kubernetes.secrets`** (experimental, unsupported): config downloads fail on v0.5.0. Stay on v0.4.4.
 
 Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older than 2.6; what any app other than the Linux `openvpn` client shows a user whose old config is refused.
+
+### By-hand upgrade of a multi-file master
+
+**Who this is for.** A master that `scripts/upgrade.sh` refuses: it runs the sync proxy, or its stack was started from more than one compose file (a base file plus an overlay, such as `docker-compose.sync-proxy.yaml` or an overlay of your own that moves the PKI). It is the by-hand route of step 6. A slave is upgraded by hand too, with the first bullet of step 6; if a slave was started from several files, give it the same care, with its own project name and its own files.
+
+**What has been run, and what has not.** The script's refusal of these stacks has been run against real Docker (QA, no upgrade was performed). The init command of part C was run on a live one-file stack for this release (the release note's `[LS]` and `[Q2]` rows). **Nobody has run this procedure, in this order, on a real multi-file stack.** The archive and file-list comparison of part A (steps 4 and 5) was run on a throwaway directory tree without Docker, once with every source listed (no difference) and once with the state directory left out (the comparison caught it); the Docker commands around it were not run. It is written from the code and from the shipped compose files, so that each command carries the context it needs. It does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning. Commands marked *reasoned* below have not been run anywhere.
+
+**One context for every command.** Everything below runs from the project directory, in one shell, as one user, with one project name, one ordered `-f` list and one environment. Compose merges the files in the order you give them, so the order matters, and a command with the wrong list or the wrong project name reads a different set of mounts and services than your stack runs with. Set them once in part A, and use `"${DC[@]}"` for every Compose command after that. The variables the files need (`BASIC_USERNAME`, `BASIC_PASSWORD`, and for the proxy overlay `OVPN_SYNC_PROXY_CONF` and `OVPN_SYNC_TLS_DIR`, `OVPN_MASTER_TOKEN` when you serve slaves, and any others your files list) must be the ones the running stack has: put them in `.env` in the project directory, or export them in this shell. `sudo` drops exported variables, so if you use it for Docker, use `.env` or `sudo -E`.
+
+#### A. Capture and back up, before anything changes
+
+Do part A **before step 3** (the checkout) and before you edit any file. The checkout and your edits change the files that describe your stack; what you capture here is the description of the stack that is running.
+
+1. **Read how the stack was really started**, from its containers, not from memory:
+
+   ```bash
+   docker ps -a --format '{{.Label "com.docker.compose.project"}}' | sort -u
+   P=openvpn-master        # your project name, from the list above
+   for c in $(docker ps -aq --filter "label=com.docker.compose.project=$P"); do
+     docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}  dir={{index .Config.Labels "com.docker.compose.project.working_dir"}}  files={{index .Config.Labels "com.docker.compose.project.config_files"}}' "$c"
+   done
+   ```
+
+   Every line shows the same `dir=` and the same `files=`. `files=` is the ordered list of `-f` files, comma separated, as absolute paths. Go to `dir=`, and set the context (put your own files, in this order):
+
+   ```bash
+   cd /the/dir/shown
+   DC=(docker compose -p "$P" -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
+   ```
+
+   **Failure:** the lines disagree, or no container shows a `files=` value. Then the stack was not started by one command, or not by Compose, and this procedure cannot know what you run. Stop, and settle which files and which project are current before you go on. (A compose file whose own name contains a comma is split by this label: read the names yourself.)
+2. **Capture the files, the environment and the rendered config** in a directory that is owner-only and outside the checkout (`git checkout` must not touch it). The rendered config and the environment file hold your passwords and tokens in clear: protect them like the CA key.
+
+   ```bash
+   CTX=$HOME/ovpn-upgrade-context-$(date -u +%Y%m%dT%H%M%SZ)
+   install -d -m 700 "$CTX"
+   cp -p docker-compose.yaml docker-compose.sync-proxy.yaml "$CTX"/   # every file of your -f list; also your own openvpn.conf and client template, if you mount or use them
+   [ ! -f .env ] || cp -p .env "$CTX"/dotenv
+   env | grep -E '^(COMPOSE_|OVPN_|BASIC_|ALPINE_)' > "$CTX/shell-env.txt"
+   "${DC[@]}" config > "$CTX/config.rendered.yaml"
+   git describe --tags --always > "$CTX/version.txt"
+   chmod 600 "$CTX"/*
+   ```
+
+   **Failure:** `config` stops on a missing required variable. Then your environment is not the stack's environment; fix that first. Nothing after this is safe with a different environment.
+3. **List the mounts the running containers actually have.** This is the list that defines the backup, not the compose files and not a fixed set of directories:
+
+   ```bash
+   for c in $(docker ps -aq --filter "label=com.docker.compose.project=$P"); do
+     docker inspect --format '== {{index .Config.Labels "com.docker.compose.service"}}{{"\n"}}{{range .Mounts}}{{.Type}} {{.Source}} -> {{.Destination}} {{if .RW}}rw{{else}}ro{{end}}{{"\n"}}{{end}}' "$c"
+   done | tee "$CTX/live-mounts.txt"
+   ```
+
+   In the stock stack this shows `./easyrsa_master`, `./ccd_master`, `./audit_master` and `./state_master` as absolute paths, on `openvpn` and on `ovpn-admin`. An overlay can show others. Your own overlay may replace the PKI bind on both services with, say, `./alternate-pki`, and the shipped `docker-compose.sync-proxy.yaml` adds two bind sources that are normally **outside the checkout**: your copy of the nginx configuration (`OVPN_SYNC_PROXY_CONF`, a file) and the TLS directory (`OVPN_SYNC_TLS_DIR`, with the private key). Compare the list with `config.rendered.yaml`. **If a file was edited after the stack was started, the two differ**: the live mounts are what you back up, and the difference is something to understand before part D, because part D recreates the stack from the files, not from today's containers. A `volume` line is a named volume, not a directory: this procedure does not copy it, and if it holds your data it needs a copy of its own.
+
+   Write one absolute path per line, once each, into `$CTX/backup-sources.txt`: every `bind` source that holds the PKI, the ccd files, the audit directory and the state directory, and every bind source that only an overlay adds (the nginx file and the TLS directory above) and that you could not recreate from the checkout. Leave out system paths you did not put there (for example `/etc/localtime`, a Docker socket). Start from this, and edit it (a path with a space in it is not handled by these commands):
+
+   ```bash
+   grep -h '^bind ' "$CTX/live-mounts.txt" | cut -d' ' -f2 | sort -u > "$CTX/backup-sources.txt"
+   cat "$CTX/backup-sources.txt"
+   ```
+
+   Then name the four that must be there, by what they are mounted as in the `openvpn` container:
+
+   ```bash
+   OV=$(docker ps -q --filter "label=com.docker.compose.project=$P" --filter "label=com.docker.compose.service=openvpn")
+   src() { docker inspect --format "{{range .Mounts}}{{if eq .Destination \"$1\"}}{{.Source}}{{end}}{{end}}" "$OV"; }
+   PKI=$(src /etc/openvpn/easyrsa); CCD=$(src /etc/openvpn/ccd); AUDIT=$(src /etc/openvpn/audit); STATE=$(src /var/lib/ovpn-admin)
+   echo "PKI=$PKI CCD=$CCD AUDIT=$AUDIT STATE=$STATE"
+   for d in "$PKI" "$CCD" "$AUDIT" "$STATE"; do grep -Fxq "$d" "$CTX/backup-sources.txt" && echo "listed   $d" || echo "MISSING  $d"; done
+   ```
+
+   **Failure:** a value is empty, or a line says `MISSING`. Fix `backup-sources.txt` until all four are listed. The `PKI` path is also where the server key will be (part C). `scripts/upgrade.sh --backup-only` is not a way round this: on a stack of several files the script refuses in its preflight (`scripts/upgrade.sh:415` at `761db61`), and it calls `backup()` only later (`:860`), so it takes no backup, and its own backup would leave out `state_master` as well.
+4. **Take the archive, owner-only.** It holds the CA private key.
+
+   ```bash
+   install -d -m 700 backups
+   ARCHIVE="$PWD/backups/pre-v0.5.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+   sed 's#^/##' "$CTX/backup-sources.txt" > "$CTX/backup-sources.rel"
+   (umask 077; sudo tar -czpf "$ARCHIVE" -C / -T "$CTX/backup-sources.rel"); echo "tar exit status: $?"
+   sudo chmod 600 "$ARCHIVE"; sudo stat -c '%a %U %n' "$ARCHIVE"
+   ```
+
+   **Failure:** a `tar` exit status other than 0, or a mode other than `600`. A `Permission denied` is the usual cause: the data of a running stack is owned by root. Remove the partial archive of this run and take it again.
+5. **Check the archive against the live files. A backup that has not been checked is not a backup.** Compare the file lists, and look for the files that make the PKI worth restoring:
+
+   ```bash
+   sudo xargs -a "$CTX/backup-sources.txt" -d '\n' -I{} find {} \( -type f -o -type l \) | sed 's#^/##' | sort > "$CTX/live.list"
+   sudo tar -tzf "$ARCHIVE" | grep -v '/$' | sort > "$CTX/archive.list"
+   diff "$CTX/live.list" "$CTX/archive.list" && echo "the archive lists every live file"
+   for p in pki/private/ca.key pki/ca.crt pki/issued/server.crt pki/index.txt; do
+     grep -Fxq "${PKI#/}/$p" "$CTX/archive.list" && echo "ok       $p" || echo "MISSING  $p"
+   done
+   for d in "$PKI" "$CCD" "$AUDIT" "$STATE"; do
+     echo "$d  on disk: $(sudo find "$d" \( -type f -o -type l \) | wc -l)  in archive: $(grep -c "^${d#/}/" "$CTX/archive.list")"
+   done
+   ```
+
+   What you should see: no `diff` output, four `ok` lines, and equal counts on every line. **What a failure means:** a line starting `<` in the `diff` is a live file that is not in the archive, so it is not backed up; a line starting `>` is in the archive and gone from disk. On a running stack a file in the state directory can appear or go between the two commands: take the archive again once and compare again; any difference under the PKI directory you must be able to explain. A `MISSING` PKI file, or a count that is lower in the archive, means the backup does not hold your PKI: do not go on. Copy the checked archive off this host. Keep `$CTX` until the rollback window is over.
+
+Now do steps 1 to 5 above, in that order: tell your users, note your version, update the checkout, and edit your own `openvpn.conf` and client template if you have them. Then upgrade every slave first (step 6, first bullet). Then come back here for part B.
+
+#### B. Build both images, and compare the stack with what you captured
+
+```bash
+"${DC[@]}" build --pull openvpn ovpn-admin
+diff "$CTX/config.rendered.yaml" <("${DC[@]}" config) && echo "the stack is described exactly as before the checkout"
+```
+
+On a host with an old libseccomp, add `--build-arg ALPINE_VERSION=3.23` to the build, and never add `--build` to a later `up` (README, Configuration). The images must be built **before part C**: `setup/tls-crypt-v2-init.sh` is inside the built `openvpn` image, so the command in part C works only after this build.
+
+**Failure:** the build fails. Stop. **A difference in the `diff`** means the checkout or your environment changed the stack: the files, a mount or a setting. Read every difference; the `diff` prints the values that differ, secrets included, so do not paste it anywhere. For a stack on the shipped files expect none: between v0.4.4 and this release the two master compose files do not change (`git diff --stat eb86d0a b459ded -- 'docker-compose*.yaml'` names only `docker-compose-slave.yaml`, one comment; `eb86d0a` is the v0.4.4 commit). A difference you did not intend is a reason to stop and fix it here, not after the restart.
+
+#### C. Create the server key, once, with the real mount
+
+```bash
+"${DC[@]}" run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
+echo "exit status: $?"
+```
+
+This carries your project name, all your files in their order, and your environment, so the container mounts your PKI, not the base file's. Old client configs still work until part D restarts the `openvpn` container. There are three real outcomes:
+
+1. **No v2 key yet, and `pki/issued/server.crt` exists** (the usual upgrade): it creates `pki/tls-crypt-v2-server.key` and its digest `tls-crypt-v2-server.key.sha256`, prints `tls-crypt-v2 server key created: ...`, and exits 0.
+2. **A good key is already there** (an earlier run of this part, or a key made by hand with its digest): it changes nothing, prints `the tls-crypt-v2 server key is there and valid (...): nothing was changed.`, and exits 0. It does **not** print the creation line. That is a success, not a sign that nothing worked.
+3. **Anything else:** one `ERROR:` line and exit status 1, with nothing changed (a failed creation leaves no key behind). **Stop here, before any start.** What each message means: `there is no PKI under ... yet` says the command's mount is not your PKI, so your `-f` list, project name or directory is wrong; a key that is not valid is never replaced, and you restore the key and its `.sha256` from your backup (move a key away by hand only if it is lost for good, because a new key is a second re-issue); `this is a slave` says you are on the wrong host. A Docker message that the entrypoint is not found says the image is not the new one: repeat part B.
+
+Check the outcome on the host, independent of what the command printed:
+
+```bash
+sudo ls -l "$PKI/pki/tls-crypt-v2-server.key" "$PKI/pki/tls-crypt-v2-server.key.sha256"
+```
+
+Expect the key at mode `-rw-------` and the digest at `-rw-r--r--`, both owned by root. **Failure:** the files are not there, or they are in another directory than `$PKI`: the command used a different mount than your stack. Stop. Do not run it again with another list until you know which mount it used.
+
+#### D. Recreate every participating service, in one command
+
+First list the services that share the namespace of `openvpn`:
+
+```bash
+"${DC[@]}" config --services
+"${DC[@]}" config | grep -n 'network_mode'
+```
+
+The shipped `ovpn-admin` has `network_mode: service:openvpn` (in `docker-compose.yaml`), and so does `sync-proxy` in `docker-compose.sync-proxy.yaml`. Name `openvpn`, `ovpn-admin`, and every other service of yours that shows `network_mode: service:openvpn`. Then:
+
+```bash
+"${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
+```
+
+Leave out `sync-proxy` if your stack has none. Why every service, and why forced: a plain `start` keeps the old container and the old image, so nothing would be upgraded. And the panel and the proxy run in the network namespace of `openvpn`: a new `openvpn` container gets a new namespace, and a panel or proxy left running keeps the old one, which has only `lo`. Recreating `openvpn` alone strands them, and the panel's self-test still says PASS (README, Known limits). **Every tunnel drops here**, and every client config made before v0.5.0 is refused from now on. The stock stack has no `depends_on`, and `./start.sh` also starts everything with one `up -d`; part E shows whether the panel got there.
+
+**Failure:** the command exits non-zero, or a container is missing from `"${DC[@]}" ps`. Read `"${DC[@]}" logs --tail 40 openvpn`: with no usable key the container stops and says why; fix the cause and run this command again, with the same three or four names.
+
+#### E. Check the result
+
+Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gives its own waits (180 s), and run every check.
+
+1. **Every service is up, and in the namespace of the new `openvpn`:**
+
+   ```bash
+   "${DC[@]}" ps
+   echo "openvpn container: $("${DC[@]}" ps -q openvpn)"
+   for s in ovpn-admin sync-proxy; do echo "$s: $(docker inspect --format '{{.HostConfig.NetworkMode}}' "$("${DC[@]}" ps -q $s)")"; done
+   ```
+
+   Each service line should read `container:` followed by the id of the new `openvpn` container (*reasoned*: this is how Compose records `network_mode: service:`). **A different id means that service sits in a dead namespace**: run part D again. An error from `docker inspect` means that service is not running. Drop the `sync-proxy` name if you have none.
+2. **The management interface answers** (the probe the script uses):
+
+   ```bash
+   "${DC[@]}" exec -T openvpn sh -c "(printf 'version\n'; sleep 1; printf 'quit\n') | nc -w 2 127.0.0.1 8989" | grep 'OpenVPN Version'
+   ```
+
+   **Failure** (no line): OpenVPN did not finish its start. The panel cannot work and no client can connect. Read `"${DC[@]}" logs --tail 40 openvpn`; the start gate names a damaged key, a missing digest or a bad `openvpn.conf` line.
+3. **The panel answers on the published port:** `curl -fsS http://127.0.0.1:8080/ping` prints `pong`. **Failure:** the panel is not up, or it is in a dead namespace (*reasoned*: the published port belongs to the new `openvpn` container, so a stranded panel does not answer). Check 1 tells which. If only the panel is unhealthy and check 1 passes, recreating the panel alone is safe: `"${DC[@]}" up -d --force-recreate ovpn-admin`. Recreating `openvpn` alone never is.
+4. **`handshake_wrap`** (step 7): `"${DC[@]}" exec ovpn-admin /app/ovpn-admin --selftest | grep '^handshake_wrap'` must say PASS. It reads the record the `openvpn` container wrote and the key's digest: it is not a connection to the VPN port. **Failure:** `there is no record handshake-wrap` means the `openvpn` container was not recreated from the new image, or did not pass its start check; a FAIL that names the key means the key, the record or the digest disagree. Run it with `exec`: without the container's environment it says there is no record (L2 in the release note).
+5. **Only when the sync proxy runs: the proxy serves the slaves.** *Reasoned, not run.* After a slave's next sync (at most 10 minutes with the default setting) read `"${DC[@]}" logs --since 15m sync-proxy`. The stock nginx image writes its access log to the container log; if your copy of the configuration sends it elsewhere, read it there. Expect a line for `/api/data/certs/download` with status 200 for each slave. **A 502** means the proxy cannot reach the panel at `127.0.0.1:8080` in its namespace: check 1 or 3. **A 403** means the slave's address is not in the `allow` list of your nginx configuration. **No line at all** after a full sync period means the slave does not reach the proxy, or has not synced yet. Then run step 9 on each slave: its `handshake_wrap` PASS is the end-to-end proof that the key arrived.
+
+#### F. The same context for the commands after the upgrade
+
+- **The digest file.** If the key is the good one and only the `.sha256` file is missing (a key made by hand, or restored without it), record it with the same context: `"${DC[@]}" run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'`. Then run part D again. It does not record a digest for a damaged key; see step 6, the paragraph after the by-hand bullet.
+- **The self-test (step 7)** on the master: `"${DC[@]}" exec ovpn-admin /app/ovpn-admin --selftest`.
+- **Each slave (step 9)** uses **its own** project name and **its own** compose files, never `"${DC[@]}"` of the master and never the master's overlay list: `docker compose -p SLAVE_PROJECT -f SLAVE_FILE [-f SLAVE_OVERLAY ...] exec ovpn-admin /app/ovpn-admin --selftest --role=slave --easyrsa.path=... --ccd.path=...`, with the flags that the slave's own compose file gives its panel.
+- **Rollback.** Do not restore the data backup and do not delete `tls-crypt-v2-server.key` (step 13). Check out the version in `$CTX/version.txt`, then rebuild and recreate with the same context, naming the same services:
+
+  ```bash
+  git checkout "$(cat "$CTX/version.txt")"
+  "${DC[@]}" build --pull openvpn ovpn-admin
+  "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
+  ```
+
+  Then put back the copies of your own `openvpn.conf` and client template that you made in part A, because the old server needs its `tls-auth` lines back, and run part E, check 1 to 3. `diff "$CTX/config.rendered.yaml" <("${DC[@]}" config)` shows no difference when the stack is described as it was before the upgrade. Restore the archive of part A only if the data itself is damaged: stop the stack with `"${DC[@]}" stop`, move the damaged sources of `$CTX/backup-sources.txt` aside, and run `sudo tar -xzpf "$ARCHIVE" -C /`. That archive was taken before the key existed. It has no `tls-crypt-v2-server.key`, so the next upgrade makes a new key and every config handed out since is refused: a second re-issue.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
@@ -310,7 +500,7 @@ What changed for you:
    ```
    `install -d -m 700` creates `backups/` or tightens it to 700, and it fails if it cannot (for example a root-owned `backups/` that you do not own). It is the first link of the chain, so a directory that is not owner-only ends the block with no checksum. The two `grep -Fqx` checks match the whole line as a fixed string, so `caXkey` is not taken for `ca.key`. `tar --mode` sets the modes of the files inside the archive, not the archive itself, so the `chmod 600` stays in the chain. If a line fails, the rest does not run, you get no checksum, and the listing file stays in the temp directory (it holds names only). A `tar` error names the path it could not read, and `Permission denied` is the usual cause. Fix it, remove the partial archive from this run, and run the block again. The archive holds the CA private key (`easyrsa_master/pki/private/ca.key`) and must stay owner-only: `backups/` at mode 700, the archive at mode 600, root-owned.
 
-   `scripts/upgrade.sh` backs up the same three directories and **not** `state_master/`. Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
+   `scripts/upgrade.sh` backs up the directories its compose file mounts for the PKI, ccd and audit (the same three here) and **not** `state_master/`. These are the three stock directories: a stack whose compose files mount others needs its list from the mounts of the running containers, see part A of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master). Once you use `session-totp`, `state_master/admin-totp.json` holds the second factor in clear. Back it up separately and protect it like the CA key.
 5. **Rebuild both images and restart them in order.** `openvpn` changes (the five fixes) and `ovpn-admin` changes (the login, the fixes):
    ```bash
    docker compose -p openvpn-master build --pull ovpn-admin openvpn
