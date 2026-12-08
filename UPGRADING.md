@@ -75,7 +75,9 @@ Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older tha
 
 **Who this is for.** A master that `scripts/upgrade.sh` refuses: it runs the sync proxy, or its stack was started from more than one compose file (a base file plus an overlay, such as `docker-compose.sync-proxy.yaml` or an overlay of your own that moves the PKI). It is the by-hand route of step 6. A slave is upgraded by hand too, with the first bullet of step 6; if a slave was started from several files, give it the same care, with its own project name and its own files.
 
-**What has been run, and what has not.** The script's refusal of these stacks has been run against real Docker (QA, no upgrade was performed). The init command of part C was run on a live one-file stack for this release (the release note's `[LS]` and `[Q2]` rows). **Nobody has run this procedure, in this order, on a real multi-file stack.** The archive and file-list comparison of part A (steps 4 and 5) was run on a throwaway directory tree without Docker, once with every source listed (no difference) and once with the state directory left out (the comparison caught it); the Docker commands around it were not run. It is written from the code and from the shipped compose files, so that each command carries the context it needs. It does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning. Commands marked *reasoned* below have not been run anywhere.
+**What has been run, and what has not.** The script's refusal of these stacks has been run against real Docker (QA, no upgrade was performed). The init **script** of part C, `tls-crypt-v2-init.sh`, was run on a live one-file stack for this release (the release note's `[LS]` and `[Q2]` rows), as a plain `docker run --init` with the container's environment, not through Compose. **The `docker compose run` form that part C gives has not been run anywhere.** It is the part that has to pick the right mount from your project, your files and your environment, and nobody has seen it do that. **Nobody has run this procedure, in this order, on a real multi-file stack.** It is written from the code and from the shipped compose files, so that each command carries the context it needs. It does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning.
+
+**Every Docker command in this section is reasoned and has not been run, with these exceptions.** The archive and file-list comparison of part A (steps 4 and 5) was run on a throwaway directory tree without Docker, once with every source listed (no difference) and once with the state directory left out (the comparison caught it); the Docker commands around it were not run. Two commands in part E are not new: the management probe of E2 is the one `scripts/upgrade.sh` itself sends (line 774 at `761db61`), and the self-test of E4 was run by QA against a panel container set up as Compose sets it up (`[Q2]`, `handshake_wrap PASS`). Neither has been run through `"${DC[@]}"` on a multi-file stack. The *reasoned* marks further down only repeat this for single statements: a command without a mark is not proven by that.
 
 **One context for every command.** Everything below runs from the project directory, in one shell, as one user, with one project name, one ordered `-f` list and one environment. Compose merges the files in the order you give them, so the order matters, and a command with the wrong list or the wrong project name reads a different set of mounts and services than your stack runs with. Set them once in part A, and use `"${DC[@]}"` for every Compose command after that. The variables the files need (`BASIC_USERNAME`, `BASIC_PASSWORD`, and for the proxy overlay `OVPN_SYNC_PROXY_CONF` and `OVPN_SYNC_TLS_DIR`, `OVPN_MASTER_TOKEN` when you serve slaves, and any others your files list) must be the ones the running stack has: put them in `.env` in the project directory, or export them in this shell. `sudo` drops exported variables, so if you use it for Docker, use `.env` or `sudo -E`.
 
@@ -252,15 +254,38 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
 - **The digest file.** If the key is the good one and only the `.sha256` file is missing (a key made by hand, or restored without it), record it with the same context: `"${DC[@]}" run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'`. Then run part D again. It does not record a digest for a damaged key; see step 6, the paragraph after the by-hand bullet.
 - **The self-test (step 7)** on the master: `"${DC[@]}" exec ovpn-admin /app/ovpn-admin --selftest`.
 - **Each slave (step 9)** uses **its own** project name and **its own** compose files, never `"${DC[@]}"` of the master and never the master's overlay list: `docker compose -p SLAVE_PROJECT -f SLAVE_FILE [-f SLAVE_OVERLAY ...] exec ovpn-admin /app/ovpn-admin --selftest --role=slave --easyrsa.path=... --ccd.path=...`, with the flags that the slave's own compose file gives its panel.
-- **Rollback.** Do not restore the data backup and do not delete `tls-crypt-v2-server.key` (step 13). Check out the version in `$CTX/version.txt`, then rebuild and recreate with the same context, naming the same services:
+- **Rollback.** Do not restore the data backup and do not delete `tls-crypt-v2-server.key` (step 13). **Put your own files back before you build and recreate, never after.** The old `openvpn` container does not inspect the config it is given: it starts and reads whatever `openvpn.conf` is there, and a v0.5.0 one still has its `tls-crypt-v2` line, so the server keeps the new wrap and refuses every old client config. The old panel cannot render a v0.5.0 client template either (`{{ .TLSCryptV2 }}` is not a field it has). Part E, checks 1 to 3, pass in that state: a rollback with the files put back late, or never followed by a recreate, looks green and is not. Do not reorder these steps. Check out the version in `$CTX/version.txt`, put back the copies you made in part A, and compare the stack with what you captured:
 
   ```bash
   git checkout "$(cat "$CTX/version.txt")"
+  cp -p "$CTX/NAME-OF-YOUR-OPENVPN-CONF" /the/path/your/stack/mounts/it/from
+  cp -p "$CTX/NAME-OF-YOUR-CLIENT-TEMPLATE" /the/path/your/stack/mounts/it/from
+  diff "$CTX/config.rendered.yaml" <("${DC[@]}" config) && echo "the stack is described as before the upgrade"
+  ```
+
+  Use only the `cp` lines for files you have: the old server needs its `tls-auth` lines back, and the old panel needs a template with `<tls-auth>` in it. Put each file at the path your stack mounts it from (`$CTX/live-mounts.txt` lists the sources). A difference in the `diff` is something to understand before you go on, as in part B. Then rebuild and recreate with the same context, naming the same services:
+
+  ```bash
   "${DC[@]}" build --pull openvpn ovpn-admin
   "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
   ```
 
-  Then put back the copies of your own `openvpn.conf` and client template that you made in part A, because the old server needs its `tls-auth` lines back, and run part E, check 1 to 3. `diff "$CTX/config.rendered.yaml" <("${DC[@]}" config)` shows no difference when the stack is described as it was before the upgrade. Restore the archive of part A only if the data itself is damaged: stop the stack with `"${DC[@]}" stop`, move the damaged sources of `$CTX/backup-sources.txt` aside, and run `sudo tar -xzpf "$ARCHIVE" -C /`. That archive was taken before the key existed. It has no `tls-crypt-v2-server.key`, so the next upgrade makes a new key and every config handed out since is refused: a second re-issue.
+  Then prove that the old wrap is in force, and only then run part E, checks 1 to 3:
+
+  ```bash
+  "${DC[@]}" exec -T openvpn grep -nE '^(tls-auth|tls-crypt-v2|key-direction)' /etc/openvpn/openvpn.conf
+  sudo ls -l "$PKI/pki/ta.key"
+  ```
+
+  **Expect** a `tls-auth` line, a `key-direction 0` line and no `tls-crypt-v2` line, and `pki/ta.key` still there (the old server reads it; step 13 says when it may go). The `openvpn` container copies its config into place at every start, so this shows the config the container started with. **Failure:** a `tls-crypt-v2` line, or no `tls-auth` line: the files were not in place when the container started. Put them back and run the `up -d --force-recreate` again. Then download one config in the panel and open it: it must carry `<tls-auth>` and no `<tls-crypt-v2>`. A download that fails, or a file with `<tls-crypt-v2>`, means the panel still has the v0.5.0 template.
+
+  Restore the archive of part A only if the data itself is damaged, and then **only the damaged sources, never the whole archive**. Extracting everything puts the pre-upgrade copy of every tree back over the ones that were not damaged: for example `pki/index.txt` of an undamaged PKI goes back to the old version while the certificates issued since stay on disk, and the PKI contradicts itself. Stop the stack with `"${DC[@]}" stop`. Move each damaged source aside (`sudo mv SOURCE SOURCE.damaged`). Then extract only those members, named after `-C /` by their relative paths, which are the lines of `$CTX/backup-sources.rel` without the leading `/`:
+
+  ```bash
+  sudo tar -xzpf "$ARCHIVE" -C / home/you/openvpn/state_master [another/relative/path ...]
+  ```
+
+  A command with no path after `-C /` extracts every source: do not run it. `sudo tar -tzf "$ARCHIVE" | grep -F home/you/openvpn/state_master` shows that a path is a member of the archive (use your own path). That archive was taken before the key existed. It has no `tls-crypt-v2-server.key`, so the next upgrade makes a new key and every config handed out since is refused: a second re-issue.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
