@@ -1,0 +1,65 @@
+name: Test (Go suite)
+
+# Runs the Go test suite of the root package on every push to master and every pull request, so a master whose own
+# tests fail is seen before it is tagged. It needs no secret and no token: permissions are read-only.
+#
+# Runner facts the suite depends on (ubuntu-24.04 ships all of them; nothing is installed by this job):
+#   - Docker client and daemon: the upgrade guard tests create real, inert containers (alpine:3, pulled from Docker Hub)
+#     and delete them again. They SKIP without a docker CLI and FAIL with a CLI and no daemon.
+#   - bash, python3, sqlite3, openssl, flock, setsid, setpriv.
+# What the runner does NOT have: easy-rsa, and a root user (the job runs as the unprivileged runner user). Tests that need
+# easy-rsa skip on their own; tests that need root skip or fail on their own. Nothing is disabled or skipped by this file.
+# Read the SKIP lines of "go test -v" to see what did not run: a green job does not mean every test ran.
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
+# One run per ref: a new push cancels the older run of the same branch or pull request.
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test:
+    runs-on: ubuntu-24.04
+    # Measured on a 6 core host, cold caches, ubuntu 24.04 stand-in: 1138 s of tests plus about 130 s of module download and
+    # compile. The go test timeout below is 25 minutes, the job gets 30. A 4 core runner can be slower: watch the first runs.
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # The module and build caches are kept by the explicit cache step below.
+          cache: false
+
+      - name: Find the Go cache directories
+        id: gocache
+        run: |
+          echo "modcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "buildcache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.modcache }}
+            ${{ steps.gocache.outputs.buildcache }}
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+
+      - name: Go test
+        run: go test -count=1 -timeout 1500s ./

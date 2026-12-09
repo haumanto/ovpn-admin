@@ -286,6 +286,8 @@ GOARCH=arm64 ./build.sh                       # cross-compile
 go test -count=1 -timeout 55m ./...           # needs bash, sqlite3, python3 and flock installed; the root package alone took 32.4 minutes in QA's last full run
 ```
 
+CI: `.github/workflows/test.yaml` runs `go test -count=1 -timeout 1500s ./` on every push to master and every pull request (ubuntu-24.04, non-root, Docker present, no easy-rsa). Tests that need easy-rsa (the renewal tests) skip there on their own. One test needs root and fails without it (`TestHashCostReportT66_TheReportDirectoryByItself/another_owner`: its `t.Skip` runs on the parent's `t`, so without root it fails the parent instead of skipping). Read `go test -v` for the SKIP lines: a green run does not mean they ran.
+
 Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. Build `openvpn-user` from [third_party/openvpn-user](third_party/openvpn-user/README.md): upstream hashes at bcrypt cost 4 and has no cost-12 re-hash. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
 
 **Keeping the images patched.**
