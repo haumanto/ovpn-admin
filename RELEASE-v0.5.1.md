@@ -1,6 +1,6 @@
 # Release note: v0.5.1, one warning at start when an authority in `pki/ca.crt` has no CRL in `pki/crl.pem`
 
-**Status: draft, not tagged, nothing pushed.** The code is `6d03215` on `wt/v051note`. The check came in with `1849d85` and was reworked in `809a6d3` and `ec3d037`; `f2917b4` and `6d03215` change only comments in `setup/configure.sh` (the diff between `f2917b4` and `6d03215` has no non-comment line in that file). QA re-checked `ec3d037` and `f2917b4`. Nobody re-ran QA on `6d03215`. Tags in square brackets point at a source: the legend is the last section.
+**Status: released as `v0.5.1`.** Pushing the tag starts the image workflow (`.github/workflows/publish-tag.yaml`), which builds both images and pushes them to GHCR. The check came in with `1849d85` and was reworked in `809a6d3` and `ec3d037`; `f2917b4` and `6d03215` change only
 
 ## What this release does, and what it does not
 
