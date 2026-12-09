@@ -403,104 +403,160 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # exit status of this script (the refusal is the business of v0.6.0, not of this line). It runs here, after the master's gen-crl and
 # after the slave's refusal of a missing crl.pem above, so a slave has had its first sync and a master has made its CRL; a file that is
 # not there, or does not parse, is "cannot tell" and silent. A warning that is wrong on a healthy server is worse than none, so every
-# doubt is silence.
+# doubt is silence, with ONE exception: that the check itself ran out of time is said (below), because silence must keep meaning
+# "checked, nothing to report".
 # The test is the signature: "openssl crl -CAfile <one CA> -no-CApath -no-CAstore" looks up the issuer of the CRL by name in that one file
 # and verifies the CRL's signature with its key ("verify OK" / "verify failure" / "Error getting CRL issuer certificate"). A mere
-# comparison of names would miss a PKI that was made again under the same name, which is the realistic mismatch.
+# comparison of names would miss a PKI that was made again under the same name, which is the realistic mismatch. The names are used only
+# to decide which CRL to try FIRST for a CA (the one with the same issuer name); a CA is reported only after every CRL of the file was
+# tried against it, so a difference of spelling between two equal names (case, string type) can cost time but never causes a warning.
 # Which certificates of ca.crt are asked for a CRL: EVERY one that can issue client certificates, as far as the file tells (CA:TRUE, or a
 # version 1 self-signed certificate; and, if it has a key usage, one that includes Certificate Sign), each needs a CRL signed by its own
 # key, whether or not another certificate of the file was issued under it. A root above the issuing CA is asked too: it may sign clients
 # itself (OpenVPN looks up the CRL of the issuer of the client's certificate, measurement t_d40d6fd3 case B), and without its CRL the
 # revocation of the issuing certificate itself is not checked. No other certificate of the file is evidence for or against a CA (a
 # CA:FALSE leaf, a block that does not parse, or a certificate of the same name signed by another key change no verdict). A certificate
-# that is not a CA, or that does not parse, is not asked. More than 50 certificates in ca.crt is a bundle that is not this PKI: not checked.
-# Time: the WHOLE probe is bounded, not each openssl call: 5 seconds of wall-clock time for everything it does. The probe runs as a
-# background job in its own process group (set -m), a timer job kills that whole group when the 5 seconds are over (busybox "timeout"
-# kills only its direct child, so a stalled openssl behind a wrapper script, or any child of it, would stay and hold the descriptors
-# open), and a timeout is "cannot tell": silence, never a warning, never a failure. The probe prints its one line only as its last act.
+# that is not a CA, or that does not parse, is not asked. There is no limit on the number of certificates: the time limit is the limit.
+# Cost: ONE "openssl x509" per certificate (subject, issuer, fingerprint, basicConstraints and keyUsage in one call; a second one only for
+# a self-signed certificate without CA:, to read its version), ONE "openssl crl" per CRL (parse and issuer), and per CA that can issue ONE
+# "openssl crl -CAfile" when its CRL is there (every CRL of the file when it is not). About 1 call per certificate and 2 per CA, not 5 or 6
+# per certificate plus one per pair of certificate and CRL; the text is parsed with bash built-ins, without further processes.
+# Time: the WHOLE check is bounded, not each openssl call: crl_ca_match_limit seconds of wall-clock time for everything it does, its own
+# temporary directory (mktemp -d, rm -rf) included. The 30 seconds are measured, not chosen (t_a78dceb6, product image, busy loops inside
+# its container): the realistic bundle of three CAs (root, issuing CA, old CA) with the root's CRL missing took 1.7 s at most with 30 busy
+# loops (3.2 s with 60), a bundle of ten CAs 6.0 s at most with 30 (9.5 s with 60), fifty CAs 15 to 23 s; the limit is 5 times the worst ten-CA
+# time at 30 loops and 3 times the worst at 60, and 17 times the three-CA time. The check runs as a background job in its own
+# process group (set -m), a timer job kills that whole group when the limit is over (busybox "timeout" kills only its direct child, so a
+# stalled openssl behind a wrapper script, or any child of it, would stay and hold the descriptors open), and the group is killed AFTER
+# the job ended too, so a child that the job left behind does not outlive it. The job prints its one line only as its last act, after
+# its temporary directory is removed. A job that was killed, or that ended in any way but its own exit 0, did not finish: the check then
+# says so in ONE line of the same shape as the warning ("WARNING: the CRL/CA check did not finish within N seconds ..."), removes what it
+# left in the temporary directory (in the background, a second at most is waited for) and goes on. It never refuses on that either.
+# Limits, stated: (1) a child that calls setsid (or otherwise leaves the process group) escapes the group kill, one stray process per
+# run at most, and if it holds the descriptors of the script, a reader of the script's output waits for it; real openssl does neither.
+# (2) a process in uninterruptible sleep cannot be killed by anything. (3) a bundle that is too big for the limit, or a host that is too
+# slow for it, ends in the "did not finish" line, never in silence and never in a warning about a CA.
 # Secrets: only public files are read (ca.crt, crl.pem) and only a subject name is printed, never key material. Tracing is off around the
-# call anyway (the trace of the loop would drown the log), and the whole check runs with its stderr discarded; the one warning goes to
-# the real stderr over descriptor 9.
-crl_ca_match_probe() { # PKI TMPDIR: the check itself, a background job of crl_ca_match_check (its own subshell)
-  (
-    set +ex
-    pki="$1"
-    tmp="$2"
-    [ -s "${pki}/ca.crt" ] && [ -s "${pki}/crl.pem" ] || exit 0
-    command -v openssl >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 || exit 0
-    split_pem() { # FILE PREFIX BEGIN-REGEX END-REGEX: the PEM blocks of FILE as PREFIX1.pem, PREFIX2.pem, ...
-      awk -v d="${tmp}" -v p="$2" -v b="$3" -v e="$4" '!on && $0 ~ b { n++; f = d "/" p n ".pem"; on = 1 } on { print > f } on && $0 ~ e { close(f); on = 0 }' "$1"
-    }
-    split_pem "${pki}/ca.crt" ca '-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----' '-----END (TRUSTED |X509 )?CERTIFICATE-----' || exit 0
-    split_pem "${pki}/crl.pem" crl '-----BEGIN X509 CRL-----' '-----END X509 CRL-----' || exit 0
-    cfile=(); csubj=(); cfp=(); ccand=()
-    n=0
-    for f in "${tmp}"/ca[0-9]*.pem; do
-      [ -f "${f}" ] || continue
-      n=$((n + 1))
-      [ "${n}" -le 50 ] || exit 0
-      subj=$(openssl x509 -in "${f}" -noout -subject -nameopt RFC2253 2>/dev/null) || continue
-      iss=$(openssl x509 -in "${f}" -noout -issuer -nameopt RFC2253 2>/dev/null) || continue
-      fp=$(openssl x509 -in "${f}" -noout -fingerprint -sha256 2>/dev/null) || continue
-      subj=$(printf '%s' "${subj#subject=}" | tr -d '\000-\037\177')
-      iss=$(printf '%s' "${iss#issuer=}" | tr -d '\000-\037\177')
-      dup=0
-      for x in "${cfp[@]}"; do [ "${x}" = "${fp}" ] && dup=1; done
-      [ "${dup}" = 0 ] || continue
-      ext=$(openssl x509 -in "${f}" -noout -ext basicConstraints,keyUsage 2>/dev/null) || ext=""
-      txt=$(openssl x509 -in "${f}" -noout -text 2>/dev/null) || txt=""
+# call anyway (the trace of the loop would drown the log), and the whole check runs with its stderr discarded; the one line goes to the
+# real stderr over descriptor 9.
+{ set +x; } 2>/dev/null
+crl_ca_match_limit=30 # seconds for the whole check (tracing is off from here to the call, so that the assignment leaves no trace)
+crl_ca_match_split() { # FILE PREFIX BEGIN-REGEX END-REGEX TMPDIR: the PEM blocks of FILE as TMPDIR/PREFIX1.pem, PREFIX2.pem, ...
+  awk -v d="$5" -v p="$2" -v b="$3" -v e="$4" '!on && $0 ~ b { n++; f = d "/" p n ".pem"; on = 1 } on { print > f } on && $0 ~ e { close(f); on = 0 }' "$1"
+}
+crl_ca_match_scan() { # PKI TMPDIR: sets "missing" to the subjects of the CAs that have no CRL of their own key; the caller's job, never exits
+  local pki="$1" tmp="$2" f i j pass line out x ok unsure subj iss fp ext txt cand have_s have_i dup re
+  local cfile=() csubj=() cfp=() ccand=() crls=() crlname=()
+  re=$'(^|\n) *Version: 1 '
+  crl_ca_match_split "${pki}/ca.crt" ca '-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----' '-----END (TRUSTED |X509 )?CERTIFICATE-----' "${tmp}" || return 0
+  crl_ca_match_split "${pki}/crl.pem" crl '-----BEGIN X509 CRL-----' '-----END X509 CRL-----' "${tmp}" || return 0
+  for f in "${tmp}"/ca[0-9]*.pem; do
+    [ -f "${f}" ] || continue
+    if ! out=$(openssl x509 -in "${f}" -noout -nameopt RFC2253 -subject -issuer -fingerprint -sha256 -ext basicConstraints,keyUsage 2>/dev/null); then
+      # an extension that does not print: the certificate is still read, without its extensions, as before
+      out=$(openssl x509 -in "${f}" -noout -nameopt RFC2253 -subject -issuer -fingerprint -sha256 2>/dev/null) || continue
+    fi
+    subj=""; iss=""; fp=""; ext=""; have_s=0; have_i=0
+    while IFS= read -r line; do
+      case "${line}" in
+        subject=*) subj="${line#subject=}"; have_s=1 ;;
+        issuer=*) iss="${line#issuer=}"; have_i=1 ;;
+        *Fingerprint=*) fp="${line#*Fingerprint=}" ;;
+        *) ext+="${line}"$'\n' ;;
+      esac
+    done <<<"${out}"
+    [ "${have_s}" = 1 ] && [ "${have_i}" = 1 ] && [ -n "${fp}" ] || continue
+    subj="${subj//[[:cntrl:]]/}"
+    iss="${iss//[[:cntrl:]]/}"
+    dup=0
+    for x in "${cfp[@]}"; do [ "${x}" = "${fp}" ] && dup=1; done
+    [ "${dup}" = 0 ] || continue
+    cand=0
+    if [[ "${ext}" == *CA:TRUE* ]]; then
+      cand=1
+    elif [[ "${subj}" == "${iss}" && "${ext}" != *CA:* ]] && txt=$(openssl x509 -in "${f}" -noout -text 2>/dev/null) && [[ "${txt}" =~ ${re} ]]; then
+      cand=1 # a version 1 self-signed certificate has no extensions: it is a CA by being its own issuer
+    fi
+    if [ "${cand}" = 1 ] && [[ "${ext}" == *"Key Usage"* && "${ext}" != *"Certificate Sign"* ]]; then
       cand=0
-      if grep -q 'CA:TRUE' <<<"${ext}"; then
-        cand=1
-      elif [ "${subj}" = "${iss}" ] && grep -q '^ *Version: 1 ' <<<"${txt}"; then
-        cand=1
-      fi
-      if [ "${cand}" = 1 ] && grep -q 'Key Usage' <<<"${ext}" && ! grep -q 'Certificate Sign' <<<"${ext}"; then
-        cand=0
-      fi
-      cfile+=("${f}"); csubj+=("${subj}"); cfp+=("${fp}"); ccand+=("${cand}")
-    done
-    crls=()
-    for f in "${tmp}"/crl[0-9]*.pem; do
-      [ -f "${f}" ] || continue
-      openssl crl -in "${f}" -noout >/dev/null 2>&1 && crls+=("${f}")
-    done
-    [ "${#crls[@]}" -gt 0 ] || exit 0
-    missing=""
-    for i in "${!cfile[@]}"; do
-      [ "${ccand[$i]}" = 1 ] || continue
-      ok=0; unsure=0
-      for c in "${crls[@]}"; do
-        out=$(openssl crl -in "${c}" -noout -CAfile "${cfile[$i]}" -no-CApath -no-CAstore 2>&1) || true
+    fi
+    cfile+=("${f}"); csubj+=("${subj}"); cfp+=("${fp}"); ccand+=("${cand}")
+  done
+  for f in "${tmp}"/crl[0-9]*.pem; do
+    [ -f "${f}" ] || continue
+    out=$(openssl crl -in "${f}" -noout -nameopt RFC2253 -issuer 2>/dev/null) || continue
+    x="${out#issuer=}"
+    crls+=("${f}"); crlname+=("${x//[[:cntrl:]]/}")
+  done
+  [ "${#crls[@]}" -gt 0 ] || return 0
+  missing=""
+  for i in "${!cfile[@]}"; do
+    [ "${ccand[$i]}" = 1 ] || continue
+    ok=0; unsure=0
+    # pass 1: the CRLs whose issuer has the name of this CA; pass 2: the others (a spelling that differs is still decided by openssl)
+    for pass in 1 2; do
+      for j in "${!crls[@]}"; do
+        if [ "${crlname[$j],,}" = "${csubj[$i],,}" ]; then
+          [ "${pass}" = 1 ] || continue
+        else
+          [ "${pass}" = 2 ] || continue
+        fi
+        out=$(openssl crl -in "${crls[$j]}" -noout -CAfile "${cfile[$i]}" -no-CApath -no-CAstore 2>&1) || true
         case "${out}" in
-          *"verify OK"*) ok=1; break ;;
+          *"verify OK"*) ok=1; break 2 ;;
           *"verify failure"* | *"Error getting CRL issuer certificate"*) ;;
           *) unsure=1 ;;
         esac
       done
-      if [ "${ok}" = 0 ] && [ "${unsure}" = 0 ]; then
-        missing="${missing:+${missing}; }${csubj[$i]}"
-      fi
     done
-    if [ -n "${missing}" ]; then
-      echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; the clients that CA signed cannot be revoked while its CRL is absent (OpenVPN only logs a VERIFY WARNING at verb 3). Starting anyway." >&9
+    if [ "${ok}" = 0 ] && [ "${unsure}" = 0 ]; then
+      missing="${missing:+${missing}; }${csubj[$i]}"
     fi
-  )
+  done
+  return 0
 }
-crl_ca_match_check() { # PKI: runs the probe under a wall-clock limit of 5 seconds for all of it; always returns 0, prints at most one line
+crl_ca_match_job() { # PKI: the whole check, a background job of crl_ca_match_check (its own subshell): temporary directory, scan, cleanup, its one line
+  local pki="$1" tmp me
+  set +ex
+  missing=""
+  [ -s "${pki}/ca.crt" ] && [ -s "${pki}/crl.pem" ] || exit 0
+  command -v openssl >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && command -v mktemp >/dev/null 2>&1 || exit 0
+  # the name carries the pid of this job ($BASHPID is $! of the caller; read here, in the job, not in the substitution): a job that is killed
+  # cannot remove its directory, the caller can find it
+  me="${BASHPID}"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/crl-ca-check.${me}.XXXXXX") || exit 0
+  crl_ca_match_scan "${pki}" "${tmp}"
+  rm -rf -- "${tmp}"
+  if [ -n "${missing}" ]; then
+    echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; the clients that CA signed cannot be revoked while its CRL is absent (OpenVPN only logs a VERIFY WARNING at verb 3). Starting anyway." >&9
+  fi
+  exit 0
+}
+crl_ca_match_check() { # PKI: runs the job under a wall-clock limit for all of it; always returns 0, prints at most one line
   {
-    local tmp pid tpid
-    tmp=$(mktemp -d) || return 0
+    local pid tpid cpid rc=0 i
     set -m
-    crl_ca_match_probe "$1" "${tmp}" </dev/null >/dev/null 2>/dev/null &
+    crl_ca_match_job "$1" </dev/null >/dev/null 2>/dev/null &
     pid=$!
-    ( sleep 5; kill -KILL -- "-${pid}"; kill -KILL "${pid}" ) 9>&- </dev/null >/dev/null 2>&1 &
+    ( sleep "${crl_ca_match_limit}"; kill -KILL -- "-${pid}"; kill -KILL "${pid}" ) 9>&- </dev/null >/dev/null 2>&1 &
     tpid=$!
     set +m
-    wait "${pid}" || true
+    wait "${pid}" || rc=$?
+    kill -KILL -- "-${pid}" || true # whatever the job left behind, on the healthy path too
     kill -TERM -- "-${tpid}" || true
     wait "${tpid}" || true
-    rm -rf "${tmp}"
+    if [ "${rc}" -ne 0 ]; then
+      # killed (by the timer, status 137) or ended in a way that is not its own exit 0: it did not finish; say so. What it left in the
+      # temporary directory is removed by a job of its own group that is given a second and then killed (an rm that stalls too)
+      set -m
+      ( rm -rf -- "${TMPDIR:-/tmp}"/crl-ca-check."${pid}".* ) 9>&- </dev/null >/dev/null 2>&1 &
+      cpid=$!
+      set +m
+      for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "${cpid}" 2>/dev/null || break; sleep 0.1; done
+      kill -KILL -- "-${cpid}" || true
+      wait "${cpid}" || true # reaped here, inside the redirection, so that the shell's "Killed" notice cannot reach the real stderr later
+      echo "WARNING: the CRL/CA check did not finish within ${crl_ca_match_limit} seconds, so whether pki/crl.pem covers the CAs in pki/ca.crt is unknown. Starting anyway." >&9
+    fi
   } 9>&2 2>/dev/null
   return 0
 }
