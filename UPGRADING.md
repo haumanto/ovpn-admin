@@ -187,12 +187,21 @@ On a host with an old libseccomp, add `--build-arg ALPINE_VERSION=3.23` to the b
 
 #### C. Create the server key, once, with the real mount
 
+Run this, from the directory of your checkout (it is for a stack that runs under the project name `openvpn-master` from the base `docker-compose.yaml` alone):
+
+```bash
+docker compose -p openvpn-master run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
+echo "exit status: $?"
+```
+
+If your project has another name, or you run more than one `-f` file, use the form with the `DC` you set in part A, step 1. It is the same command, with your own project name and all your files in front of `run`:
+
 ```bash
 "${DC[@]}" run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
 echo "exit status: $?"
 ```
 
-This carries your project name, all your files in their order, and your environment, so the container mounts your PKI, not the base file's. Old client configs still work until part D restarts the `openvpn` container. There are three real outcomes:
+The `DC` form carries your project name, all your files in their order, and your environment, so the container mounts your PKI, not the base file's. The literal form does that only if your stack is the one named above. Old client configs still work until part D restarts the `openvpn` container. There are three real outcomes:
 
 1. **No v2 key yet, and `pki/issued/server.crt` exists** (the usual upgrade): it creates `pki/tls-crypt-v2-server.key` and its digest `tls-crypt-v2-server.key.sha256`, prints `tls-crypt-v2 server key created: ...`, and exits 0.
 2. **A good key is already there** (an earlier run of this part, or a key made by hand with its digest): it changes nothing, prints `the tls-crypt-v2 server key is there and valid (...): nothing was changed.`, and exits 0. It does **not** print the creation line. That is a success, not a sign that nothing worked.
