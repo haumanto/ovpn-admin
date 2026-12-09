@@ -407,28 +407,33 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # The test is the signature: "openssl crl -CAfile <one CA> -no-CApath -no-CAstore" looks up the issuer of the CRL by name in that one file
 # and verifies the CRL's signature with its key ("verify OK" / "verify failure" / "Error getting CRL issuer certificate"). A mere
 # comparison of names would miss a PKI that was made again under the same name, which is the realistic mismatch.
-# Which certificates of ca.crt are asked for a CRL: those that can issue client certificates, as far as the file tells (CA:TRUE, or a
-# version 1 self-signed certificate; and, if it has a key usage, one that includes Certificate Sign), except one that has another
-# certificate of the file issued under it (a root above the issuing CA: the file does not tell whether it issues clients itself, and
-# OpenVPN looks up the CRL of the issuer of the client's certificate only). A certificate that is not a CA, or that does not parse, is
-# not asked. More than 50 certificates in ca.crt is a bundle that is not this PKI: not checked.
+# Which certificates of ca.crt are asked for a CRL: EVERY one that can issue client certificates, as far as the file tells (CA:TRUE, or a
+# version 1 self-signed certificate; and, if it has a key usage, one that includes Certificate Sign), each needs a CRL signed by its own
+# key, whether or not another certificate of the file was issued under it. A root above the issuing CA is asked too: it may sign clients
+# itself (OpenVPN looks up the CRL of the issuer of the client's certificate, measurement t_d40d6fd3 case B), and without its CRL the
+# revocation of the issuing certificate itself is not checked. No other certificate of the file is evidence for or against a CA (a
+# CA:FALSE leaf, a block that does not parse, or a certificate of the same name signed by another key change no verdict). A certificate
+# that is not a CA, or that does not parse, is not asked. More than 50 certificates in ca.crt is a bundle that is not this PKI: not checked.
+# Time: the WHOLE probe is bounded, not each openssl call: 5 seconds of wall-clock time for everything it does. The probe runs as a
+# background job in its own process group (set -m), a timer job kills that whole group when the 5 seconds are over (busybox "timeout"
+# kills only its direct child, so a stalled openssl behind a wrapper script, or any child of it, would stay and hold the descriptors
+# open), and a timeout is "cannot tell": silence, never a warning, never a failure. The probe prints its one line only as its last act.
 # Secrets: only public files are read (ca.crt, crl.pem) and only a subject name is printed, never key material. Tracing is off around the
-# call anyway (the trace of the loop would drown the log), and the whole check runs in a subshell with its stderr discarded; the one
-# warning goes to the real stderr over descriptor 9.
-crl_ca_match_check() {
+# call anyway (the trace of the loop would drown the log), and the whole check runs with its stderr discarded; the one warning goes to
+# the real stderr over descriptor 9.
+crl_ca_match_probe() { # PKI TMPDIR: the check itself, a background job of crl_ca_match_check (its own subshell)
   (
     set +ex
     pki="$1"
+    tmp="$2"
     [ -s "${pki}/ca.crt" ] && [ -s "${pki}/crl.pem" ] || exit 0
     command -v openssl >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 || exit 0
-    tmp=$(mktemp -d) || exit 0
-    trap 'rm -rf "${tmp}"' EXIT
     split_pem() { # FILE PREFIX BEGIN-REGEX END-REGEX: the PEM blocks of FILE as PREFIX1.pem, PREFIX2.pem, ...
       awk -v d="${tmp}" -v p="$2" -v b="$3" -v e="$4" '!on && $0 ~ b { n++; f = d "/" p n ".pem"; on = 1 } on { print > f } on && $0 ~ e { close(f); on = 0 }' "$1"
     }
     split_pem "${pki}/ca.crt" ca '-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----' '-----END (TRUSTED |X509 )?CERTIFICATE-----' || exit 0
     split_pem "${pki}/crl.pem" crl '-----BEGIN X509 CRL-----' '-----END X509 CRL-----' || exit 0
-    cfile=(); csubj=(); ciss=(); cfp=(); ccand=()
+    cfile=(); csubj=(); cfp=(); ccand=()
     n=0
     for f in "${tmp}"/ca[0-9]*.pem; do
       [ -f "${f}" ] || continue
@@ -453,7 +458,7 @@ crl_ca_match_check() {
       if [ "${cand}" = 1 ] && grep -q 'Key Usage' <<<"${ext}" && ! grep -q 'Certificate Sign' <<<"${ext}"; then
         cand=0
       fi
-      cfile+=("${f}"); csubj+=("${subj}"); ciss+=("${iss}"); cfp+=("${fp}"); ccand+=("${cand}")
+      cfile+=("${f}"); csubj+=("${subj}"); cfp+=("${fp}"); ccand+=("${cand}")
     done
     crls=()
     for f in "${tmp}"/crl[0-9]*.pem; do
@@ -464,11 +469,6 @@ crl_ca_match_check() {
     missing=""
     for i in "${!cfile[@]}"; do
       [ "${ccand[$i]}" = 1 ] || continue
-      under=0
-      for j in "${!cfile[@]}"; do
-        [ "${j}" != "${i}" ] && [ "${ciss[$j]}" = "${csubj[$i]}" ] && [ "${csubj[$j]}" != "${ciss[$j]}" ] && under=1
-      done
-      [ "${under}" = 0 ] || continue
       ok=0; unsure=0
       for c in "${crls[@]}"; do
         out=$(openssl crl -in "${c}" -noout -CAfile "${cfile[$i]}" -no-CApath -no-CAstore 2>&1) || true
@@ -483,9 +483,25 @@ crl_ca_match_check() {
       fi
     done
     if [ -n "${missing}" ]; then
-      echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; OpenVPN does not check the revocation of the clients of that CA (only a VERIFY WARNING at verb 3). Starting anyway." >&9
+      echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; the clients that CA signed cannot be revoked while its CRL is absent (OpenVPN only logs a VERIFY WARNING at verb 3). Starting anyway." >&9
     fi
-  ) 9>&2 2>/dev/null
+  )
+}
+crl_ca_match_check() { # PKI: runs the probe under a wall-clock limit of 5 seconds for all of it; always returns 0, prints at most one line
+  {
+    local tmp pid tpid
+    tmp=$(mktemp -d) || return 0
+    set -m
+    crl_ca_match_probe "$1" "${tmp}" </dev/null >/dev/null 2>/dev/null &
+    pid=$!
+    ( sleep 5; kill -KILL -- "-${pid}"; kill -KILL "${pid}" ) 9>&- </dev/null >/dev/null 2>&1 &
+    tpid=$!
+    set +m
+    wait "${pid}" || true
+    kill -TERM -- "-${tpid}" || true
+    wait "${tpid}" || true
+    rm -rf "${tmp}"
+  } 9>&2 2>/dev/null
   return 0
 }
 { set +x; } 2>/dev/null

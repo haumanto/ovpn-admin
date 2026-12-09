@@ -112,10 +112,11 @@ func (c *testCA) crl(t *testing.T) []byte {
 
 func cat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
-// crlRun is what the real block printed and how it ended.
+// crlRun is what the real block printed, how it ended and how long the caller waited for it.
 type crlRun struct {
 	stdout, stderr string
 	code           int
+	elapsed        time.Duration
 }
 
 // warnings returns the stderr lines that carry the fixed prefix.
@@ -168,7 +169,11 @@ func runCRLCheck(t *testing.T, caPEM, crlPEM []byte, pathPrefix string) crlRun {
 	}
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
+	// cmd.Run returns only when the process has ended AND every holder of its stdout/stderr has closed them, so a stalled child that
+	// the check left behind would show up in the elapsed time as well.
+	start := time.Now()
 	err := cmd.Run()
+	elapsed := time.Since(start)
 	code := 0
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -183,7 +188,7 @@ func runCRLCheck(t *testing.T, caPEM, crlPEM []byte, pathPrefix string) crlRun {
 	if len(left)+len(left2) != 0 {
 		t.Errorf("the check left temporary files behind: %v %v", left, left2)
 	}
-	return crlRun{so.String(), se.String(), code}
+	return crlRun{so.String(), se.String(), code, elapsed}
 }
 
 // wantSilent asserts that the check printed nothing and the script went on: exit 0, REACHED on stdout, and in stderr only the trace of
@@ -270,19 +275,173 @@ func TestCRLCAMatch_UnparseableSilent(t *testing.T) {
 	}
 }
 
-// ca.crt with a chain: the root and the intermediate that issues the clients. The CRL of the intermediate is the right one; the root
-// has an intermediate under it in the file, so it is not asked for a CRL of its own (rule in configure.sh): silent. A CRL of the root
-// alone, with the intermediate present, is a CRL that does not belong to the CA that issues the clients: warned, naming the intermediate.
-func TestCRLCAMatch_ChainTolerant(t *testing.T) {
+// ca.crt with a chain: the root and the intermediate that issues the clients. EVERY certificate that can issue needs a CRL of its own key,
+// the root too, although the intermediate is under it in the file (the root may sign clients itself, and without its CRL the revocation of
+// the issuing certificate is not checked): both CRLs, silent; the CRL of the intermediate alone warns, naming the root; the CRL of the
+// root alone warns, naming the intermediate.
+func TestCRLCAMatch_ChainEveryCAWantsItsCRL(t *testing.T) {
 	root := makeCert(t, "Root CA", nil, true, false)
 	inter := makeCert(t, "Issuing CA", root, true, false)
 	bundle := cat(root.pem(), inter.pem())
-	wantSilent(t, runCRLCheck(t, bundle, inter.crl(t), ""))
 	wantSilent(t, runCRLCheck(t, bundle, cat(root.crl(t), inter.crl(t)), ""))
-	r := runCRLCheck(t, bundle, root.crl(t), "")
+	r := runCRLCheck(t, bundle, inter.crl(t), "")
+	wantWarned(t, r, "Root CA")
+	if strings.Contains(r.warnings()[0], "CN=Issuing CA") || strings.Contains(r.warnings()[0], "CN = Issuing CA") {
+		t.Errorf("only the root has no CRL, the intermediate must not be named: %s", r.warnings()[0])
+	}
+	r = runCRLCheck(t, bundle, root.crl(t), "")
 	wantWarned(t, r, "Issuing CA")
 	if strings.Contains(r.warnings()[0], "CN=Root CA") || strings.Contains(r.warnings()[0], "CN = Root CA") {
-		t.Errorf("the root must not be named: %s", r.warnings()[0])
+		t.Errorf("only the intermediate has no CRL, the root must not be named: %s", r.warnings()[0])
+	}
+}
+
+// The migration bundle of the verifier: the root, the intermediate that issues the clients now, and the old self-signed CA, all three
+// CRLs: silent. The same bundle with only the root's CRL missing: warned, naming the root and no other CA (the root signed legacy clients
+// directly and later signed the intermediate; openssl verify -crl_check says "unable to get certificate CRL" for such a client).
+// Red on 1849d85, which skipped the root because the intermediate is under it.
+func TestCRLCAMatch_MigrationBundleMissingRootCRL(t *testing.T) {
+	root := makeCert(t, "QA Root", nil, true, false)
+	inter := makeCert(t, "QA Issuing", root, true, false)
+	old := makeCert(t, "QA Old Self-signed", nil, true, true)
+	bundle := cat(root.pem(), inter.pem(), old.pem())
+	wantSilent(t, runCRLCheck(t, bundle, cat(root.crl(t), inter.crl(t), old.crl(t)), ""))
+	r := runCRLCheck(t, bundle, cat(inter.crl(t), old.crl(t)), "")
+	wantWarned(t, r, "QA Root")
+	for _, other := range []string{"QA Issuing", "QA Old Self-signed"} {
+		if strings.Contains(r.warnings()[0], other) {
+			t.Errorf("only the root has no CRL, %q must not be named: %s", other, r.warnings()[0])
+		}
+	}
+	// the warning says what the operator loses, in that one line
+	if !strings.Contains(r.warnings()[0], "cannot be revoked") {
+		t.Errorf("the warning must say that the clients of that CA cannot be revoked: %s", r.warnings()[0])
+	}
+}
+
+// No other certificate of ca.crt is evidence about a CA: a CA that has no CRL of its own key is reported whatever else the file holds.
+// A CA:FALSE leaf issued by the root, a block that does not parse, and a certificate that
+// carries the root's name as its issuer but was signed by another key must each change no verdict. Red on 1849d85, which took any
+// certificate whose issuer NAME is the root's for a child of the root and then skipped the root.
+func TestCRLCAMatch_OtherCertificatesDoNotHideAnIssuer(t *testing.T) {
+	root := makeCert(t, "Easy-RSA CA", nil, true, false)
+	unrelated := makeCert(t, "Some Other CA", nil, true, false)
+	leaf := makeCert(t, "just a leaf", root, false, false)
+	// same name as the root, other key; a CA certificate issued under that impostor carries the root's NAME as its issuer
+	impostor := makeCert(t, "Easy-RSA CA", nil, true, true)
+	underImpostor := makeCert(t, "Issued under the impostor", impostor, true, false)
+	garbage := []byte("-----BEGIN CERTIFICATE-----\nnot base64 at all !!!\n-----END CERTIFICATE-----\n")
+	for name, bundle := range map[string][]byte{
+		"alone":               root.pem(),
+		"ca-false-leaf":       cat(root.pem(), leaf.pem()),
+		"leaf-first":          cat(leaf.pem(), root.pem()),
+		"unparseable-block":   cat(root.pem(), garbage),
+		"same-name-other-key": cat(root.pem(), underImpostor.pem()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			crls := unrelated.crl(t)
+			if name == "same-name-other-key" {
+				crls = cat(crls, underImpostor.crl(t)) // the CA that really sits in the file has its CRL; the root has none
+			}
+			r := runCRLCheck(t, bundle, crls, "")
+			wantWarned(t, r, "Easy-RSA CA")
+			if strings.Contains(r.warnings()[0], "just a leaf") || strings.Contains(r.warnings()[0], "Issued under the impostor") {
+				t.Errorf("only the root is named: %s", r.warnings()[0])
+			}
+		})
+	}
+	// and with the root's own CRL, the same bundles stay silent (the leaf and the others do not ask for a CRL of their own)
+	for name, bundle := range map[string][]byte{
+		"ca-false-leaf":     cat(root.pem(), leaf.pem()),
+		"unparseable-block": cat(root.pem(), garbage),
+	} {
+		t.Run(name+"-with-its-crl", func(t *testing.T) { wantSilent(t, runCRLCheck(t, bundle, root.crl(t), "")) })
+	}
+}
+
+const (
+	crlCheckLimit  = 5 * time.Second // the wall-clock limit of the whole probe in configure.sh
+	crlCheckMargin = 2 * time.Second // what the caller may wait beyond the limit: the kill, the cleanup and a loaded host
+	crlStall       = "30"            // seconds a stalled openssl sleeps: far beyond limit + margin, so that a missing bound shows
+)
+
+// An openssl that stalls must not hold the start for longer than the limit of the WHOLE probe plus the margin, and the check then says
+// nothing (it cannot tell) and the script goes on with exit 0. The fixture is a mismatch that WOULD warn if openssl answered, so the
+// silence comes from the timeout. Three stalls: a wrapper script whose "sleep" child is not the process that was started (the case that a
+// kill of the direct child alone does not end: the orphan keeps the descriptors open, and Run waits for them), an exec'd sleep, and one
+// stall in the middle of a probe whose later calls would work (the verifier's shim). The measured times are logged.
+func TestCRLCAMatch_StallIsBoundedAndSilent(t *testing.T) {
+	realOpenssl, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := makeCert(t, "Easy-RSA CA", nil, true, false)
+	other := makeCert(t, "Some Other CA", nil, true, false)
+
+	healthy := runCRLCheck(t, ca.pem(), other.crl(t), "")
+	wantWarned(t, healthy, "Easy-RSA CA")
+	t.Logf("healthy case (a warning, no stall): caller waited %v", healthy.elapsed)
+
+	for name, body := range map[string]string{
+		"wrapper-script":  "#!/bin/sh\ntouch \"$0.hit\"\nsleep " + crlStall + "\n",
+		"exec-sleep":      "#!/bin/sh\ntouch \"$0.hit\"\nexec sleep " + crlStall + "\n",
+		"first-call-only": "#!/bin/sh\nif [ ! -e \"$0.hit\" ]; then touch \"$0.hit\"; sleep " + crlStall + "; fi\nexec " + realOpenssl + " \"$@\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			stub := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stub, "openssl"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := runCRLCheck(t, ca.pem(), other.crl(t), stub)
+			t.Logf("stall case %s: caller waited %v (limit %v, margin allowed %v)", name, r.elapsed, crlCheckLimit, crlCheckMargin)
+			if _, err := os.Stat(filepath.Join(stub, "openssl.hit")); err != nil {
+				t.Fatalf("the shim was never called, the stall was not exercised: %v", err)
+			}
+			wantSilent(t, r)
+			if r.elapsed > crlCheckLimit+crlCheckMargin {
+				t.Errorf("the caller waited %v for a stalled openssl, want at most %v (limit %v + margin %v)", r.elapsed, crlCheckLimit+crlCheckMargin, crlCheckLimit, crlCheckMargin)
+			}
+			if r.elapsed < crlCheckLimit-100*time.Millisecond {
+				t.Errorf("the caller waited only %v: the stall ended before the limit of %v, so the bound was not exercised", r.elapsed, crlCheckLimit)
+			}
+		})
+	}
+}
+
+// How big a bundle the 5-second limit covers. The check costs about 6 openssl calls per certificate and one more per certificate and CRL
+// tried, so its time grows with the product of the two; 50 certificates is the largest bundle that is checked at all. A bundle of N CAs
+// with N-1 CRLs (the last CA has none, so a finished check WARNS and a timed-out one is silent) is run for several N, and the time and
+// the outcome are LOGGED: they are the measurement on which the limit rests, and they differ per host and image. Asserted: for any N the
+// caller waits no more than limit + margin, the script goes on with exit 0 and at most one line is printed; and for the realistic size
+// (N=3: root, issuing CA, old CA) the check finishes in time and warns.
+func TestCRLCAMatch_BundleSizeAgainstTheLimit(t *testing.T) {
+	var cas []*testCA
+	for i := 0; i < 50; i++ {
+		cas = append(cas, makeCert(t, "Bundle CA "+string(rune('A'+i/26))+string(rune('a'+i%26)), nil, true, false))
+	}
+	for _, n := range []int{3, 10, 20, 50} {
+		var bundle, crls []byte
+		for i, c := range cas[:n] {
+			bundle = cat(bundle, c.pem())
+			if i != n-1 {
+				crls = cat(crls, c.crl(t))
+			}
+		}
+		r := runCRLCheck(t, bundle, crls, "")
+		outcome := "finished: warned"
+		if len(r.warnings()) == 0 {
+			outcome = "TIMED OUT: silent"
+		}
+		t.Logf("bundle of %d CAs, %d CRLs: caller waited %v (limit %v): %s", n, n-1, r.elapsed, crlCheckLimit, outcome)
+		if r.code != 0 || r.stdout != "REACHED\n" || len(r.warnings()) > 1 {
+			t.Errorf("n=%d: exit %d, stdout %q, %d warnings; stderr:\n%s", n, r.code, r.stdout, len(r.warnings()), r.stderr)
+		}
+		if r.elapsed > crlCheckLimit+crlCheckMargin {
+			t.Errorf("n=%d: the caller waited %v, want at most %v", n, r.elapsed, crlCheckLimit+crlCheckMargin)
+		}
+		if n == 3 {
+			wantWarned(t, r, cas[2].cert.Subject.CommonName)
+		}
 	}
 }
 
