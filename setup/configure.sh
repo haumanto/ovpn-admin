@@ -419,22 +419,24 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # that is not a CA, or that does not parse, is not asked. There is no limit on the number of certificates: the time limit is the limit.
 # Cost: ONE "openssl x509" per certificate in the normal case (subject, issuer, fingerprint, basicConstraints and keyUsage in one call: 1
 # call for a single CA, 3 for a bundle of three), ONE "openssl crl" per CRL (parse and issuer), and per CA that can issue ONE
-# "openssl crl -CAfile" when its CRL is there (every CRL of the file when it is not). About 1 call per certificate and 2 per CA, not 5 or 6
+# "openssl crl -CAfile" when its CRL is there (every CRL of the file when it is not). Nine OpenSSL calls in all for the three-authority test bundle (3 x509 and 6 CRL reads and verifications; counted in
+# TestCRLCAMatch_CostIsAboutOneCallPerCertificate, with or without the root's CRL). About 1 call per certificate and 2 per CA, not 5 or 6
 # per certificate plus one per pair of certificate and CRL; the text is parsed with bash built-ins, without further processes.
-# A second "openssl x509" for the same block is made in exactly two cases (counted, not timed: TestCRLCAMatch_SecondX509CallIsVersionLookupOrRetry):
+# More than one "openssl x509" for the same block is made in two cases only (counted, not timed: TestCRLCAMatch_SecondX509CallIsVersionLookupOrRetry):
 # (a) the VERSION LOOKUP: a certificate that is its own issuer and whose extensions print no "CA:" line is read once more, with -text, to see
-# whether it is version 1 (a version 1 self-signed certificate is a CA by being its own issuer). That is a version 1 certificate, and just
-# as well a version 3 self-issued certificate without basicConstraints: both take 2 calls. (b) the RETRY WITHOUT EXTENSIONS: when the first
-# call fails (an extension that does not print), the certificate is read again without -ext; a block that does not parse at all fails both
-# calls and is then skipped, so a malformed block takes 2 calls (3 calls for a good certificate and a malformed block, 4 for two
-# malformed blocks). Neither changes a verdict. A certificate whose extensions print "CA:", or that is not self-issued (a CA:FALSE leaf), takes 1.
+# whether it is version 1 (a version 1 self-signed certificate is a CA by being its own issuer); a version 3 self-issued certificate
+# without basicConstraints is looked up the same way. (b) the RETRY WITHOUT EXTENSIONS: when the first call fails (an extension that does
+# not print), the certificate is read again without -ext; a block that does not parse fails both calls and is skipped. Neither changes a
+# verdict. A certificate takes one call normally; when both cases apply to the same certificate it takes up to three (the call with the
+# extensions, the retry without them, the version lookup; measured: 3 calls on one parseable version 1 certificate whose first call was
+# made to fail).
 # Time: the WHOLE check is bounded, not each openssl call: crl_ca_match_limit seconds of wall-clock time for everything the job does,
 # its own temporary directory (mktemp -d, rm -rf) included. That is the limit of the JOB; the CALLER is held for the limit plus a recovery
 # grace of at most 1 second (below) and the time of the kills: 31.1 s for the 30 s limit with an rm that stalls (measured twice: 31.103 s in
 # the QA re-check of ec3d037, 31.164 s in t_89616199), 30.13 to 30.20 s with a stalled openssl (30.128 s here, 30.15 to 30.20 s in the QA
 # re-check). The 30 seconds are measured, not chosen (t_a78dceb6, product image, busy loops inside
-# its container): the realistic bundle of three CAs (root, issuing CA, old CA) with the root's CRL missing took 1.7 s at most with 30 busy
-# loops (3.2 s with 60), a bundle of ten CAs 6.0 s at most with 30 (9.5 s with 60), fifty CAs 15 to 23 s; the limit is 5 times the worst ten-CA
+# its container): the realistic bundle of three CAs (root, issuing CA, old CA) with the root's CRL missing took 1.7 s in the slowest run with 30 busy
+# loops (3.2 s with 60), a bundle of ten CAs 6.0 s in the slowest run with 30 (9.5 s with 60), fifty CAs 15 to 23 s; the limit is 5 times the worst ten-CA
 # time at 30 loops and 3 times the worst at 60, and 17 times the three-CA time. The check runs as a background job in its own
 # process group (set -m), a timer job kills that whole group when the limit is over (busybox "timeout" kills only its direct child, so a
 # stalled openssl behind a wrapper script, or any child of it, would stay and hold the descriptors open), and the group is killed AFTER
@@ -445,11 +447,12 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # then killed. That grace is on top of the limit, and the cleanup is BEST EFFORT: an rm that stalls past the grace is killed and its
 # temporary directory (crl-ca-check.<pid of the job>.XXXXXX in ${TMPDIR:-/tmp}) stays behind, one per such run (measured: one directory
 # left after 31.1 s with a stalled rm, twice). A start is never refused for it, and nothing in the directory is secret (public files only).
-# Limits, stated: (1) a child that calls setsid (or otherwise leaves the process group) escapes the group kill, one stray process per
-# helper call that leaves one, not one per run (measured with a helper that leaves a setsid child on every call: 3 strays alive after a
-# clean check of a single CA, 3 helper calls, and 9 after a clean bundle of three CAs, 9 calls; at most as many as the check makes calls,
-# about 4 per certificate), each in a session of its own; and if it holds the descriptors of the script, a reader of the script's output
-# waits for it; real openssl does neither.
+# Limits, stated: (1) a child that calls setsid (or otherwise leaves the process group) survives the group kill, in a session of its own.
+# The group kill ends what stays in the group; this check neither counts nor bounds what leaves it, and nothing here limits how many
+# children one helper call spawns. In the ordinary case one survives per helper call that spawns one (observed with a helper that leaves
+# one setsid child on every call: 3 alive after a clean check of a single CA, which made 3 calls, and 9 after a clean bundle of three CAs,
+# which made 9; with a helper that leaves two children per call, 6 after the single CA's 3 calls). If it holds the descriptors of the
+# script, a reader of the script's output waits for it; real openssl does neither.
 # (2) a process in uninterruptible sleep cannot be killed by anything. (3) a bundle that is too big for the limit, or a host that is too
 # slow for it, ends in the "did not finish" line, never in silence and never in a warning about a CA.
 # Secrets: only public files are read (ca.crt, crl.pem) and only a subject name is printed, never key material. Tracing is off around the

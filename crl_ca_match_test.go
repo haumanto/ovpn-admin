@@ -723,8 +723,27 @@ func TestCRLCAMatch_ChildLeftBehindDoesNotSurvive(t *testing.T) {
 	})
 	// N7 of the re-check of ec3d037: the block comment said "one stray process per run at most". What escapes is one process per helper
 	// call that leaves one: here every openssl call leaves a child in a session of its own (descriptor 9 closed, so that nothing waits for
-	// it), and as many of them are alive after a clean check as the check made calls: 3 for a single CA (one x509, one crl, one
-	// crl -CAfile), 9 for a clean bundle of three CAs.
+	// it); in this fixture as many of them are alive after a clean check as the check made calls: 3 for a single CA (one x509, one crl, one
+	// crl -CAfile), 9 for a clean bundle of three CAs. That is an observation, not a cap: see the two-per-call row.
+	// Nothing bounds what one call spawns: a helper that leaves two children per call leaves two per call (6 after the 3 calls of a single CA).
+	t.Run("setsid-escapes-two-per-call-1-CA", func(t *testing.T) {
+		if _, err := exec.LookPath("setsid"); err != nil {
+			t.Skip("setsid is not installed here")
+		}
+		c := makeCert(t, "Stray CA 0", nil, true, false)
+		marker := newMarker(30)
+		child := "setsid sleep " + marker + " </dev/null >/dev/null 2>&1 9>&- &\n"
+		stub := stubTool(t, "openssl", "#!/bin/sh\nprintf x >> \"$0.calls\"\n"+child+child+"exec "+realOpenssl+" \"$@\"\n")
+		r := runCRLCheck(t, c.pem(), c.crl(t), stub)
+		wantSilent(t, r)
+		b, _ := os.ReadFile(filepath.Join(stub, "openssl.calls"))
+		alive := strays(marker)
+		killStrays(marker)
+		t.Logf("1 CA: %d openssl calls, %d stray processes alive after the check", len(b), len(alive))
+		if len(b) != 3 || len(alive) != 6 {
+			t.Errorf("1 CA: %d calls and %d strays, want 3 calls and 6 strays (two per call)", len(b), len(alive))
+		}
+	})
 	for _, n := range []int{1, 3} {
 		t.Run(fmt.Sprintf("setsid-escapes-one-per-call-%d-CAs", n), func(t *testing.T) {
 			if _, err := exec.LookPath("setsid"); err != nil {
@@ -810,6 +829,9 @@ func TestCRLCAMatch_CostIsAboutOneCallPerCertificate(t *testing.T) {
 				wantSilent(t, r)
 			} else {
 				wantWarned(t, r, "Cost CA 00")
+			}
+			if n == 3 && calls() != 9 {
+				t.Errorf("3 CAs, %s: %d openssl calls, want 9 (3 x509, then CRL reads and verifications)", name, calls())
 			}
 			if c := calls(); c == 0 || c > 4*n {
 				t.Errorf("%d CAs, %s: %d openssl calls, want between 1 and %d (4 per certificate)", n, name, c, 4*n)
@@ -911,6 +933,45 @@ func TestCRLCAMatch_SecondX509CallIsVersionLookupOrRetry(t *testing.T) {
 		wantWarned(t, r, "V1 CA")
 		if got := calls("x509"); got != 2 {
 			t.Errorf("%d openssl x509 calls for a version 1 certificate, want 2", got)
+		}
+	})
+	// both cases on one parseable version 1 certificate: the call with -ext is made to fail, so the retry without extensions and then the
+	// version lookup follow: three calls on one certificate.
+	t.Run("v1-self-signed-with-the-extension-call-failing", func(t *testing.T) {
+		dir := t.TempDir()
+		run := func(args ...string) {
+			t.Helper()
+			if out, err := exec.Command("openssl", args...).CombinedOutput(); err != nil {
+				t.Skipf("openssl %v: %v: %s", args, err, out)
+			}
+		}
+		run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", filepath.Join(dir, "k.pem"))
+		run("req", "-new", "-key", filepath.Join(dir, "k.pem"), "-subj", "/CN=V1 CA", "-out", filepath.Join(dir, "r.csr"))
+		run("x509", "-req", "-in", filepath.Join(dir, "r.csr"), "-signkey", filepath.Join(dir, "k.pem"), "-days", "2", "-out", filepath.Join(dir, "c.pem"))
+		v1, err := os.ReadFile(filepath.Join(dir, "c.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, _ := exec.Command("openssl", "x509", "-in", filepath.Join(dir, "c.pem"), "-noout", "-text").Output(); !strings.Contains(string(out), "Version: 1 ") {
+			t.Skip("this openssl does not make version 1 certificates")
+		}
+		realOpenssl, err := exec.LookPath("openssl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stub := stubTool(t, "openssl", "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.calls\"\ncase \" $* \" in *\" -ext \"*) exit 1;; esac\nexec "+realOpenssl+" \"$@\"\n")
+		r := runCRLCheck(t, v1, other.crl(t), stub)
+		b, _ := os.ReadFile(filepath.Join(stub, "openssl.calls"))
+		got := 0
+		for _, l := range strings.Split(string(b), "\n") {
+			if l == "x509" {
+				got++
+			}
+		}
+		t.Logf("%d x509 calls", got)
+		wantWarned(t, r, "V1 CA")
+		if got != 3 {
+			t.Errorf("%d openssl x509 calls for a version 1 certificate whose first call fails, want 3", got)
 		}
 	})
 }
