@@ -1,0 +1,16 @@
+# AFTER THE MUTATION RUNS, 2026-12-09T04:35:49Z
+$ git diff --stat -- setup/crl-set-check.sh crl_set_check_test.go     # empty = the script is the one that was staged
+(end of git diff)
+$ git diff --quiet -- setup/crl-set-check.sh; echo $?
+0
+$ bash -n setup/crl-set-check.sh; echo $?
+0
+$ test -x setup/crl-set-check.sh; echo $?
+0
+$ git ls-files -s setup/crl-set-check.sh
+100755 216d8fccc9e09d3fdbbe9d60e62c19d40e8ece92 0	setup/crl-set-check.sh
+$ docker run --rm -v "$PWD":/src -w /src -v tba0c-gomod:/go/pkg/mod -v tba0c-gocache:/root/.cache/go-build rw-gotest-sqlite:latest sh -c 'openssl version; go build ./...; go test -count=1 -run CRLSet ./'
+OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)
+go build ./... exit=0
+ok  	ovpn-admin	24.905s
+go test exit=0
