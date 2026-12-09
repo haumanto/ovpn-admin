@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -59,39 +60,65 @@ func crlSetFixture(t *testing.T, name string) string {
 }
 
 type crlSetResult struct {
-	code   int
-	stdout string
-	stderr string
+	code    int // -1: the harness had to kill it (it was still running at the harness's limit)
+	stdout  string
+	stderr  string
+	elapsed time.Duration
+}
+
+// crlSetRun says which script to run and how long the harness waits for it. The zero value is the script under test and 60 s.
+type crlSetRun struct {
+	script  string
+	timeout time.Duration
 }
 
 // runCRLSet runs the script with exactly the environment given (plus a TMPDIR of its own, which must be empty again afterwards, on every
 // exit path: the script removes its temp directory when it passes and when it refuses).
 func runCRLSet(t *testing.T, env []string, args ...string) crlSetResult {
 	t.Helper()
+	return runCRLSetWith(t, crlSetRun{}, env, args...)
+}
+
+func runCRLSetWith(t *testing.T, run crlSetRun, env []string, args ...string) crlSetResult {
+	t.Helper()
+	if run.script == "" {
+		run.script = crlSetScript(t)
+	}
+	if run.timeout == 0 {
+		run.timeout = 60 * time.Second
+	}
 	tmp := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), run.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, crlSetScript(t), args...)
+	cmd := exec.CommandContext(ctx, run.script, args...)
 	cmd.Env = append(append([]string{}, env...), "TMPDIR="+tmp)
+	// the harness's own limit kills the script's whole process group, so that a script with no deadline of its own leaves nothing behind
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
+	begin := time.Now()
 	err := cmd.Run()
+	elapsed := time.Since(begin)
 	code := 0
 	if err != nil {
 		ee, ok := err.(*exec.ExitError)
 		if !ok {
-			t.Fatalf("cannot run %s: %v", crlSetScript(t), err)
+			t.Fatalf("cannot run %s: %v", run.script, err)
 		}
 		code = ee.ExitCode()
 	}
-	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+	if ctx.Err() != nil {
+		code = -1
+	} else if left, _ := os.ReadDir(tmp); len(left) != 0 {
 		var names []string
 		for _, e := range left {
 			names = append(names, e.Name())
 		}
 		t.Errorf("the script left %v in its temp directory (exit %d)", names, code)
 	}
-	return crlSetResult{code: code, stdout: so.String(), stderr: se.String()}
+	return crlSetResult{code: code, stdout: so.String(), stderr: se.String(), elapsed: elapsed}
 }
 
 // defaultEnv is what a start would have: the real PATH and nothing else.
@@ -181,6 +208,15 @@ func crlSetRows() []crlSetRow {
 		}},
 		{"h_expired_root_crl", "ca-good.pem", "crl-expired-root.pem", 1, func(ca, crl string) []string {
 			return []string{"the CRL signed by the key of " + rootSubj + " (" + ca + ", certificate 1) has expired", "(" + crl + ", CRL 1)"}
+		}},
+		// (h) with a valid CRL of the issuing key in the file as well: the genuine expired issuing CRL (the one of crl-expired-issuing.pem) beside
+		// the valid one, in both orders. Two CRLs are signed by that key, so the refusal names both (CRL 2 and CRL 3), whichever comes first: an
+		// expired CRL is not waved through for being the second one, or the first.
+		{"h_expired_issuing_crl_after_the_valid_one_of_the_same_key", "ca-good.pem", "crl-good-then-expired-issuing.pem", 1, func(ca, crl string) []string {
+			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj + " (" + ca + ", certificate 2): CRL 2 and CRL 3; a key has exactly one"}
+		}},
+		{"h_expired_issuing_crl_before_the_valid_one_of_the_same_key", "ca-good.pem", "crl-expired-then-good-issuing.pem", 1, func(ca, crl string) []string {
+			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj + " (" + ca + ", certificate 2): CRL 2 and CRL 3; a key has exactly one"}
 		}},
 		{"i_one_more_ca_certificate_without_a_crl", "ca-extra-ca.pem", "crl-good.pem", 1, noCRLFor(`"CN=Unrelated CA"`, 3)},
 		// (j) the right issuer name, the right key identifier, another key's signature. Four forms: in place of the issuing CRL (a key of the
@@ -279,19 +315,26 @@ func TestCRLSetUnreadableFiles(t *testing.T) {
 	if err := os.WriteFile(noperm, []byte("x"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct{ name, path string }{
-		{"missing", missing}, {"directory", dir}, {"dangling_link", dangling},
-	}
-	if os.Geteuid() != 0 {
-		cases = append(cases, struct{ name, path string }{"no_read_permission", noperm})
+	cases := []struct {
+		name, path string
+		root       bool // a mode-000 file stops everyone but root
+	}{
+		{"missing", missing, false}, {"directory", dir, false}, {"dangling_link", dangling, false},
+		{"no_read_permission", noperm, true},
 	}
 	for _, c := range cases {
 		c := c
 		t.Run("k_crl_file_"+c.name, func(t *testing.T) {
+			if c.root && os.Geteuid() == 0 {
+				t.Skip("NOT RUN under root: root reads a mode-000 file, so the file is readable and the case does not exist")
+			}
 			r := runCRLSet(t, crlSetEnv(), "--ca", good("ca-good.pem"), "--crl", c.path)
 			crlSetWant(t, r, 2, "the CRL file "+c.path+" cannot be read")
 		})
 		t.Run("k_ca_file_"+c.name, func(t *testing.T) {
+			if c.root && os.Geteuid() == 0 {
+				t.Skip("NOT RUN under root: root reads a mode-000 file, so the file is readable and the case does not exist")
+			}
 			r := runCRLSet(t, crlSetEnv(), "--ca", c.path, "--crl", good("crl-good.pem"))
 			crlSetWant(t, r, 2, "the CA file "+c.path+" cannot be read")
 		})
@@ -303,7 +346,7 @@ func TestCRLSetUnreadableFiles(t *testing.T) {
 func crlSetToolDir(t *testing.T, opensslScript string) string {
 	t.Helper()
 	dir := t.TempDir()
-	for _, tool := range []string{"env", "bash", "awk", "mktemp", "mkdir", "date", "rm"} {
+	for _, tool := range []string{"env", "bash", "awk", "mktemp", "mkdir", "date", "rm", "sleep"} {
 		p, err := exec.LookPath(tool)
 		if err != nil {
 			t.Skipf("%s is not installed", tool)
@@ -504,4 +547,282 @@ func TestCRLSetCRLFLineEndings(t *testing.T) {
 		t.Fatal(err)
 	}
 	crlSetWant(t, runCRLSet(t, crlSetEnv(), "--ca", ca, "--crl", crl), 0)
+}
+
+// ---- the deadline: the whole run is bounded in time, and a refusal arrives instead of a hang.
+//
+// The rows put a wrapper in place of openssl that hangs (or is slow) at one kind of call, then runs the real one. What each row asserts: exit 2
+// with the one-line cause that names the limit, no stdout, the elapsed time inside [limit-1 s, limit+5 s] (it is printed with -v), and then that
+// nothing the run started is left: every pid the wrapper wrote is gone, and no process has the script or the wrapper in its command line.
+
+// crlSetShippedLimit is CHECK_LIMIT of the script as it ships (seconds).
+const crlSetShippedLimit = 120
+
+// crlSetLimitedScript returns the script under test with CHECK_LIMIT replaced by secs, in a copy: a row that must see the deadline pass cannot
+// wait the shipped two minutes for every case (TestCRLSetDeadlineShippedLimit does that once, on the unchanged script). Only that one line
+// differs. A script with no such line (one from before the deadline existed) is returned unchanged, so that its rows fail for what is wrong
+// with it: it is still running when the harness gives up.
+func crlSetLimitedScript(t *testing.T, secs int) string {
+	t.Helper()
+	orig := crlSetScript(t)
+	b, err := os.ReadFile(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := "\nCHECK_LIMIT=" + strconv.Itoa(crlSetShippedLimit) + "\n"
+	if !bytes.Contains(b, []byte(old)) {
+		t.Logf("%s has no CHECK_LIMIT=%d line: it is run unchanged", orig, crlSetShippedLimit)
+		return orig
+	}
+	cp := filepath.Join(t.TempDir(), "crl-set-check.sh")
+	repl := bytes.Replace(b, []byte(old), []byte("\nCHECK_LIMIT="+strconv.Itoa(secs)+"\n"), 1)
+	if err := os.WriteFile(cp, repl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+// crlSetShim returns a PATH directory whose openssl is a shell wrapper and the file that collects the pids of what the wrapper starts. For the
+// calls of kind `when` ("x509": reading a certificate, "crl": reading a CRL, "verify": a signature check, "any") it first runs `action`; then
+// it is the real openssl. The kind is read from the arguments the way the script's own calls are made.
+func crlSetShim(t *testing.T, when, action string) (dir, pids string) {
+	t.Helper()
+	real, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skip("openssl is not installed")
+	}
+	pids = filepath.Join(t.TempDir(), "pids")
+	body := "#!/bin/sh\n" +
+		"k=$1\n" +
+		"for a in \"$@\"; do [ \"$a\" = -verify ] && k=verify; done\n" +
+		"if [ \"$k\" = " + when + " ] || [ " + when + " = any ]; then\n" +
+		strings.ReplaceAll(action, "PIDS", pids) + "\n" +
+		"fi\n" +
+		"exec " + real + " \"$@\"\n"
+	return crlSetToolDir(t, body), pids
+}
+
+const (
+	// the wrapper becomes a sleep of its own pid, for ever
+	shimHang = "echo $$ >>PIDS; exec sleep 1000"
+	// the wrapper starts a sleep and waits for it: killing the wrapper alone would leave the sleep behind
+	shimHangWithChild  = "sleep 1000 & echo $$ >>PIDS; echo $! >>PIDS; wait"
+	shimDelayOneSecond = "echo $$ >>PIDS; sleep 1"
+)
+
+// crlSetStray lists what is still alive of the recorded pids, and of every process whose command line holds one of the needles. A zombie is a
+// dead process nobody has reaped yet (the Go container has no init to do it): not alive.
+func crlSetStray(pidsFile string, needles ...string) []string {
+	alive := func(pid int) (string, bool) {
+		st, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return "", false
+		}
+		s := string(st)
+		if i := strings.LastIndex(s, ")"); i >= 0 && len(s) > i+2 && s[i+2] == 'Z' {
+			return "", false
+		}
+		cmd, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+		return strings.TrimSpace(strings.ReplaceAll(string(cmd), "\x00", " ")), true
+	}
+	var out []string
+	if b, err := os.ReadFile(pidsFile); err == nil {
+		for _, f := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(f); err == nil {
+				if cmd, ok := alive(pid); ok {
+					out = append(out, "recorded pid "+f+": "+cmd)
+				}
+			}
+		}
+	}
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		cmd, ok := alive(pid)
+		if !ok {
+			continue
+		}
+		for _, n := range needles {
+			if strings.Contains(cmd, n) {
+				out = append(out, "pid "+e.Name()+": "+cmd)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// crlSetReap kills whatever is left after a row, so that a script without a deadline leaves nothing running on the machine.
+func crlSetReap(pidsFile string) {
+	if b, err := os.ReadFile(pidsFile); err == nil {
+		for _, f := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(f); err == nil && pid > 1 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}
+}
+
+// crlSetDeadlineRun runs one pair under a wrapper and the limit, and checks the whole contract of the deadline for it. wantTimeout false is the
+// control (a delay that stays inside the limit passes).
+func crlSetDeadlineRun(t *testing.T, script string, limit int, when, action string, wantTimeout bool, ca, crl string) {
+	t.Helper()
+	crlSetDeadlineRunVia(t, script, script, limit, when, action, wantTimeout, ca, crl)
+}
+
+// crlSetDeadlineRunVia starts `start` (the script, or a wrapper that execs it); `script` is the script, which is what must not be left running.
+func crlSetDeadlineRunVia(t *testing.T, start, script string, limit int, when, action string, wantTimeout bool, ca, crl string) {
+	t.Helper()
+	dir, pids := crlSetShim(t, when, action)
+	t.Cleanup(func() { crlSetReap(pids) })
+	r := runCRLSetWith(t, crlSetRun{script: start, timeout: time.Duration(limit+15) * time.Second}, []string{"PATH=" + dir}, "--ca", ca, "--crl", crl)
+	t.Logf("limit %d s: exit %d after %.3f s; stderr %q", limit, r.code, r.elapsed.Seconds(), r.stderr)
+	if r.code == -1 {
+		t.Fatalf("the script was still running %.1f s after it began, with %d s as its limit: no refusal came (killed by the harness)\nstdout: %q\nstderr: %q",
+			r.elapsed.Seconds(), limit, r.stdout, r.stderr)
+	}
+	if wantTimeout {
+		crlSetWant(t, r, 2, "the check did not finish within "+strconv.Itoa(limit)+" seconds")
+		if lo, hi := time.Duration(limit-1)*time.Second, time.Duration(limit+5)*time.Second; r.elapsed < lo || r.elapsed > hi {
+			t.Errorf("elapsed %.3f s is not within [%v, %v] of a %d s limit", r.elapsed.Seconds(), lo, hi, limit)
+		}
+	} else {
+		crlSetWant(t, r, 0)
+		if r.elapsed >= time.Duration(limit)*time.Second {
+			t.Errorf("elapsed %.3f s is not inside the %d s limit", r.elapsed.Seconds(), limit)
+		}
+	}
+	if b, _ := os.ReadFile(pids); len(strings.Fields(string(b))) == 0 {
+		t.Errorf("the wrapper was never reached: no pid was recorded, so the row proved nothing")
+	}
+	time.Sleep(200 * time.Millisecond) // a killed process needs a moment to leave the table
+	if stray := crlSetStray(pids, script, dir); len(stray) != 0 {
+		t.Errorf("processes left running after the run: %q", stray)
+	} else {
+		b, _ := os.ReadFile(pids)
+		t.Logf("no process left: recorded pids [%s] are all gone, and none has the script or the wrapper in its command line", strings.Join(strings.Fields(string(b)), " "))
+	}
+}
+
+func TestCRLSetDeadline(t *testing.T) {
+	const limit = 3
+	ca, crl := crlSetFixture(t, "ca-good.pem"), crlSetFixture(t, "crl-good.pem")
+	// a hang at each kind of call the script makes, and for the wrapper that hangs as a process of its own and as one with a child
+	for _, c := range []struct{ name, when, action string }{
+		{"openssl_hangs_on_the_signature_check", "verify", shimHang},
+		{"openssl_hangs_on_the_signature_check_and_has_a_child", "verify", shimHangWithChild},
+		{"openssl_hangs_on_reading_a_certificate", "x509", shimHang},
+		{"openssl_hangs_on_reading_a_crl", "crl", shimHang},
+		// no single call hangs: every call is a second late, and together they pass the limit (6 calls for this pair)
+		{"every_call_is_late_and_together_they_pass_the_limit", "any", "sleep 1; echo $$ >>PIDS"},
+	} {
+		c := c
+		t.Run("deadline_"+c.name, func(t *testing.T) {
+			crlSetDeadlineRun(t, crlSetLimitedScript(t, limit), limit, c.when, c.action, true, ca, crl)
+		})
+	}
+	// controls: a wrapper that is late but inside the limit passes, silently, and leaves nothing behind (the watchdog is gone too)
+	t.Run("control_a_late_signature_check_inside_the_limit_passes", func(t *testing.T) {
+		crlSetDeadlineRun(t, crlSetLimitedScript(t, 5), 5, "verify", shimDelayOneSecond, false, ca, crl)
+	})
+	t.Run("control_a_wrapper_that_adds_nothing_passes", func(t *testing.T) {
+		crlSetDeadlineRun(t, crlSetLimitedScript(t, limit), limit, "verify", "echo $$ >>PIDS", false, ca, crl)
+	})
+	// a refusal of a rule is still a refusal of a rule when the limit is there: exit 1, the same line
+	t.Run("control_a_rule_refusal_is_unchanged_by_the_deadline", func(t *testing.T) {
+		r := runCRLSetWith(t, crlSetRun{script: crlSetLimitedScript(t, limit)}, crlSetEnv(), "--ca", ca, "--crl", crlSetFixture(t, "crl-root-only.pem"))
+		crlSetWant(t, r, 1, "no CRL in "+crlSetFixture(t, "crl-root-only.pem")+" is signed by the key of "+issuingSubj)
+	})
+	// sleep is a tool the deadline needs: without it the check says so (exit 2) and does not run unbounded
+	t.Run("sleep_missing_is_cannot_tell", func(t *testing.T) {
+		real, err := exec.LookPath("openssl")
+		if err != nil {
+			t.Skip("openssl is not installed")
+		}
+		dir := crlSetToolDir(t, "")
+		if err := os.Remove(filepath.Join(dir, "sleep")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, filepath.Join(dir, "openssl")); err != nil {
+			t.Fatal(err)
+		}
+		crlSetWant(t, runCRLSet(t, []string{"PATH=" + dir}, "--ca", ca, "--crl", crl), 2, `the tool "sleep" is not available on PATH`)
+	})
+	// A script started with SIGUSR1 ignored cannot trap it. The deadline must not depend on that signal: the watchdog also kills the child's
+	// group and leaves a file, and the script finds it when its wait ends.
+	t.Run("deadline_when_the_caller_started_it_with_sigusr1_ignored", func(t *testing.T) {
+		script := crlSetLimitedScript(t, limit)
+		wrapper := filepath.Join(t.TempDir(), "ignore-usr1.sh")
+		if err := os.WriteFile(wrapper, []byte("#!/bin/sh\ntrap '' USR1\nexec "+script+" \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		crlSetDeadlineRunVia(t, wrapper, script, limit, "verify", shimHang, true, ca, crl)
+	})
+	// Every way out leaves nothing running: here a TERM from outside while openssl hangs. The same one line as any refusal, exit 2, and the
+	// wrapper and its child are gone.
+	t.Run("terminated_from_outside_while_openssl_hangs_leaves_nothing_running", func(t *testing.T) {
+		dir, pids := crlSetShim(t, "verify", shimHangWithChild)
+		t.Cleanup(func() { crlSetReap(pids) })
+		script := crlSetLimitedScript(t, 60)
+		// the harness gives up after 30 s and kills the whole group: a script that does not leave on TERM must not hang the suite
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, script, "--ca", ca, "--crl", crl)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Env = []string{"PATH=" + dir, "TMPDIR=" + t.TempDir()}
+		var so, se bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &so, &se
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, _ := os.ReadFile(pids); len(strings.Fields(string(b))) >= 2 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		begin := time.Now()
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		err := cmd.Wait()
+		if ctx.Err() != nil {
+			t.Fatalf("the script was still running 30 s after the TERM: it did not leave (killed by the harness)\nstderr: %q", se.String())
+		}
+		code := -1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err == nil {
+			code = 0
+		}
+		t.Logf("TERM sent; exit %d after %.3f s; stderr %q", code, time.Since(begin).Seconds(), se.String())
+		crlSetWant(t, crlSetResult{code: code, stdout: so.String(), stderr: se.String()}, 2, "interrupted")
+		time.Sleep(200 * time.Millisecond)
+		if stray := crlSetStray(pids, script, dir); len(stray) != 0 {
+			t.Errorf("processes left running after the run: %q", stray)
+		}
+	})
+}
+
+// The limit is a decision, taken from measurement (see the comment at CHECK_LIMIT in the script): a change of it is a change of this file too.
+func TestCRLSetDeadlineLimitIsPinned(t *testing.T) {
+	script := crlSetScript(t)
+	src, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(src, []byte("\nCHECK_LIMIT="+strconv.Itoa(crlSetShippedLimit)+"\n")) {
+		t.Fatalf("%s does not set CHECK_LIMIT=%d", script, crlSetShippedLimit)
+	}
+}
+
+// The script as it ships, unchanged: the limit it says it has is the limit it keeps. One row, two minutes (the mutation proof leaves it out:
+// run-mutations.sh passes -test.skip DeadlineShippedLimit, and the pinned limit above is what stands in for it there).
+func TestCRLSetDeadlineShippedLimit(t *testing.T) {
+	crlSetDeadlineRun(t, crlSetScript(t), crlSetShippedLimit, "verify", shimHang, true, crlSetFixture(t, "ca-good.pem"), crlSetFixture(t, "crl-good.pem"))
 }

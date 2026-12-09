@@ -19,11 +19,18 @@ trap restore EXIT
 
 echo "openssl: $(openssl version)"
 echo "baseline:"
-"$BIN" -test.count=1 -test.v -test.run CRLSet >/tmp/crlset-base.out 2>&1
-echo "  exit $?  subtests passed: $(grep -c '^    --- PASS' /tmp/crlset-base.out)  failed: $(grep -c -e '--- FAIL' /tmp/crlset-base.out)"
+"$BIN" -test.count=1 -test.v -test.run CRLSet -test.skip DeadlineShippedLimit >/tmp/crlset-base.out 2>&1
+rc=$?; echo "  exit $rc  subtests passed: $(grep -c '^    --- PASS' /tmp/crlset-base.out)  skipped: $(grep -c '^    --- SKIP' /tmp/crlset-base.out)  failed: $(grep -c -e '--- FAIL' /tmp/crlset-base.out)"
 
 caught=0
 total=0
+REPLACE_ALL=0
+# the same, replacing every occurrence of the old text
+mutate_all() {
+  REPLACE_ALL=1
+  mutate "$@"
+  REPLACE_ALL=0
+}
 # id | rule | description | old text (one line of the script, literal) | new text
 mutate() {
   local id=$1 rule=$2 desc=$3 old=$4 new=$5
@@ -35,11 +42,16 @@ mutate() {
     echo "$id: THE OLD TEXT IS NOT IN THE SCRIPT: $old"
     return
   fi
-  printf '%s\n' "${content/"$old"/"$new"}" >"$SCRIPT"
+  if [ "${REPLACE_ALL:-0}" = 1 ]; then
+    printf '%s\n' "${content//"$old"/"$new"}" >"$SCRIPT"
+  else
+    printf '%s\n' "${content/"$old"/"$new"}" >"$SCRIPT"
+  fi
   if cmp -s "$SCRIPT" "$SAVED"; then echo "$id: the mutation changed nothing"; return; fi
-  "$BIN" -test.count=1 -test.v -test.run CRLSet >/tmp/crlset-mut.out 2>&1
+  "$BIN" -test.count=1 -test.v -test.run CRLSet -test.skip DeadlineShippedLimit >/tmp/crlset-mut.out 2>&1
   local rc=$? failed
-  failed=$(grep -e '--- FAIL' /tmp/crlset-mut.out | grep '^    ' | sed -e 's/^ *--- FAIL: //' -e 's/ (.*//')
+  # the failing subtests, and the failing top-level tests that have no subtest of their own
+  failed=$(awk '/^--- FAIL:/ { top[$3] = 1 } /^    --- FAIL:/ { n = $3; print n; sub(/\/.*/, "", n); hassub[n] = 1 } END { for (t in top) if (!(t in hassub)) print t }' /tmp/crlset-mut.out)
   local n
   n=$(printf '%s' "$failed" | grep -c . || true)
   echo
@@ -118,5 +130,35 @@ mutate M5d "x" "the status of the signature check is not looked at" \
         cannot "openssl ended with status $SSL_RC while it checked' 'if false; then
         cannot "openssl ended with status $SSL_RC while it checked'
 
+# ---- rule 4, written after the verifier's independent mutant (QA-v060.md, Commit A, item 3) got through the first 24
+mutate M4c 4 "an expired CRL of a key is ignored once a signed CRL of that key has been counted (the verifier's mutant)" \
+  '    if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))' '    if [ -n "${SIGNED["$j,$k"]:-}" ] && { [ "$count" -eq 0 ] || [ "${CRL_NEXT[j]}" -ge "$NOW" ]; }; then
+      count=$((count + 1))'
+mutate M4d 4 "an expired CRL is never counted as a CRL of its key (so it is never a second one)" \
+  '    if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))' '    if [ -n "${SIGNED["$j,$k"]:-}" ] && [ "${CRL_NEXT[j]}" -ge "$NOW" ]; then
+      count=$((count + 1))'
+mutate M4e 4 "an expired CRL of a key is ignored unless it is the last CRL of the file (position decides: the verifier's mutant the other way round)" \
+  '    if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))' '    if [ -n "${SIGNED["$j,$k"]:-}" ] && { [ "${CRL_NEXT[j]}" -ge "$NOW" ] || [ "$j" -eq "$CRL_N" ]; }; then
+      count=$((count + 1))'
+
+# ---- the deadline
+mutate M6a "x" "the watchdog never fires (it waits for the script to end instead of for the limit)" \
+  '  while [ "$SECONDS" -lt "$end" ]; do' '  while true; do'
+mutate M6b "x" "the limit is ten times longer" \
+  'CHECK_LIMIT=120' 'CHECK_LIMIT=1200'
+mutate M6c "x" "a timeout is reported as a rule refusal (exit 1) and not as cannot-tell" \
+  'cannot "the check did not finish within $CHECK_LIMIT seconds"' 'refuse "the check did not finish within $CHECK_LIMIT seconds"'
+mutate_all M6d "x" "the child is killed alone, not with its process group (the wrapper that started something leaves it behind)" \
+  'kill -KILL -- "-$p" 2>/dev/null' ':'
+mutate M6e "x" "the handler of SIGUSR1 is not there (the signal would end the script with no line)" \
+  "trap 'deadline' USR1" ':'
+mutate_all M6f "x" "the file the watchdog leaves is not looked at (a script that cannot trap SIGUSR1 learns nothing)" \
+  '[ ! -e "$WORK/deadline" ] || deadline' ':'
+mutate M6g "x" "the watchdog is not stopped when the script ends" \
+  'for p in "$CHILD" "$WD"; do' 'for p in "$CHILD"; do'
+
 echo
-echo "SUMMARY: $total mutations run, $caught caught, $((total - caught)) not caught"
+echo "SUMMARY: $total variants run, $caught caught, $((total - caught)) not caught (the variants listed in MAPPING.md; not a claim about every possible mistake)"

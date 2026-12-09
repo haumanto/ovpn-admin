@@ -1,90 +1,223 @@
-# GO TEST CONTAINER run, 2026-12-09T04:14:16Z
-$ docker run --rm -v "$PWD":/src -w /src -v tba0c-gomod:/go/pkg/mod -v tba0c-gocache:/root/.cache/go-build rw-gotest-sqlite:latest sh -c 'openssl version; go build ./... ; echo build exit=$?; go test -count=1 -v -run CRLSet ./'
+# GO TEST CONTAINER run (root), 2026-12-09T07:07:21Z
+$ docker run --rm -v "$PWD":/src -w /src -v tba0c-gomod:/go/pkg/mod -v tba0c-gocache:/root/.cache/go-build rw-gotest-sqlite:latest sh -c 'openssl version; bash --version | head -1; id; go test -count=1 -v -run CRLSet ./'
 OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)
 GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)
-/usr/bin/awk -> /etc/alternatives/awk
-0
-go build ./... exit=0
---- PASS: TestCRLSetFixtureRows (15.50s)
-    --- PASS: TestCRLSetFixtureRows/control_two_crls_one_per_key (0.27s)
-    --- PASS: TestCRLSetFixtureRows/control_crl_order_does_not_matter (0.26s)
-    --- PASS: TestCRLSetFixtureRows/control_ca_order_does_not_matter (0.23s)
-    --- PASS: TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls (0.32s)
-    --- PASS: TestCRLSetFixtureRows/same_certificate_twice_is_one_key (0.43s)
-    --- PASS: TestCRLSetFixtureRows/many_certificates_many_keys (3.57s)
-    --- PASS: TestCRLSetFixtureRows/a_root_crl_only (0.21s)
-    --- PASS: TestCRLSetFixtureRows/b_issuing_crl_only (0.21s)
-    --- PASS: TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing (0.34s)
-    --- PASS: TestCRLSetFixtureRows/d_unrelated_crl_as_a_third (0.24s)
-    --- PASS: TestCRLSetFixtureRows/e_empty_crl_file (0.18s)
-    --- PASS: TestCRLSetFixtureRows/f_crl_file_cut_off_inside_a_pem_block (0.30s)
-    --- PASS: TestCRLSetFixtureRows/g_two_crls_of_one_key (0.27s)
-    --- PASS: TestCRLSetFixtureRows/h_expired_issuing_crl (0.23s)
-    --- PASS: TestCRLSetFixtureRows/h_expired_root_crl (0.22s)
-    --- PASS: TestCRLSetFixtureRows/i_one_more_ca_certificate_without_a_crl (0.35s)
-    --- PASS: TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key (0.23s)
+uid=0(root) gid=0(root) groups=0(root)
+=== RUN   TestCRLSetFixtureRows
+=== RUN   TestCRLSetFixtureRows/control_two_crls_one_per_key
+=== RUN   TestCRLSetFixtureRows/control_crl_order_does_not_matter
+=== RUN   TestCRLSetFixtureRows/control_ca_order_does_not_matter
+=== RUN   TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls
+=== RUN   TestCRLSetFixtureRows/same_certificate_twice_is_one_key
+=== RUN   TestCRLSetFixtureRows/many_certificates_many_keys
+=== RUN   TestCRLSetFixtureRows/a_root_crl_only
+=== RUN   TestCRLSetFixtureRows/b_issuing_crl_only
+=== RUN   TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+=== RUN   TestCRLSetFixtureRows/d_unrelated_crl_as_a_third
+=== RUN   TestCRLSetFixtureRows/e_empty_crl_file
+=== RUN   TestCRLSetFixtureRows/f_crl_file_cut_off_inside_a_pem_block
+=== RUN   TestCRLSetFixtureRows/g_two_crls_of_one_key
+=== RUN   TestCRLSetFixtureRows/h_expired_issuing_crl
+=== RUN   TestCRLSetFixtureRows/h_expired_root_crl
+=== RUN   TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key
+=== RUN   TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key
+=== RUN   TestCRLSetFixtureRows/i_one_more_ca_certificate_without_a_crl
+=== RUN   TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key
+=== RUN   TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_other_kind_of_key
+=== RUN   TestCRLSetFixtureRows/j_imposter_in_place_of_root
+=== RUN   TestCRLSetFixtureRows/j_imposter_as_a_third_crl
+=== RUN   TestCRLSetFixtureRows/third_copy_of_one_of_the_two_crls
+=== RUN   TestCRLSetFixtureRows/right_key_wrong_name_does_not_serve_the_key
+=== RUN   TestCRLSetFixtureRows/one_key_two_subjects
+=== RUN   TestCRLSetFixtureRows/empty_ca_file
+=== RUN   TestCRLSetFixtureRows/position_of_the_certificate_in_a_32_certificate_file
+=== RUN   TestCRLSetFixtureRows/ca_file_with_text_outside_pem_blocks
+=== RUN   TestCRLSetFixtureRows/crl_file_with_text_outside_pem_blocks
+=== RUN   TestCRLSetFixtureRows/ca_file_cut_off_inside_a_pem_block
+=== RUN   TestCRLSetFixtureRows/ca_file_with_a_second_begin_line_before_the_end
+=== RUN   TestCRLSetFixtureRows/ca_file_begin_and_end_lines_do_not_match
+=== RUN   TestCRLSetFixtureRows/crl_file_with_a_second_begin_line_before_the_end
+=== RUN   TestCRLSetFixtureRows/crl_file_begin_and_end_lines_do_not_match
+=== RUN   TestCRLSetFixtureRows/ca_block_that_does_not_parse
+=== RUN   TestCRLSetFixtureRows/crl_block_that_does_not_parse
+=== RUN   TestCRLSetFixtureRows/ca_file_block_that_is_a_crl
+=== RUN   TestCRLSetFixtureRows/crl_file_block_that_is_a_certificate
+=== RUN   TestCRLSetFixtureRows/ca_file_certificate_that_is_not_a_ca
+--- PASS: TestCRLSetFixtureRows (17.13s)
+    --- PASS: TestCRLSetFixtureRows/control_two_crls_one_per_key (0.47s)
+    --- PASS: TestCRLSetFixtureRows/control_crl_order_does_not_matter (0.25s)
+    --- PASS: TestCRLSetFixtureRows/control_ca_order_does_not_matter (0.25s)
+    --- PASS: TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls (0.37s)
+    --- PASS: TestCRLSetFixtureRows/same_certificate_twice_is_one_key (0.40s)
+    --- PASS: TestCRLSetFixtureRows/many_certificates_many_keys (3.63s)
+    --- PASS: TestCRLSetFixtureRows/a_root_crl_only (0.35s)
+    --- PASS: TestCRLSetFixtureRows/b_issuing_crl_only (0.24s)
+    --- PASS: TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing (0.32s)
+    --- PASS: TestCRLSetFixtureRows/d_unrelated_crl_as_a_third (0.34s)
+    --- PASS: TestCRLSetFixtureRows/e_empty_crl_file (0.26s)
+    --- PASS: TestCRLSetFixtureRows/f_crl_file_cut_off_inside_a_pem_block (0.20s)
+    --- PASS: TestCRLSetFixtureRows/g_two_crls_of_one_key (0.32s)
+    --- PASS: TestCRLSetFixtureRows/h_expired_issuing_crl (0.36s)
+    --- PASS: TestCRLSetFixtureRows/h_expired_root_crl (0.41s)
+    --- PASS: TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key (0.43s)
+    --- PASS: TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key (0.33s)
+    --- PASS: TestCRLSetFixtureRows/i_one_more_ca_certificate_without_a_crl (0.30s)
+    --- PASS: TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key (0.26s)
     --- PASS: TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_other_kind_of_key (0.23s)
-    --- PASS: TestCRLSetFixtureRows/j_imposter_in_place_of_root (0.28s)
-    --- PASS: TestCRLSetFixtureRows/j_imposter_as_a_third_crl (0.25s)
-    --- PASS: TestCRLSetFixtureRows/third_copy_of_one_of_the_two_crls (0.28s)
-    --- PASS: TestCRLSetFixtureRows/right_key_wrong_name_does_not_serve_the_key (0.24s)
-    --- PASS: TestCRLSetFixtureRows/one_key_two_subjects (0.33s)
-    --- PASS: TestCRLSetFixtureRows/empty_ca_file (0.11s)
-    --- PASS: TestCRLSetFixtureRows/position_of_the_certificate_in_a_32_certificate_file (3.87s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_with_text_outside_pem_blocks (0.08s)
-    --- PASS: TestCRLSetFixtureRows/crl_file_with_text_outside_pem_blocks (0.22s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_cut_off_inside_a_pem_block (0.05s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_with_a_second_begin_line_before_the_end (0.05s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_begin_and_end_lines_do_not_match (0.05s)
-    --- PASS: TestCRLSetFixtureRows/crl_file_with_a_second_begin_line_before_the_end (0.21s)
-    --- PASS: TestCRLSetFixtureRows/crl_file_begin_and_end_lines_do_not_match (0.33s)
-    --- PASS: TestCRLSetFixtureRows/ca_block_that_does_not_parse (0.21s)
-    --- PASS: TestCRLSetFixtureRows/crl_block_that_does_not_parse (0.23s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_block_that_is_a_crl (0.17s)
-    --- PASS: TestCRLSetFixtureRows/crl_file_block_that_is_a_certificate (0.20s)
-    --- PASS: TestCRLSetFixtureRows/ca_file_certificate_that_is_not_a_ca (0.27s)
---- PASS: TestCRLSetUnreadableFiles (0.63s)
-    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_missing (0.22s)
+    --- PASS: TestCRLSetFixtureRows/j_imposter_in_place_of_root (0.24s)
+    --- PASS: TestCRLSetFixtureRows/j_imposter_as_a_third_crl (0.29s)
+    --- PASS: TestCRLSetFixtureRows/third_copy_of_one_of_the_two_crls (0.37s)
+    --- PASS: TestCRLSetFixtureRows/right_key_wrong_name_does_not_serve_the_key (0.30s)
+    --- PASS: TestCRLSetFixtureRows/one_key_two_subjects (0.39s)
+    --- PASS: TestCRLSetFixtureRows/empty_ca_file (0.19s)
+    --- PASS: TestCRLSetFixtureRows/position_of_the_certificate_in_a_32_certificate_file (3.60s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_with_text_outside_pem_blocks (0.04s)
+    --- PASS: TestCRLSetFixtureRows/crl_file_with_text_outside_pem_blocks (0.18s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_cut_off_inside_a_pem_block (0.06s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_with_a_second_begin_line_before_the_end (0.06s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_begin_and_end_lines_do_not_match (0.06s)
+    --- PASS: TestCRLSetFixtureRows/crl_file_with_a_second_begin_line_before_the_end (0.23s)
+    --- PASS: TestCRLSetFixtureRows/crl_file_begin_and_end_lines_do_not_match (0.19s)
+    --- PASS: TestCRLSetFixtureRows/ca_block_that_does_not_parse (0.16s)
+    --- PASS: TestCRLSetFixtureRows/crl_block_that_does_not_parse (0.21s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_block_that_is_a_crl (0.23s)
+    --- PASS: TestCRLSetFixtureRows/crl_file_block_that_is_a_certificate (0.33s)
+    --- PASS: TestCRLSetFixtureRows/ca_file_certificate_that_is_not_a_ca (0.26s)
+=== RUN   TestCRLSetUnreadableFiles
+=== RUN   TestCRLSetUnreadableFiles/k_crl_file_missing
+=== RUN   TestCRLSetUnreadableFiles/k_ca_file_missing
+=== RUN   TestCRLSetUnreadableFiles/k_crl_file_directory
+=== RUN   TestCRLSetUnreadableFiles/k_ca_file_directory
+=== RUN   TestCRLSetUnreadableFiles/k_crl_file_dangling_link
+=== RUN   TestCRLSetUnreadableFiles/k_ca_file_dangling_link
+=== RUN   TestCRLSetUnreadableFiles/k_crl_file_no_read_permission
+    crl_set_check_test.go:329: NOT RUN under root: root reads a mode-000 file, so the file is readable and the case does not exist
+=== RUN   TestCRLSetUnreadableFiles/k_ca_file_no_read_permission
+    crl_set_check_test.go:336: NOT RUN under root: root reads a mode-000 file, so the file is readable and the case does not exist
+--- PASS: TestCRLSetUnreadableFiles (0.73s)
+    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_missing (0.17s)
     --- PASS: TestCRLSetUnreadableFiles/k_ca_file_missing (0.03s)
-    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_directory (0.18s)
-    --- PASS: TestCRLSetUnreadableFiles/k_ca_file_directory (0.02s)
-    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_dangling_link (0.15s)
-    --- PASS: TestCRLSetUnreadableFiles/k_ca_file_dangling_link (0.02s)
---- PASS: TestCRLSetOpenSSLTrouble (2.13s)
-    --- PASS: TestCRLSetOpenSSLTrouble/control_real_openssl_on_a_controlled_path (0.22s)
+    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_directory (0.19s)
+    --- PASS: TestCRLSetUnreadableFiles/k_ca_file_directory (0.06s)
+    --- PASS: TestCRLSetUnreadableFiles/k_crl_file_dangling_link (0.23s)
+    --- PASS: TestCRLSetUnreadableFiles/k_ca_file_dangling_link (0.03s)
+    --- SKIP: TestCRLSetUnreadableFiles/k_crl_file_no_read_permission (0.00s)
+    --- SKIP: TestCRLSetUnreadableFiles/k_ca_file_no_read_permission (0.00s)
+=== RUN   TestCRLSetOpenSSLTrouble
+=== RUN   TestCRLSetOpenSSLTrouble/control_real_openssl_on_a_controlled_path
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_not_on_path
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_0_and_prints_nothing
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_3
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_stub_killed_by_a_signal
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_stub_says_verify_OK_and_ends_0
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_nothing_and_0
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_but_status_1
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_status_3
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_and_verify_failure_together
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_failure_but_status_3
+=== RUN   TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_some_other_words_and_status_1
+--- PASS: TestCRLSetOpenSSLTrouble (2.27s)
+    --- PASS: TestCRLSetOpenSSLTrouble/control_real_openssl_on_a_controlled_path (0.24s)
     --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_not_on_path (0.01s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_0_and_prints_nothing (0.04s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_3 (0.04s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_killed_by_a_signal (0.06s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_0_and_prints_nothing (0.05s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_3 (0.07s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_killed_by_a_signal (0.05s)
     --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_stub_says_verify_OK_and_ends_0 (0.05s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0 (0.29s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_nothing_and_0 (0.26s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_but_status_1 (0.27s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_status_3 (0.25s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_and_verify_failure_together (0.22s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_failure_but_status_3 (0.19s)
-    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_some_other_words_and_status_1 (0.22s)
---- PASS: TestCRLSetNoDateException (0.31s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0 (0.26s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_nothing_and_0 (0.24s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_but_status_1 (0.37s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_status_3 (0.20s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_and_verify_failure_together (0.25s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_failure_but_status_3 (0.25s)
+    --- PASS: TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_some_other_words_and_status_1 (0.21s)
+=== RUN   TestCRLSetNoDateException
+=== RUN   TestCRLSetNoDateException/allow_expired_flag_is_not_an_argument
+=== RUN   TestCRLSetNoDateException/environment_cannot_admit_an_expired_crl
+--- PASS: TestCRLSetNoDateException (0.26s)
     --- PASS: TestCRLSetNoDateException/allow_expired_flag_is_not_an_argument (0.03s)
-    --- PASS: TestCRLSetNoDateException/environment_cannot_admit_an_expired_crl (0.28s)
+    --- PASS: TestCRLSetNoDateException/environment_cannot_admit_an_expired_crl (0.23s)
+=== RUN   TestCRLSetEnvironmentDoesNotChangeTheVerdict
+=== RUN   TestCRLSetEnvironmentDoesNotChangeTheVerdict/pass_stays_a_pass
+=== RUN   TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused
 --- PASS: TestCRLSetEnvironmentDoesNotChangeTheVerdict (0.46s)
-    --- PASS: TestCRLSetEnvironmentDoesNotChangeTheVerdict/pass_stays_a_pass (0.20s)
-    --- PASS: TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused (0.26s)
---- PASS: TestCRLSetArguments (0.22s)
+    --- PASS: TestCRLSetEnvironmentDoesNotChangeTheVerdict/pass_stays_a_pass (0.19s)
+    --- PASS: TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused (0.27s)
+=== RUN   TestCRLSetArguments
+=== RUN   TestCRLSetArguments/none
+=== RUN   TestCRLSetArguments/only_ca
+=== RUN   TestCRLSetArguments/only_crl
+=== RUN   TestCRLSetArguments/ca_without_value
+=== RUN   TestCRLSetArguments/ca_twice
+=== RUN   TestCRLSetArguments/crl_twice
+=== RUN   TestCRLSetArguments/empty_path
+=== RUN   TestCRLSetArguments/positional
+=== RUN   TestCRLSetArguments/equals_form
+=== RUN   TestCRLSetArguments/path_with_a_newline_stays_one_line
+--- PASS: TestCRLSetArguments (0.25s)
     --- PASS: TestCRLSetArguments/none (0.01s)
     --- PASS: TestCRLSetArguments/only_ca (0.01s)
     --- PASS: TestCRLSetArguments/only_crl (0.00s)
     --- PASS: TestCRLSetArguments/ca_without_value (0.01s)
     --- PASS: TestCRLSetArguments/ca_twice (0.00s)
-    --- PASS: TestCRLSetArguments/crl_twice (0.01s)
+    --- PASS: TestCRLSetArguments/crl_twice (0.00s)
     --- PASS: TestCRLSetArguments/empty_path (0.01s)
     --- PASS: TestCRLSetArguments/positional (0.01s)
-    --- PASS: TestCRLSetArguments/equals_form (0.00s)
-    --- PASS: TestCRLSetArguments/path_with_a_newline_stays_one_line (0.16s)
-    crl_set_check_test.go:469: 32 certificates, 32 CRLs: 4.003020108s
-    crl_set_check_test.go:479: 80 certificates of 2 keys: 6.20795431s
---- PASS: TestCRLSetLargeCAFile (10.28s)
---- PASS: TestCRLSetCRLFLineEndings (0.20s)
+    --- PASS: TestCRLSetArguments/equals_form (0.01s)
+    --- PASS: TestCRLSetArguments/path_with_a_newline_stays_one_line (0.20s)
+=== RUN   TestCRLSetLargeCAFile
+    crl_set_check_test.go:512: 32 certificates, 32 CRLs: 3.932410338s
+    crl_set_check_test.go:522: 80 certificates of 2 keys: 6.640304113s
+--- PASS: TestCRLSetLargeCAFile (10.70s)
+=== RUN   TestCRLSetCRLFLineEndings
+--- PASS: TestCRLSetCRLFLineEndings (0.46s)
+=== RUN   TestCRLSetDeadline
+=== RUN   TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check
+    crl_set_check_test.go:725: limit 3 s: exit 2 after 3.093 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:725: no process left: recorded pids [1966] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+    crl_set_check_test.go:725: limit 3 s: exit 2 after 3.053 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:725: no process left: recorded pids [1989 1990] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate
+    crl_set_check_test.go:725: limit 3 s: exit 2 after 3.070 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:725: no process left: recorded pids [2005] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl
+    crl_set_check_test.go:725: limit 3 s: exit 2 after 3.051 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:725: no process left: recorded pids [2024] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit
+    crl_set_check_test.go:725: limit 3 s: exit 2 after 3.031 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:725: no process left: recorded pids [2040 2043] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/control_a_late_signature_check_inside_the_limit_passes
+    crl_set_check_test.go:730: limit 5 s: exit 0 after 2.354 s; stderr ""
+    crl_set_check_test.go:730: no process left: recorded pids [2070 2073] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/control_a_wrapper_that_adds_nothing_passes
+    crl_set_check_test.go:733: limit 3 s: exit 0 after 0.345 s; stderr ""
+    crl_set_check_test.go:733: no process left: recorded pids [2098 2099] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/control_a_rule_refusal_is_unchanged_by_the_deadline
+=== RUN   TestCRLSetDeadline/sleep_missing_is_cannot_tell
+=== RUN   TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored
+    crl_set_check_test.go:763: limit 3 s: exit 2 after 3.066 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 3 seconds\n"
+    crl_set_check_test.go:763: no process left: recorded pids [2146] are all gone, and none has the script or the wrapper in its command line
+=== RUN   TestCRLSetDeadline/terminated_from_outside_while_openssl_hangs_leaves_nothing_running
+    crl_set_check_test.go:803: TERM sent; exit 2 after 0.010 s; stderr "ERROR: the CRL-to-CA check could not decide: interrupted\n"
+--- PASS: TestCRLSetDeadline (23.49s)
+    --- PASS: TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check (3.31s)
+    --- PASS: TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child (3.26s)
+    --- PASS: TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate (3.29s)
+    --- PASS: TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl (3.26s)
+    --- PASS: TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit (3.24s)
+    --- PASS: TestCRLSetDeadline/control_a_late_signature_check_inside_the_limit_passes (2.56s)
+    --- PASS: TestCRLSetDeadline/control_a_wrapper_that_adds_nothing_passes (0.55s)
+    --- PASS: TestCRLSetDeadline/control_a_rule_refusal_is_unchanged_by_the_deadline (0.25s)
+    --- PASS: TestCRLSetDeadline/sleep_missing_is_cannot_tell (0.02s)
+    --- PASS: TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored (3.27s)
+    --- PASS: TestCRLSetDeadline/terminated_from_outside_while_openssl_hangs_leaves_nothing_running (0.47s)
+=== RUN   TestCRLSetDeadlineLimitIsPinned
+--- PASS: TestCRLSetDeadlineLimitIsPinned (0.00s)
+=== RUN   TestCRLSetDeadlineShippedLimit
+    crl_set_check_test.go:827: limit 120 s: exit 2 after 120.034 s; stderr "ERROR: the CRL-to-CA check could not decide: the check did not finish within 120 seconds\n"
+    crl_set_check_test.go:827: no process left: recorded pids [2191] are all gone, and none has the script or the wrapper in its command line
+--- PASS: TestCRLSetDeadlineShippedLimit (120.27s)
 PASS
-ok  	ovpn-admin	29.786s
+ok  	ovpn-admin	176.108s
 go test exit=0

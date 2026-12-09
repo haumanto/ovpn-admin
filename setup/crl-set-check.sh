@@ -9,6 +9,13 @@
 #   exit 2  the check could not tell. One line on stderr: ERROR: the CRL-to-CA check could not decide: <cause>
 #           This is a refusal, never a pass.
 #
+# The whole run is bounded in time (CHECK_LIMIT seconds of wall clock, below). A wedged openssl must not leave the caller waiting with nothing
+# said: when the limit passes, the check kills what it is waiting for and exits 2 with the one line "ERROR: the CRL-to-CA check could not decide:
+# the check did not finish within <N> seconds". How: the script runs with job control (set -m), so every openssl it starts is its own process
+# group; a watchdog, at the limit, kills the process group of the child the script waits for and tells the script (a signal, and a file), and
+# the script refuses. The waits are the builtin "wait", which a signal interrupts at once. The tools used for this are bash builtins (set, trap,
+# wait, kill, read) and sleep.
+#
 # The rule (5.5): every certificate in the CA file can issue a client certificate, so each distinct public key among them needs a CRL of its own
 # key in the CRL file.
 #   1. every PEM block of the CA file is a certificate that parses and is a CA (basicConstraints CA:TRUE);
@@ -35,6 +42,10 @@
 # OpenSSL variables that change what a call does (OPENSSL_CONF and the like) are removed, and every call gets an empty configuration. TMPDIR only
 # decides where the temp directory is. The script writes nowhere else, and removes the temp directory on every way out.
 set -Eeuo pipefail
+# Job control: each background command is its own process group, so that the deadline can kill an openssl AND anything it started. The one
+# line of an exit goes to fd 9, a copy of stderr taken here: the handler of the deadline runs inside the group that silences "Killed" notices.
+set -m
+exec 9>&2
 
 LC_ALL=C
 export LC_ALL
@@ -45,12 +56,35 @@ OPENSSL_CONF=/dev/null
 export OPENSSL_CONF
 
 MAX_BLOCKS=200
+# The wall-clock limit of the whole run, in seconds. Measured (testdata/crlset/runs/timing-e1f4ee2-plus-deadline.txt, under a host load of 3 to 5 on
+# 6 CPUs): the largest fixture (32 certificates, 32 CRLs) takes 1.9 to 4.0 s, and the most the 200-block limit allows (200 certificates and 200
+# CRLs, about 600 openssl calls) takes 10.8 to 22.3 s, on the host, in the Go test container and on the shipped alpine:3.24. 120 s is 5 times the
+# slowest of those and 30 times the largest fixture: a cold container on a slow host still passes, a wedged openssl is a refusal within two minutes.
+CHECK_LIMIT=120
 P1='ERROR: the CRL file does not match the CA file: '
 P2='ERROR: the CRL-to-CA check could not decide: '
 
 WORK=''
+MAIN=$$
+CHILD=0   # the pid (and process group) of the one openssl or awk the script is waiting for, 0 when none
+WD=0      # the pid (and process group) of the watchdog, 0 when none
+
+# Kill what is still running that the script started: the child it waits for (its whole process group: a wrapper that started something else
+# leaves nothing behind) and the watchdog. Prints nothing, and never fails.
+stop_children() {
+  local p
+  for p in "$CHILD" "$WD"; do
+    if [ "$p" != 0 ]; then
+      kill -KILL -- "-$p" 2>/dev/null || true
+      kill -KILL "$p" 2>/dev/null || true
+    fi
+  done
+  CHILD=0
+  WD=0
+}
 
 cleanup() {
+  stop_children
   if [ -n "$WORK" ]; then
     rm -rf -- "$WORK" 2>/dev/null || true
   fi
@@ -63,18 +97,27 @@ clean() {
   printf '%s' "${s:0:200}"
 }
 
-# fail <status> <prefix> <cause>: the one line, then out. Everything that is printed passes through here.
+# fail <status> <prefix> <cause>: the one line, then out. Everything that is printed passes through here. Once it runs, no signal may start a
+# second line.
 fail() {
   local status=$1 prefix=$2 cause=$3
   trap - ERR
-  printf '%s%s\n' "$prefix" "$cause" >&2
+  trap '' INT TERM HUP USR1
+  printf '%s%s\n' "$prefix" "$cause" >&9
   exit "$status"
 }
 refuse() { fail 1 "$P1" "$1"; }
 cannot() { fail 2 "$P2" "$1"; }
 
+# The limit has passed (the watchdog sent SIGUSR1): kill the child, then refuse.
+deadline() {
+  stop_children
+  cannot "the check did not finish within $CHECK_LIMIT seconds"
+}
+
 trap 'cleanup' EXIT
 trap 'cannot "interrupted"' INT TERM HUP
+trap 'deadline' USR1
 trap 'cannot "the check failed inside itself (line $LINENO) and gave no verdict"' ERR
 
 # ---- arguments: exactly --ca <file> --crl <file>, nothing else
@@ -109,7 +152,7 @@ CA_S=$(clean "$CA")
 CRL_S=$(clean "$CRL")
 
 # ---- tools
-for tool in awk mktemp mkdir date rm; do
+for tool in awk mktemp mkdir date rm sleep; do
   command -v "$tool" >/dev/null 2>&1 || cannot "the tool \"$tool\" is not available on PATH"
 done
 command -v openssl >/dev/null 2>&1 || cannot "the openssl tool is not available on PATH"
@@ -117,8 +160,51 @@ command -v openssl >/dev/null 2>&1 || cannot "the openssl tool is not available 
 WORK=$(mktemp -d 2>/dev/null) || cannot "cannot make a temporary directory"
 [ -d "$WORK" ] || cannot "cannot make a temporary directory"
 
+# ---- the deadline: from here the run has CHECK_LIMIT seconds. The watchdog is a background job (its own process group, so that its sleep dies with
+# it) that looks once a second, goes away at once when this script is gone, and when the limit has passed does three things, none of which
+# prints: it writes $WORK/deadline, kills the process group named in $WORK/child (the openssl or awk the script is waiting for), and sends this
+# script SIGUSR1. The signal interrupts a wait at once, even on a child that will not die; the file is what a script that was started with
+# SIGUSR1 ignored (it cannot be trapped then) finds when its wait ends. Either way the way out is the same: deadline().
+(
+  trap - ERR EXIT INT TERM HUP USR1
+  set +e
+  end=$((SECONDS + CHECK_LIMIT))
+  while [ "$SECONDS" -lt "$end" ]; do
+    sleep 1
+    kill -0 "$MAIN" 2>/dev/null || exit 0
+  done
+  : >"$WORK/deadline"
+  p=''
+  read -r p <"$WORK/child" 2>/dev/null
+  if [ -n "$p" ]; then
+    kill -KILL -- "-$p" 2>/dev/null
+    kill -KILL "$p" 2>/dev/null
+  fi
+  kill -USR1 "$MAIN" 2>/dev/null
+  exit 0
+) >/dev/null 2>&1 </dev/null 9>&- &
+WD=$!
+disown "$WD" 2>/dev/null || true
+
 NOW=$(date -u +%Y%m%d%H%M%S 2>/dev/null) || cannot "cannot read the clock"
 [[ $NOW =~ ^[0-9]{14}$ ]] || cannot "cannot read the clock"
+
+# The one background child (CHILD) was just started: record it for the watchdog, and see that the limit has not passed already.
+spawned() {
+  CHILD=$1
+  printf '%s\n' "$CHILD" >"$WORK/child"
+  [ ! -e "$WORK/deadline" ] || deadline
+}
+
+# Wait for CHILD and give back its status. A signal interrupts the builtin "wait" at once: that is how the deadline gets through. The group's
+# 2>/dev/null is for bash itself: it prints "Killed" for a child that died of a signal, and that is not the one line.
+wait_child() {
+  local rc=0
+  { wait "$CHILD"; } 2>/dev/null || rc=$?
+  CHILD=0
+  [ ! -e "$WORK/deadline" ] || deadline
+  return "$rc"
+}
 
 # ---- openssl, one call, output (stdout and stderr together) into a file. Sets SSL_RC. It never triggers errexit and never reads stdin.
 SSL_RC=0
@@ -126,8 +212,9 @@ run_ssl() {
   local out=$1
   shift
   SSL_RC=0
-  # the group's 2>/dev/null is for bash itself: it prints "Killed" for a child that died of a signal, and that is not the one line
-  { openssl "$@" >"$out" 2>&1 </dev/null; } 2>/dev/null || SSL_RC=$?
+  openssl "$@" >"$out" 2>&1 </dev/null 9>&- &
+  spawned $!
+  wait_child || SSL_RC=$?
 }
 
 # ---- split a file into its PEM blocks: $2/1.pem, $2/2.pem, ... one block each, and $2/count. A single pass, nothing is read into a variable.
@@ -172,7 +259,9 @@ split_pem() {
       print n + 0 > (dir "/count")
       close(dir "/count")
     }
-  ' <&3 >/dev/null 2>&1 || rc=$?
+  ' <&3 >/dev/null 2>&1 9>&- &
+  spawned $!
+  wait_child || rc=$?
   exec 3<&-
   if [ -s "$dir/problem" ]; then
     local word num

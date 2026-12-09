@@ -176,6 +176,10 @@ cat root.crl issuing.crl unrelated.crl >"$OUT/crl-unrelated-third.pem"   # (d)
 cat root.crl issuing.crl issuing-2.crl >"$OUT/crl-two-of-one-key.pem"    # (g)
 cat root.crl issuing-expired.crl >"$OUT/crl-expired-issuing.pem"         # (h)
 cat root-expired.crl issuing.crl >"$OUT/crl-expired-root.pem"            # (h)
+# (h) with a valid CRL of the issuing key already in the file: the genuine expired issuing CRL beside the valid one, in both orders. Two CRLs are
+# signed by one key, so the file is refused for that (naming both), and an expired one must not be waved through for being the second (or the first).
+cat root.crl issuing.crl issuing-expired.crl >"$OUT/crl-good-then-expired-issuing.pem"
+cat root.crl issuing-expired.crl issuing.crl >"$OUT/crl-expired-then-good-issuing.pem"
 cat root.crl imp-issuing-rsa.crl >"$OUT/crl-imposter-instead-of-issuing.pem"      # (j) same kind of key as the issuing one
 cat root.crl issuing.crl imp-issuing-rsa.crl >"$OUT/crl-imposter-third.pem"       # (j) as a third
 cat root.crl imp-issuing-ec.crl >"$OUT/crl-imposter-ec-instead-of-issuing.pem"    # (j) another kind of key

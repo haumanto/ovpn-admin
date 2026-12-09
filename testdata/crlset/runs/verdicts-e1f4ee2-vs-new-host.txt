@@ -1,0 +1,5 @@
+rows in the fixture table of e1f4ee2: 37
+expected by the table : {0: 6, 1: 18, 2: 13}
+old script (e1f4ee2)  : {0: 6, 1: 18, 2: 13}
+new script            : {0: 6, 1: 18, 2: 13}
+rows whose exit status, stdout or stderr differ between old and new, or from the table: 0

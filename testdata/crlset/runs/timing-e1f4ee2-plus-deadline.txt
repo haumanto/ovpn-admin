@@ -1,0 +1,56 @@
+# TIMING of setup/crl-set-check.sh, 2026-12-09T06:29:07Z. The largest fixture is ca-many.pem + crl-many.pem (32 certificates, 32 CRLs);
+# the 200-block case is the most the MAX_BLOCKS limit lets in (200 certificates, 200 CRLs, about 600 openssl calls). CHECK_LIMIT is 120 s.
+
+=== host
+script: new (with the deadline)
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+GNU bash, version 5.3.9(1)-release (x86_64-pc-linux-gnu)
+load: 3.03 3.01 3.33, cpus: 6
+ca-many + crl-many (32 certs, 32 CRLs), run 1              exit=0   1.866 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 2              exit=0   2.302 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 3              exit=0   1.912 s  stderr=
+ca-good + crl-good (2 + 2)                                 exit=0   0.155 s  stderr=
+200 certs + 200 CRLs (every block at the ceiling), run 1   exit=1  11.627 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.wETtu2Ftlf/crl200.pem holds 1
+200 certs + 200 CRLs (every block at the ceiling), run 2   exit=1  10.828 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.wETtu2Ftlf/crl200.pem holds 1
+200 certs + 200 CRLs (every block at the ceiling), run 3   exit=1  11.367 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.wETtu2Ftlf/crl200.pem holds 1
+
+=== host, the script of e1f4ee2 (no deadline), for the cost of the watchdog
+script: e1f4ee2
+OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+GNU bash, version 5.3.9(1)-release (x86_64-pc-linux-gnu)
+load: 3.03 3.04 3.32, cpus: 6
+ca-many + crl-many (32 certs, 32 CRLs), run 1              exit=0   1.951 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 2              exit=0   2.267 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 3              exit=0   1.856 s  stderr=
+ca-good + crl-good (2 + 2)                                 exit=0   0.163 s  stderr=
+200 certs + 200 CRLs (every block at the ceiling), run 1   exit=1  12.315 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.y95sBub1Y4/crl200.pem holds 1
+200 certs + 200 CRLs (every block at the ceiling), run 2   exit=1  12.524 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.y95sBub1Y4/crl200.pem holds 1
+200 certs + 200 CRLs (every block at the ceiling), run 3   exit=1  12.545 s  stderr=ERROR: the CRL file does not match the CA file: /home/hermes/.hermes/scratch/tmp.y95sBub1Y4/crl200.pem holds 1
+
+=== the Go test container (rw-gotest-sqlite:latest)
+script: new (with the deadline)
+OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)
+GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)
+load: 3.00 3.04 3.31, cpus: 6
+ca-many + crl-many (32 certs, 32 CRLs), run 1              exit=0   3.451 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 2              exit=0   3.355 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 3              exit=0   3.319 s  stderr=
+ca-good + crl-good (2 + 2)                                 exit=0   0.306 s  stderr=
+200 certs + 200 CRLs (every block at the ceiling), run 1   exit=1  22.292 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.CtOSIVqIXo/crl200.pem holds 100 CRLs signed by the ke
+200 certs + 200 CRLs (every block at the ceiling), run 2   exit=1  19.421 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.CtOSIVqIXo/crl200.pem holds 100 CRLs signed by the ke
+200 certs + 200 CRLs (every block at the ceiling), run 3   exit=1  21.531 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.CtOSIVqIXo/crl200.pem holds 100 CRLs signed by the ke
+
+=== alpine:3.24, the shipped base image (apk add bash openssl, as Dockerfile.openvpn does)
+busybox: BusyBox v1.37.0 (2026-01-10 15:38:28 UTC) multi-call binary.
+sleep: /bin/sleep -> /bin/busybox
+script: new (with the deadline)
+OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+GNU bash, version 5.3.9(1)-release (x86_64-alpine-linux-musl)
+load: 5.23 3.63 3.49, cpus: 6
+ca-many + crl-many (32 certs, 32 CRLs), run 1              exit=0   2.339 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 2              exit=0   2.692 s  stderr=
+ca-many + crl-many (32 certs, 32 CRLs), run 3              exit=0   3.959 s  stderr=
+ca-good + crl-good (2 + 2)                                 exit=0   0.335 s  stderr=
+200 certs + 200 CRLs (every block at the ceiling), run 1   exit=1  15.849 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.EoAGDB/crl200.pem holds 100 CRLs signed by the key of
+200 certs + 200 CRLs (every block at the ceiling), run 2   exit=1  13.708 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.EoAGDB/crl200.pem holds 100 CRLs signed by the key of
+200 certs + 200 CRLs (every block at the ceiling), run 3   exit=1  12.418 s  stderr=ERROR: the CRL file does not match the CA file: /tmp/tmp.EoAGDB/crl200.pem holds 100 CRLs signed by the key of
