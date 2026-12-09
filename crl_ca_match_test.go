@@ -37,7 +37,14 @@ const (
 	crlWarnPrefix = "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt"
 	// the line of a check that ran out of time: the same shape as the warning, so that silence keeps meaning "checked, nothing to report"
 	crlTimeoutPrefix = "WARNING: the CRL/CA check did not finish within "
+	// The timeout line, the whole of it, byte for byte, for a limit of %d seconds (N6 of the re-check of ec3d037: the line ends with
+	// " Starting anyway.", which the card that asked for it had left out; the line as it ships is the contract, and this is it). One
+	// line, no CA named, no trailing space, no newline inside; the newline that ends it is the one of the echo.
+	crlTimeoutLineFmt = "WARNING: the CRL/CA check did not finish within %d seconds, so whether pki/crl.pem covers the CAs in pki/ca.crt is unknown. Starting anyway."
 )
+
+// crlTimeoutLine is the timeout line for a limit of secs seconds.
+func crlTimeoutLine(secs int) string { return fmt.Sprintf(crlTimeoutLineFmt, secs) }
 
 var crlLimitRe = regexp.MustCompile(`(?m)^crl_ca_match_limit=(\d+)`)
 
@@ -128,6 +135,7 @@ type crlRun struct {
 	stdout, stderr string
 	code           int
 	elapsed        time.Duration
+	dir            string // the directory of the run: its pki/ and, as TMPDIR, whatever the check left in its temporary directory
 }
 
 // warnings returns the stderr lines that carry the fixed prefix.
@@ -167,11 +175,9 @@ func wantTimedOut(t *testing.T, r crlRun, secs int) {
 	if len(w) != 1 {
 		t.Fatalf("want exactly one line with the prefix %q, got %d; stderr:\n%s", crlTimeoutPrefix, len(w), r.stderr)
 	}
-	if !strings.HasPrefix(w[0], crlTimeoutPrefix+strconv.Itoa(secs)+" seconds") {
-		t.Errorf("the line must name the limit of %d seconds: %s", secs, w[0])
-	}
-	if !strings.Contains(w[0], "pki/crl.pem") || !strings.Contains(w[0], "pki/ca.crt") || !strings.Contains(w[0], "unknown") {
-		t.Errorf("the line must say that whether pki/crl.pem covers the CAs in pki/ca.crt is unknown: %s", w[0])
+	// byte for byte, suffix included (the prefix and the substrings of the earlier version of this check let the suffix drift)
+	if w[0] != crlTimeoutLine(secs) {
+		t.Errorf("the timeout line is not the pinned literal:\n got  %q\n want %q", w[0], crlTimeoutLine(secs))
 	}
 	if len(r.warnings()) != 0 {
 		t.Errorf("a check that did not finish must not name a CA: %v", r.warnings())
@@ -290,7 +296,7 @@ func runCRLCheckOpts(t *testing.T, caPEM, crlPEM []byte, o crlOpts) crlRun {
 	if n := len(left) + len(left2) + len(left3); n != 0 && !o.keepTmp {
 		t.Errorf("the check left temporary files behind: %v %v %v", left, left2, left3)
 	}
-	return crlRun{so.String(), se.String(), code, elapsed}
+	return crlRun{so.String(), se.String(), code, elapsed, dir}
 }
 
 // strays lists the processes that run "sleep <marker>" (the shims of the stall rows sleep for a number that no other process uses).
@@ -630,10 +636,12 @@ func TestCRLCAMatch_TimeoutAtTheRealLimit(t *testing.T) {
 	wantNoStrays(t, marker)
 }
 
-// The whole function is bounded, its own temporary directory included: a mktemp that stalls, and an rm that stalls (the cleanup inside
-// the check, and the one after a timeout, which is itself given a second at most), end in the timeout line within the limit (+ the
-// second of the cleanup) and the margin, with no process of the stall left. 809a6d3 made the temporary directory in the caller, outside
-// its bound: a stalled mktemp held the start for as long as it stalled.
+// The temporary directory is inside the bound of the job, not outside it: a mktemp that stalls, and an rm that stalls (the cleanup inside
+// the check, and the one after a timeout, which is itself given a recovery grace of a second at most), end in the timeout line within
+// the limit plus that second and the margin, with no process of the stall left. The bound is therefore the limit + the grace, not the
+// limit alone (N9 of the re-check of ec3d037: 31.1 s for the 30 s limit), and the cleanup is best effort: after a stalled rm one
+// temporary directory stays behind. Both are held below, as the block comment states them. 809a6d3 made the temporary directory in the
+// caller, outside its bound: a stalled mktemp held the start for as long as it stalled.
 func TestCRLCAMatch_TempDirIsInsideTheBound(t *testing.T) {
 	ca := makeCert(t, "Easy-RSA CA", nil, true, false)
 	other := makeCert(t, "Some Other CA", nil, true, false)
@@ -659,6 +667,19 @@ func TestCRLCAMatch_TempDirIsInsideTheBound(t *testing.T) {
 				t.Errorf("the caller waited %v, want at most %v: the temporary directory is outside the bound", r.elapsed, max)
 			}
 			wantNoStrays(t, marker)
+			// What the block comment says about the cleanup (N9): it is best effort. The bound is the limit PLUS a recovery grace of up to
+			// a second for the removal after a timeout, and an rm that stalls leaves its directory behind: one per run, in TMPDIR.
+			left, _ := filepath.Glob(filepath.Join(r.dir, "crl-ca-check.*"))
+			if tc.keepTmp {
+				if r.elapsed < time.Duration(limit)*time.Second+900*time.Millisecond {
+					t.Errorf("the caller waited only %v: the recovery grace of a second after the limit of %d s was not spent", r.elapsed, limit)
+				}
+				if len(left) != 1 {
+					t.Errorf("a stalled rm must leave exactly one temporary directory behind (the documented limit), found %v", left)
+				}
+			} else if len(left) != 0 {
+				t.Errorf("a stalled mktemp made no directory, found %v", left)
+			}
 		})
 	}
 }
@@ -700,6 +721,50 @@ func TestCRLCAMatch_ChildLeftBehindDoesNotSurvive(t *testing.T) {
 			t.Errorf("no child escaped the group kill any more: the limit written in the block comment (1) is out of date (%v)", err)
 		}
 	})
+	// N7 of the re-check of ec3d037: the block comment said "one stray process per run at most". What escapes is one process per helper
+	// call that leaves one: here every openssl call leaves a child in a session of its own (descriptor 9 closed, so that nothing waits for
+	// it), and as many of them are alive after a clean check as the check made calls: 3 for a single CA (one x509, one crl, one
+	// crl -CAfile), 9 for a clean bundle of three CAs.
+	for _, n := range []int{1, 3} {
+		t.Run(fmt.Sprintf("setsid-escapes-one-per-call-%d-CAs", n), func(t *testing.T) {
+			if _, err := exec.LookPath("setsid"); err != nil {
+				t.Skip("setsid is not installed here")
+			}
+			var bundle, crls []byte
+			for i := 0; i < n; i++ {
+				c := makeCert(t, fmt.Sprintf("Stray CA %d", i), nil, true, false)
+				bundle, crls = cat(bundle, c.pem()), cat(crls, c.crl(t))
+			}
+			marker := newMarker(30)
+			stub := stubTool(t, "openssl", "#!/bin/sh\nprintf x >> \"$0.calls\"\nsetsid sleep "+marker+" </dev/null >/dev/null 2>&1 9>&- &\nexec "+realOpenssl+" \"$@\"\n")
+			r := runCRLCheck(t, bundle, crls, stub)
+			wantSilent(t, r)
+			b, _ := os.ReadFile(filepath.Join(stub, "openssl.calls"))
+			alive := strays(marker)
+			killStrays(marker)
+			t.Logf("%d CAs: %d openssl calls, %d stray processes alive after the check", n, len(b), len(alive))
+			if len(b) != 3*n || len(alive) != len(b) {
+				t.Errorf("%d CAs: %d calls and %d strays, want %d calls and as many strays (one per call, not one per run)", n, len(b), len(alive), 3*n)
+			}
+		})
+	}
+}
+
+// N6: the timeout line is one literal, and it is written down twice in the block, both pinned here: in the code (with the limit as
+// ${crl_ca_match_limit}), exactly once, and in the comment beside it (for the real limit), so that the comment cannot drift from the
+// line. The runtime side of the same literal is wantTimedOut, which compares the whole line byte for byte.
+func TestCRLCAMatch_TimeoutLineLiteralIsPinned(t *testing.T) {
+	block := scriptLines(t, filepath.Join("setup", "configure.sh"), crlCheckBegin, crlCheckEnd)
+	code := `echo "` + strings.Replace(crlTimeoutLine(0), "within 0 seconds", "within ${crl_ca_match_limit} seconds", 1) + `" >&9`
+	if n := strings.Count(block, code); n != 1 {
+		t.Errorf("want the timeout line in the code exactly once, as:\n%s\nfound %d", code, n)
+	}
+	if n := strings.Count(block, "did not finish within"); n < 2 {
+		t.Errorf("the block has no other mention of the timeout line (the comment beside the echo states it in full): %d", n)
+	}
+	if want := "# " + crlTimeoutLine(realCRLLimit(t)); !strings.Contains(block, want) {
+		t.Errorf("the comment beside the echo must state the whole line for the real limit, as:\n%s", want)
+	}
 }
 
 // countingOpenssl is an "openssl" that counts its calls (one byte per call in <dir>/openssl.calls) and then is the real one.
@@ -751,6 +816,103 @@ func TestCRLCAMatch_CostIsAboutOneCallPerCertificate(t *testing.T) {
 			}
 		}
 	}
+}
+
+// How many openssl calls of each kind the check makes, counted by the first argument (x509, crl).
+func countingOpensslBy(t *testing.T) (stub string, calls func(sub string) int) {
+	t.Helper()
+	realOpenssl, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub = stubTool(t, "openssl", "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.calls\"\nexec "+realOpenssl+" \"$@\"\n")
+	return stub, func(sub string) int {
+		b, _ := os.ReadFile(filepath.Join(stub, "openssl.calls"))
+		n := 0
+		for _, l := range strings.Split(string(b), "\n") {
+			if l == sub {
+				n++
+			}
+		}
+		return n
+	}
+}
+
+// The second "openssl x509" (N8 of the re-check of ec3d037): the block comment said that one is made only for a version 1 certificate.
+// It is made in two cases, and these rows hold both, and the normal case that the comment keeps: (1) the VERSION LOOKUP, for a
+// self-issued certificate whose extensions print no "CA:" line (a version 1 certificate, and also a version 3 one without
+// basicConstraints); (2) the RETRY WITHOUT EXTENSIONS after the first call failed, which a block that does not parse does too (a
+// second time, both calls fail: two calls for a malformed block, three for a good block and a malformed one). Normal: one call per
+// certificate (1 for a single CA, 3 for a bundle of three). Counted, as the cost rows are, never timed.
+func TestCRLCAMatch_SecondX509CallIsVersionLookupOrRetry(t *testing.T) {
+	ca := makeCert(t, "Count CA", nil, true, false)
+	b := makeCert(t, "Count CA B", nil, true, false)
+	c := makeCert(t, "Count CA C", nil, true, false)
+	other := makeCert(t, "Some Other CA", nil, true, false)
+	leaf := makeCert(t, "just a leaf", ca, false, false)
+	// a version 3 self-issued certificate with no basicConstraints and no key usage
+	key := newTestKey(t, false)
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(77), Subject: pkix.Name{CommonName: "V3 no BC"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3NoBC := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	garbage := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+	for _, tc := range []struct {
+		name   string
+		bundle []byte
+		crls   []byte
+		want   int // calls of "openssl x509"
+	}{
+		{"one-ca", ca.pem(), ca.crl(t), 1},
+		{"three-cas", cat(ca.pem(), b.pem(), c.pem()), cat(ca.crl(t), b.crl(t), c.crl(t)), 3},
+		{"ca-and-a-leaf-signed-by-it", cat(ca.pem(), leaf.pem()), ca.crl(t), 2},
+		{"v3-self-issued-without-basic-constraints", v3NoBC, other.crl(t), 2},
+		{"malformed-block", garbage, other.crl(t), 2},
+		{"one-ca-and-a-malformed-block", cat(ca.pem(), garbage), ca.crl(t), 3},
+		{"two-malformed-blocks", cat(garbage, garbage), other.crl(t), 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub, calls := countingOpensslBy(t)
+			r := runCRLCheck(t, tc.bundle, tc.crls, stub)
+			t.Logf("%d x509 calls, %d crl calls", calls("x509"), calls("crl"))
+			if r.code != 0 || r.stdout != "REACHED\n" || len(r.timeoutLines()) != 0 {
+				t.Errorf("exit %d, stdout %q, timeout lines %v; stderr:\n%s", r.code, r.stdout, r.timeoutLines(), r.stderr)
+			}
+			if got := calls("x509"); got != tc.want {
+				t.Errorf("%d openssl x509 calls, want %d", got, tc.want)
+			}
+		})
+	}
+	// a version 1 self-signed certificate (an old PKI): the second call reads its version. Made with the openssl of the host; one that
+	// makes version 3 certificates whatever it is asked (OpenSSL 3.2 and later add key identifiers) cannot make this row.
+	t.Run("v1-self-signed", func(t *testing.T) {
+		dir := t.TempDir()
+		run := func(args ...string) {
+			t.Helper()
+			if out, err := exec.Command("openssl", args...).CombinedOutput(); err != nil {
+				t.Skipf("openssl %v: %v: %s", args, err, out)
+			}
+		}
+		run("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", filepath.Join(dir, "k.pem"))
+		run("req", "-new", "-key", filepath.Join(dir, "k.pem"), "-subj", "/CN=V1 CA", "-out", filepath.Join(dir, "r.csr"))
+		run("x509", "-req", "-in", filepath.Join(dir, "r.csr"), "-signkey", filepath.Join(dir, "k.pem"), "-days", "2", "-out", filepath.Join(dir, "c.pem"))
+		v1, err := os.ReadFile(filepath.Join(dir, "c.pem"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, _ := exec.Command("openssl", "x509", "-in", filepath.Join(dir, "c.pem"), "-noout", "-text").Output(); !strings.Contains(string(out), "Version: 1 ") {
+			t.Skip("this openssl does not make version 1 certificates")
+		}
+		stub, calls := countingOpensslBy(t)
+		r := runCRLCheck(t, v1, other.crl(t), stub)
+		t.Logf("%d x509 calls, %d crl calls", calls("x509"), calls("crl"))
+		wantWarned(t, r, "V1 CA")
+		if got := calls("x509"); got != 2 {
+			t.Errorf("%d openssl x509 calls for a version 1 certificate, want 2", got)
+		}
+	})
 }
 
 // A ten-CA bundle must be DECIDED, not timed out: the root, four issuing CAs under it, five older self-signed CAs (two RSA). With every
