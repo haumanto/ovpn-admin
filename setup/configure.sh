@@ -396,6 +396,197 @@ fi
 # file that a v0.4.4 panel wrote at 0644 (SPEC.md 1.2, 8)
 tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 
+# --- CRL/CA match check: begin ---
+# OpenVPN fails OPEN on revocation when pki/crl.pem holds no CRL signed by the CA of a client's certificate but holds a CRL of another
+# CA: the revoked client is admitted, and the only trace is one "VERIFY WARNING" line at verb 3 (measurement t_d40d6fd3). Nothing else
+# in the product checks that the CRL belongs to the CA, so this does, at every start, and WARNS. It never refuses and never changes the
+# exit status of this script (the refusal is the business of v0.6.0, not of this line). It runs here, after the master's gen-crl and
+# after the slave's refusal of a missing crl.pem above, so a slave has had its first sync and a master has made its CRL; a file that is
+# not there, or does not parse, is "cannot tell" and silent. A warning that is wrong on a healthy server is worse than none, so every
+# doubt is silence, with ONE exception: that the check itself ran out of time is said (below), because silence must keep meaning
+# "checked, nothing to report".
+# The test is the signature: "openssl crl -CAfile <one CA> -no-CApath -no-CAstore" looks up the issuer of the CRL by name in that one file
+# and verifies the CRL's signature with its key ("verify OK" / "verify failure" / "Error getting CRL issuer certificate"). A mere
+# comparison of names would miss a PKI that was made again under the same name, which is the realistic mismatch. The names are used only
+# to decide which CRL to try FIRST for a CA (the one with the same issuer name); a CA is reported only after every CRL of the file was
+# tried against it, so a difference of spelling between two equal names (case, string type) can cost time but never causes a warning.
+# Which certificates of ca.crt are asked for a CRL: EVERY one that can issue client certificates, as far as the file tells (CA:TRUE, or a
+# version 1 self-signed certificate; and, if it has a key usage, one that includes Certificate Sign), each needs a CRL signed by its own
+# key, whether or not another certificate of the file was issued under it. A root above the issuing CA is asked too: it may sign clients
+# itself (OpenVPN looks up the CRL of the issuer of the client's certificate, measurement t_d40d6fd3 case B), and without its CRL the
+# revocation of the issuing certificate itself is not checked. No other certificate of the file is evidence for or against a CA (a
+# CA:FALSE leaf, a block that does not parse, or a certificate of the same name signed by another key change no verdict). A certificate
+# that is not a CA, or that does not parse, is not asked. There is no limit on the number of certificates: the time limit is the limit.
+# Cost: ONE "openssl x509" per certificate in the normal case (subject, issuer, fingerprint, basicConstraints and keyUsage in one call: 1
+# call for a single CA, 3 for a bundle of three), ONE "openssl crl" per CRL (parse and issuer), and per CA that can issue ONE
+# "openssl crl -CAfile" when its CRL is there (every CRL of the file when it is not). Nine OpenSSL calls in all for the three-authority test bundle (3 x509 and 6 CRL reads and verifications; counted in
+# TestCRLCAMatch_CostIsAboutOneCallPerCertificate, with or without the root's CRL). About 1 call per certificate and 2 per CA, not 5 or 6
+# per certificate plus one per pair of certificate and CRL; the text is parsed with bash built-ins, without further processes.
+# More than one "openssl x509" for the same block is made in two cases only (counted, not timed: TestCRLCAMatch_SecondX509CallIsVersionLookupOrRetry):
+# (a) the VERSION LOOKUP: a certificate that is its own issuer and whose extensions print no "CA:" line is read once more, with -text, to see
+# whether it is version 1 (a version 1 self-signed certificate is a CA by being its own issuer); a version 3 self-issued certificate
+# without basicConstraints is looked up the same way. (b) the RETRY WITHOUT EXTENSIONS: when the first call fails (an extension that does
+# not print), the certificate is read again without -ext; a block that does not parse fails both calls and is skipped. Neither changes a
+# verdict. A certificate takes one call normally; when both cases apply to the same certificate it takes up to three (the call with the
+# extensions, the retry without them, the version lookup; measured: 3 calls on one parseable version 1 certificate whose first call was
+# made to fail).
+# Time: the WHOLE check is bounded, not each openssl call: crl_ca_match_limit seconds of wall-clock time for everything the job does,
+# its own temporary directory (mktemp -d, rm -rf) included. That is the limit of the JOB; the CALLER is held for the limit plus a recovery
+# grace of at most 1 second (below) and the time of the kills: 31.1 s for the 30 s limit with an rm that stalls (measured twice: 31.103 s in
+# the QA re-check of ec3d037, 31.164 s in t_89616199), 30.13 to 30.20 s with a stalled openssl (30.128 s here, 30.15 to 30.20 s in the QA
+# re-check). The 30 seconds are measured, not chosen (t_a78dceb6, product image, busy loops inside
+# its container): the realistic bundle of three CAs (root, issuing CA, old CA) with the root's CRL missing took 1.7 s in the slowest run with 30 busy
+# loops (3.2 s with 60), a bundle of ten CAs 6.0 s in the slowest run with 30 (9.5 s with 60), fifty CAs 15 to 23 s; the limit is 5 times the worst ten-CA
+# time at 30 loops and 3 times the worst at 60, and 17 times the three-CA time. The check runs as a background job in its own
+# process group (set -m), a timer job kills that whole group when the limit is over (busybox "timeout" kills only its direct child, so a
+# stalled openssl behind a wrapper script, or any child of it, would stay and hold the descriptors open), and the group is killed AFTER
+# the job ended too, so a child that the job left behind does not outlive it. The job prints its one line only as its last act, after
+# its temporary directory is removed. A job that was killed, or that ended in any way but its own exit 0, did not finish: the check then
+# says so in ONE line of the same shape as the warning (the line is written out in full beside its echo below), and removes what the job
+# left in the temporary directory, as a job of its own group that is given a RECOVERY GRACE of at most 1 second (10 polls of 0.1 s) and is
+# then killed. That grace is on top of the limit, and the cleanup is BEST EFFORT: an rm that stalls past the grace is killed and its
+# temporary directory (crl-ca-check.<pid of the job>.XXXXXX in ${TMPDIR:-/tmp}) stays behind, one per such run (measured: one directory
+# left after 31.1 s with a stalled rm, twice). A start is never refused for it, and nothing in the directory is secret (public files only).
+# Limits, stated: (1) a child that calls setsid (or otherwise leaves the process group) survives the group kill, in a session of its own.
+# The group kill ends what stays in the group; this check neither counts nor bounds what leaves it, and nothing here limits how many
+# children one helper call spawns. In the ordinary case one survives per helper call that spawns one (observed with a helper that leaves
+# one setsid child on every call: 3 alive after a clean check of a single CA, which made 3 calls, and 9 after a clean bundle of three CAs,
+# which made 9; with a helper that leaves two children per call, 6 after the single CA's 3 calls). If it holds the descriptors of the
+# script, a reader of the script's output waits for it; real openssl does neither.
+# (2) a process in uninterruptible sleep cannot be killed by anything. (3) a bundle that is too big for the limit, or a host that is too
+# slow for it, ends in the "did not finish" line, never in silence and never in a warning about a CA.
+# Secrets: only public files are read (ca.crt, crl.pem) and only a subject name is printed, never key material. Tracing is off around the
+# call anyway (the trace of the loop would drown the log), and the whole check runs with its stderr discarded; the one line goes to the
+# real stderr over descriptor 9.
+{ set +x; } 2>/dev/null
+crl_ca_match_limit=30 # seconds for the whole check (tracing is off from here to the call, so that the assignment leaves no trace)
+crl_ca_match_split() { # FILE PREFIX BEGIN-REGEX END-REGEX TMPDIR: the PEM blocks of FILE as TMPDIR/PREFIX1.pem, PREFIX2.pem, ...
+  awk -v d="$5" -v p="$2" -v b="$3" -v e="$4" '!on && $0 ~ b { n++; f = d "/" p n ".pem"; on = 1 } on { print > f } on && $0 ~ e { close(f); on = 0 }' "$1"
+}
+crl_ca_match_scan() { # PKI TMPDIR: sets "missing" to the subjects of the CAs that have no CRL of their own key; the caller's job, never exits
+  local pki="$1" tmp="$2" f i j pass line out x ok unsure subj iss fp ext txt cand have_s have_i dup re
+  local cfile=() csubj=() cfp=() ccand=() crls=() crlname=()
+  re=$'(^|\n) *Version: 1 '
+  crl_ca_match_split "${pki}/ca.crt" ca '-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----' '-----END (TRUSTED |X509 )?CERTIFICATE-----' "${tmp}" || return 0
+  crl_ca_match_split "${pki}/crl.pem" crl '-----BEGIN X509 CRL-----' '-----END X509 CRL-----' "${tmp}" || return 0
+  for f in "${tmp}"/ca[0-9]*.pem; do
+    [ -f "${f}" ] || continue
+    if ! out=$(openssl x509 -in "${f}" -noout -nameopt RFC2253 -subject -issuer -fingerprint -sha256 -ext basicConstraints,keyUsage 2>/dev/null); then
+      # an extension that does not print: the certificate is still read, without its extensions, as before
+      out=$(openssl x509 -in "${f}" -noout -nameopt RFC2253 -subject -issuer -fingerprint -sha256 2>/dev/null) || continue
+    fi
+    subj=""; iss=""; fp=""; ext=""; have_s=0; have_i=0
+    while IFS= read -r line; do
+      case "${line}" in
+        subject=*) subj="${line#subject=}"; have_s=1 ;;
+        issuer=*) iss="${line#issuer=}"; have_i=1 ;;
+        *Fingerprint=*) fp="${line#*Fingerprint=}" ;;
+        *) ext+="${line}"$'\n' ;;
+      esac
+    done <<<"${out}"
+    [ "${have_s}" = 1 ] && [ "${have_i}" = 1 ] && [ -n "${fp}" ] || continue
+    subj="${subj//[[:cntrl:]]/}"
+    iss="${iss//[[:cntrl:]]/}"
+    dup=0
+    for x in "${cfp[@]}"; do [ "${x}" = "${fp}" ] && dup=1; done
+    [ "${dup}" = 0 ] || continue
+    cand=0
+    if [[ "${ext}" == *CA:TRUE* ]]; then
+      cand=1
+    elif [[ "${subj}" == "${iss}" && "${ext}" != *CA:* ]] && txt=$(openssl x509 -in "${f}" -noout -text 2>/dev/null) && [[ "${txt}" =~ ${re} ]]; then
+      cand=1 # a version 1 self-signed certificate has no extensions: it is a CA by being its own issuer
+    fi
+    if [ "${cand}" = 1 ] && [[ "${ext}" == *"Key Usage"* && "${ext}" != *"Certificate Sign"* ]]; then
+      cand=0
+    fi
+    cfile+=("${f}"); csubj+=("${subj}"); cfp+=("${fp}"); ccand+=("${cand}")
+  done
+  for f in "${tmp}"/crl[0-9]*.pem; do
+    [ -f "${f}" ] || continue
+    out=$(openssl crl -in "${f}" -noout -nameopt RFC2253 -issuer 2>/dev/null) || continue
+    x="${out#issuer=}"
+    crls+=("${f}"); crlname+=("${x//[[:cntrl:]]/}")
+  done
+  [ "${#crls[@]}" -gt 0 ] || return 0
+  missing=""
+  for i in "${!cfile[@]}"; do
+    [ "${ccand[$i]}" = 1 ] || continue
+    ok=0; unsure=0
+    # pass 1: the CRLs whose issuer has the name of this CA; pass 2: the others (a spelling that differs is still decided by openssl)
+    for pass in 1 2; do
+      for j in "${!crls[@]}"; do
+        if [ "${crlname[$j],,}" = "${csubj[$i],,}" ]; then
+          [ "${pass}" = 1 ] || continue
+        else
+          [ "${pass}" = 2 ] || continue
+        fi
+        out=$(openssl crl -in "${crls[$j]}" -noout -CAfile "${cfile[$i]}" -no-CApath -no-CAstore 2>&1) || true
+        case "${out}" in
+          *"verify OK"*) ok=1; break 2 ;;
+          *"verify failure"* | *"Error getting CRL issuer certificate"*) ;;
+          *) unsure=1 ;;
+        esac
+      done
+    done
+    if [ "${ok}" = 0 ] && [ "${unsure}" = 0 ]; then
+      missing="${missing:+${missing}; }${csubj[$i]}"
+    fi
+  done
+  return 0
+}
+crl_ca_match_job() { # PKI: the whole check, a background job of crl_ca_match_check (its own subshell): temporary directory, scan, cleanup, its one line
+  local pki="$1" tmp me
+  set +ex
+  missing=""
+  [ -s "${pki}/ca.crt" ] && [ -s "${pki}/crl.pem" ] || exit 0
+  command -v openssl >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 && command -v mktemp >/dev/null 2>&1 || exit 0
+  # the name carries the pid of this job ($BASHPID is $! of the caller; read here, in the job, not in the substitution): a job that is killed
+  # cannot remove its directory, the caller can find it
+  me="${BASHPID}"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/crl-ca-check.${me}.XXXXXX") || exit 0
+  crl_ca_match_scan "${pki}" "${tmp}"
+  rm -rf -- "${tmp}"
+  if [ -n "${missing}" ]; then
+    echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; the clients that CA signed cannot be revoked while its CRL is absent (OpenVPN only logs a VERIFY WARNING at verb 3). Starting anyway." >&9
+  fi
+  exit 0
+}
+crl_ca_match_check() { # PKI: runs the job under a wall-clock limit for all of it; always returns 0, prints at most one line
+  {
+    local pid tpid cpid rc=0 i
+    set -m
+    crl_ca_match_job "$1" </dev/null >/dev/null 2>/dev/null &
+    pid=$!
+    ( sleep "${crl_ca_match_limit}"; kill -KILL -- "-${pid}"; kill -KILL "${pid}" ) 9>&- </dev/null >/dev/null 2>&1 &
+    tpid=$!
+    set +m
+    wait "${pid}" || rc=$?
+    kill -KILL -- "-${pid}" || true # whatever the job left behind, on the healthy path too
+    kill -TERM -- "-${tpid}" || true
+    wait "${tpid}" || true
+    if [ "${rc}" -ne 0 ]; then
+      # killed (by the timer, status 137) or ended in a way that is not its own exit 0: it did not finish; say so. What it left in the
+      # temporary directory is removed by a job of its own group that is given a second and then killed (an rm that stalls too)
+      set -m
+      ( rm -rf -- "${TMPDIR:-/tmp}"/crl-ca-check."${pid}".* ) 9>&- </dev/null >/dev/null 2>&1 &
+      cpid=$!
+      set +m
+      for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "${cpid}" 2>/dev/null || break; sleep 0.1; done
+      kill -KILL -- "-${cpid}" || true
+      wait "${cpid}" || true # reaped here, inside the redirection, so that the shell's "Killed" notice cannot reach the real stderr later
+      # The timeout line, decided once and pinned byte for byte by TestCRLCAMatch_TimeoutLineLiteralIsPinned and wantTimedOut: ONE line, no CA
+      # named, and it ends with " Starting anyway." (the suffix is part of the line). For the limit of 30 seconds that ships, it is:
+      # WARNING: the CRL/CA check did not finish within 30 seconds, so whether pki/crl.pem covers the CAs in pki/ca.crt is unknown. Starting anyway.
+      echo "WARNING: the CRL/CA check did not finish within ${crl_ca_match_limit} seconds, so whether pki/crl.pem covers the CAs in pki/ca.crt is unknown. Starting anyway." >&9
+    fi
+  } 9>&2 2>/dev/null
+  return 0
+}
+{ set +x; } 2>/dev/null
+crl_ca_match_check "${EASY_RSA_LOC}/pki" || true
+set -x
+# --- CRL/CA match check: end ---
+
 # Select iptables backend.
 # Default: system iptables
 # iptables-legacy: for a host kernel without nf_tables support (old netfilter, for example CentOS 7 with kernel 3.10), not for an old Docker
