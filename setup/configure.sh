@@ -396,6 +396,103 @@ fi
 # file that a v0.4.4 panel wrote at 0644 (SPEC.md 1.2, 8)
 tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 
+# --- CRL/CA match check: begin ---
+# OpenVPN fails OPEN on revocation when pki/crl.pem holds no CRL signed by the CA of a client's certificate but holds a CRL of another
+# CA: the revoked client is admitted, and the only trace is one "VERIFY WARNING" line at verb 3 (measurement t_d40d6fd3). Nothing else
+# in the product checks that the CRL belongs to the CA, so this does, at every start, and WARNS. It never refuses and never changes the
+# exit status of this script (the refusal is the business of v0.6.0, not of this line). It runs here, after the master's gen-crl and
+# after the slave's refusal of a missing crl.pem above, so a slave has had its first sync and a master has made its CRL; a file that is
+# not there, or does not parse, is "cannot tell" and silent. A warning that is wrong on a healthy server is worse than none, so every
+# doubt is silence.
+# The test is the signature: "openssl crl -CAfile <one CA> -no-CApath -no-CAstore" looks up the issuer of the CRL by name in that one file
+# and verifies the CRL's signature with its key ("verify OK" / "verify failure" / "Error getting CRL issuer certificate"). A mere
+# comparison of names would miss a PKI that was made again under the same name, which is the realistic mismatch.
+# Which certificates of ca.crt are asked for a CRL: those that can issue client certificates, as far as the file tells (CA:TRUE, or a
+# version 1 self-signed certificate; and, if it has a key usage, one that includes Certificate Sign), except one that has another
+# certificate of the file issued under it (a root above the issuing CA: the file does not tell whether it issues clients itself, and
+# OpenVPN looks up the CRL of the issuer of the client's certificate only). A certificate that is not a CA, or that does not parse, is
+# not asked. More than 50 certificates in ca.crt is a bundle that is not this PKI: not checked.
+# Secrets: only public files are read (ca.crt, crl.pem) and only a subject name is printed, never key material. Tracing is off around the
+# call anyway (the trace of the loop would drown the log), and the whole check runs in a subshell with its stderr discarded; the one
+# warning goes to the real stderr over descriptor 9.
+crl_ca_match_check() {
+  (
+    set +ex
+    pki="$1"
+    [ -s "${pki}/ca.crt" ] && [ -s "${pki}/crl.pem" ] || exit 0
+    command -v openssl >/dev/null 2>&1 && command -v awk >/dev/null 2>&1 || exit 0
+    tmp=$(mktemp -d) || exit 0
+    trap 'rm -rf "${tmp}"' EXIT
+    split_pem() { # FILE PREFIX BEGIN-REGEX END-REGEX: the PEM blocks of FILE as PREFIX1.pem, PREFIX2.pem, ...
+      awk -v d="${tmp}" -v p="$2" -v b="$3" -v e="$4" '!on && $0 ~ b { n++; f = d "/" p n ".pem"; on = 1 } on { print > f } on && $0 ~ e { close(f); on = 0 }' "$1"
+    }
+    split_pem "${pki}/ca.crt" ca '-----BEGIN (TRUSTED |X509 )?CERTIFICATE-----' '-----END (TRUSTED |X509 )?CERTIFICATE-----' || exit 0
+    split_pem "${pki}/crl.pem" crl '-----BEGIN X509 CRL-----' '-----END X509 CRL-----' || exit 0
+    cfile=(); csubj=(); ciss=(); cfp=(); ccand=()
+    n=0
+    for f in "${tmp}"/ca[0-9]*.pem; do
+      [ -f "${f}" ] || continue
+      n=$((n + 1))
+      [ "${n}" -le 50 ] || exit 0
+      subj=$(openssl x509 -in "${f}" -noout -subject -nameopt RFC2253 2>/dev/null) || continue
+      iss=$(openssl x509 -in "${f}" -noout -issuer -nameopt RFC2253 2>/dev/null) || continue
+      fp=$(openssl x509 -in "${f}" -noout -fingerprint -sha256 2>/dev/null) || continue
+      subj=$(printf '%s' "${subj#subject=}" | tr -d '\000-\037\177')
+      iss=$(printf '%s' "${iss#issuer=}" | tr -d '\000-\037\177')
+      dup=0
+      for x in "${cfp[@]}"; do [ "${x}" = "${fp}" ] && dup=1; done
+      [ "${dup}" = 0 ] || continue
+      ext=$(openssl x509 -in "${f}" -noout -ext basicConstraints,keyUsage 2>/dev/null) || ext=""
+      txt=$(openssl x509 -in "${f}" -noout -text 2>/dev/null) || txt=""
+      cand=0
+      if grep -q 'CA:TRUE' <<<"${ext}"; then
+        cand=1
+      elif [ "${subj}" = "${iss}" ] && grep -q '^ *Version: 1 ' <<<"${txt}"; then
+        cand=1
+      fi
+      if [ "${cand}" = 1 ] && grep -q 'Key Usage' <<<"${ext}" && ! grep -q 'Certificate Sign' <<<"${ext}"; then
+        cand=0
+      fi
+      cfile+=("${f}"); csubj+=("${subj}"); ciss+=("${iss}"); cfp+=("${fp}"); ccand+=("${cand}")
+    done
+    crls=()
+    for f in "${tmp}"/crl[0-9]*.pem; do
+      [ -f "${f}" ] || continue
+      openssl crl -in "${f}" -noout >/dev/null 2>&1 && crls+=("${f}")
+    done
+    [ "${#crls[@]}" -gt 0 ] || exit 0
+    missing=""
+    for i in "${!cfile[@]}"; do
+      [ "${ccand[$i]}" = 1 ] || continue
+      under=0
+      for j in "${!cfile[@]}"; do
+        [ "${j}" != "${i}" ] && [ "${ciss[$j]}" = "${csubj[$i]}" ] && [ "${csubj[$j]}" != "${ciss[$j]}" ] && under=1
+      done
+      [ "${under}" = 0 ] || continue
+      ok=0; unsure=0
+      for c in "${crls[@]}"; do
+        out=$(openssl crl -in "${c}" -noout -CAfile "${cfile[$i]}" -no-CApath -no-CAstore 2>&1) || true
+        case "${out}" in
+          *"verify OK"*) ok=1; break ;;
+          *"verify failure"* | *"Error getting CRL issuer certificate"*) ;;
+          *) unsure=1 ;;
+        esac
+      done
+      if [ "${ok}" = 0 ] && [ "${unsure}" = 0 ]; then
+        missing="${missing:+${missing}; }${csubj[$i]}"
+      fi
+    done
+    if [ -n "${missing}" ]; then
+      echo "WARNING: pki/crl.pem holds no CRL from the CA in pki/ca.crt: no CRL signed by [${missing}]; OpenVPN does not check the revocation of the clients of that CA (only a VERIFY WARNING at verb 3). Starting anyway." >&9
+    fi
+  ) 9>&2 2>/dev/null
+  return 0
+}
+{ set +x; } 2>/dev/null
+crl_ca_match_check "${EASY_RSA_LOC}/pki" || true
+set -x
+# --- CRL/CA match check: end ---
+
 # Select iptables backend.
 # Default: system iptables
 # iptables-legacy: for a host kernel without nf_tables support (old netfilter, for example CentOS 7 with kernel 3.10), not for an old Docker
