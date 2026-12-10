@@ -3,13 +3,18 @@ name: Test (Go suite)
 # Runs the Go test suite of the root package on every push to master and every pull request, so a master whose own
 # tests fail is seen before it is tagged. It needs no secret and no token: permissions are read-only.
 #
+# WHY THE TEST STEP RUNS AS ROOT ON THE BARE RUNNER, THROUGH SUDO (do not "simplify" it to a plain "go test", and do not move
+# the job into a "container:"): the suite needs root (TestHashCostReportT66_TheReportDirectoryByItself/another_owner builds a
+# directory owned by another user, which only root can do) AND the runner's own Docker daemon (the upgrade guard tests create real
+# containers); a "container:" job has root but no docker CLI and no socket, so it goes green only by SKIPPING the whole upgrade
+# guard suite. The hosted runner has passwordless sudo and its own daemon, so only the one step that needs root uses sudo.
+#
 # Runner facts the suite depends on (ubuntu-24.04 ships all of them; nothing is installed by this job):
 #   - Docker client and daemon: the upgrade guard tests create real, inert containers (alpine:3, pulled from Docker Hub)
 #     and delete them again. They SKIP without a docker CLI and FAIL with a CLI and no daemon.
-#   - bash, python3, sqlite3, openssl, flock, setsid, setpriv.
-# What the runner does NOT have: easy-rsa, and a root user (the job runs as the unprivileged runner user). Tests that need
-# easy-rsa skip on their own; tests that need root skip or fail on their own. Nothing is disabled or skipped by this file.
-# Read the SKIP lines of "go test -v" to see what did not run: a green job does not mean every test ran.
+#   - bash, python3, sqlite3, openssl, flock, setsid, setpriv, passwordless sudo.
+# What the runner does NOT have: easy-rsa. Tests that need easy-rsa skip on their own. Nothing is disabled, filtered or skipped
+# by this file. Read the SKIP lines of "go test -v" to see what did not run: a green job does not mean every test ran.
 
 on:
   push:
@@ -61,5 +66,28 @@ jobs:
           restore-keys: |
             go-${{ runner.os }}-
 
-      - name: Go test
-        run: go test -count=1 -timeout 1500s ./
+      # Two upgrade guard rows run upgrade.sh as root WITHOUT the capabilities that let root ignore file modes (setpriv, to prove
+      # "stat said: Permission denied"). Such a root is "other" to a directory owned by the runner user, and the runner user's home
+      # may be mode 750, so the script under the checkout cannot be opened ("bash: .../scripts/upgrade.sh: Permission denied")
+      # and the rows fail for that, not for what they test. This lets "other" search (x, not read) the directories above the checkout.
+      - name: Let the script tests reach the checkout as an unprivileged root
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: d="$WORKSPACE"; while [ "$d" != / ]; do sudo chmod o+x "$d"; d=$(dirname "$d"); done
+
+      # Root, with the runner user's PATH (so go and openssl are found) and the runner user's Go cache directories (so the cache
+      # restored above is the one used and the one saved afterwards). HOME is root's own.
+      - name: Go test (as root)
+        env:
+          GOMODCACHE: ${{ steps.gocache.outputs.modcache }}
+          GOCACHE: ${{ steps.gocache.outputs.buildcache }}
+        run: sudo env "PATH=$PATH" HOME=/root "GOMODCACHE=$GOMODCACHE" "GOCACHE=$GOCACHE" go test -count=1 -timeout 1500s ./
+
+      # The test step wrote into the cache directories as root; give them back to the runner user so the cache step's save
+      # (which runs as that user, after the job) owns and can read every file. Runs even when the tests failed.
+      - name: Give the Go caches back to the runner user
+        if: always()
+        env:
+          GOMODCACHE: ${{ steps.gocache.outputs.modcache }}
+          GOCACHE: ${{ steps.gocache.outputs.buildcache }}
+        run: sudo chown -R "$(id -u):$(id -g)" "$GOMODCACHE" "$GOCACHE"
