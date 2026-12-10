@@ -6,7 +6,8 @@ package main
 //
 // The contract under test:
 //   exit 0  nothing on stdout, nothing on stderr
-//   exit 1  a rule failed: exactly one line on stderr, "ERROR: the CRL file does not match the CA file: <cause>"
+//   exit 1  a rule failed: exactly one line on stderr, "ERROR: the CRL file does not match the CA file: <cause>" (the causes are the lines of the
+//           table of SPEC.md 5.5, revision 6b: a key is named by the positions of its certificates in the CA file, never by a common name)
 //   exit 2  could not tell: exactly one line on stderr, "ERROR: the CRL-to-CA check could not decide: <cause>"
 //
 // Rows are named after the rows of P18 (SPEC.md): "a_..." to "l_...", then the controls and the cases P18 assumes. CRLSET_FIXTURES names another
@@ -166,15 +167,22 @@ type crlSetRow struct {
 
 func crlSetNoWords(ca, crl string) []string { return nil }
 
+// The ends of the lines of the table of SPEC.md 5.5.
 const (
-	rootSubj    = `"CN=Test Root CA"`
-	issuingSubj = `"CN=Test Issuing CA"`
+	crlSetAcceptsRevoked = ". OpenVPN would accept a revoked certificate of that CA, so it is not started."
+	crlSetRefusesAll     = ". OpenVPN would refuse every client whose certificate is checked against that CRL. It is not started."
+	crlSetNotExact       = ". The set is not exact; this start refuses it by rule."
 )
 
 func crlSetRows() []crlSetRow {
-	noCRLFor := func(subj string, cert int) func(ca, crl string) []string {
+	noCRLFor := func(holders string) func(ca, crl string) []string {
 		return func(ca, crl string) []string {
-			return []string{"no CRL in " + crl + " is signed by the key of " + subj + " (" + ca + ", certificate " + crlSetItoa(cert) + ")"}
+			return []string{"no CRL in " + crl + " is signed by the key of " + holders + " of " + ca + crlSetAcceptsRevoked}
+		}
+	}
+	wrongSignature := func(n int, holders, its string) func(ca, crl string) []string {
+		return func(ca, crl string) []string {
+			return []string{"CRL " + crlSetItoa(n) + " in " + crl + " names " + holders + " of " + ca + " as its issuer and is not signed by " + its + " key" + crlSetRefusesAll}
 		}
 	}
 	return []crlSetRow{
@@ -190,62 +198,59 @@ func crlSetRows() []crlSetRow {
 		{"many_certificates_many_keys", "ca-many.pem", "crl-many.pem", 0, crlSetNoWords},
 
 		// ---- P18 (a) to (k)
-		{"a_root_crl_only", "ca-good.pem", "crl-root-only.pem", 1, noCRLFor(issuingSubj, 2)},
-		{"b_issuing_crl_only", "ca-good.pem", "crl-issuing-only.pem", 1, noCRLFor(rootSubj, 1)},
-		{"c_unrelated_crl_in_place_of_issuing", "ca-good.pem", "crl-unrelated-instead-of-issuing.pem", 1, noCRLFor(issuingSubj, 2)},
+		{"a_root_crl_only", "ca-good.pem", "crl-root-only.pem", 1, noCRLFor("certificate 2")},
+		{"b_issuing_crl_only", "ca-good.pem", "crl-issuing-only.pem", 1, noCRLFor("certificate 1")},
+		{"c_unrelated_crl_in_place_of_issuing", "ca-good.pem", "crl-unrelated-instead-of-issuing.pem", 1, noCRLFor("certificate 2")},
 		{"d_unrelated_crl_as_a_third", "ca-good.pem", "crl-unrelated-third.pem", 1, func(ca, crl string) []string {
-			return []string{"CRL 3 in " + crl + ` (issuer "CN=Unrelated CA") is signed by none of the keys`}
+			return []string{"CRL 3 in " + crl + " is signed by no key of " + ca + crlSetNotExact}
 		}},
-		{"e_empty_crl_file", "ca-good.pem", "crl-empty.pem", 1, func(ca, crl string) []string { return []string{"the CRL file " + crl + " holds no CRL"} }},
+		{"e_empty_crl_file", "ca-good.pem", "crl-empty.pem", 1, func(ca, crl string) []string {
+			return []string{crl + " holds no CRL. OpenVPN would refuse every client. It is not started."}
+		}},
 		{"f_crl_file_cut_off_inside_a_pem_block", "ca-good.pem", "crl-cut.pem", 2, func(ca, crl string) []string {
 			return []string{"the CRL file " + crl + " is cut off: PEM block 2 has no end line"}
 		}},
 		{"g_two_crls_of_one_key", "ca-good.pem", "crl-two-of-one-key.pem", 1, func(ca, crl string) []string {
-			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj + " (" + ca + ", certificate 2): CRL 2 and CRL 3"}
+			return []string{crl + " holds 2 CRLs signed by the key of certificate 2 of " + ca + ": CRL 2 and CRL 3" + crlSetNotExact}
 		}},
 		{"h_expired_issuing_crl", "ca-good.pem", "crl-expired-issuing.pem", 1, func(ca, crl string) []string {
-			return []string{"the CRL signed by the key of " + issuingSubj + " (" + ca + ", certificate 2) has expired", "(" + crl + ", CRL 2)"}
+			return []string{"CRL 2 in " + crl + ", signed by the key of certificate 2 of " + ca + ", expired on Feb  1 00:00:00 2020 GMT" + crlSetRefusesAll}
 		}},
 		{"h_expired_root_crl", "ca-good.pem", "crl-expired-root.pem", 1, func(ca, crl string) []string {
-			return []string{"the CRL signed by the key of " + rootSubj + " (" + ca + ", certificate 1) has expired", "(" + crl + ", CRL 1)"}
+			return []string{"CRL 1 in " + crl + ", signed by the key of certificate 1 of " + ca + ", expired on "}
 		}},
 		// (h) with a valid CRL of the issuing key in the file as well: the genuine expired issuing CRL (the one of crl-expired-issuing.pem) beside
 		// the valid one, in both orders. Two CRLs are signed by that key, so the refusal names both (CRL 2 and CRL 3), whichever comes first: an
 		// expired CRL is not waved through for being the second one, or the first.
 		{"h_expired_issuing_crl_after_the_valid_one_of_the_same_key", "ca-good.pem", "crl-good-then-expired-issuing.pem", 1, func(ca, crl string) []string {
-			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj + " (" + ca + ", certificate 2): CRL 2 and CRL 3; a key has exactly one"}
+			return []string{crl + " holds 2 CRLs signed by the key of certificate 2 of " + ca + ": CRL 2 and CRL 3" + crlSetNotExact}
 		}},
 		{"h_expired_issuing_crl_before_the_valid_one_of_the_same_key", "ca-good.pem", "crl-expired-then-good-issuing.pem", 1, func(ca, crl string) []string {
-			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj + " (" + ca + ", certificate 2): CRL 2 and CRL 3; a key has exactly one"}
+			return []string{crl + " holds 2 CRLs signed by the key of certificate 2 of " + ca + ": CRL 2 and CRL 3" + crlSetNotExact}
 		}},
-		{"i_one_more_ca_certificate_without_a_crl", "ca-extra-ca.pem", "crl-good.pem", 1, noCRLFor(`"CN=Unrelated CA"`, 3)},
+		{"i_one_more_ca_certificate_without_a_crl", "ca-extra-ca.pem", "crl-good.pem", 1, noCRLFor("certificate 3")},
 		// (j) the right issuer name, the right key identifier, another key's signature. Four forms: in place of the issuing CRL (a key of the
 		// same kind, and a key of another kind: openssl says "verify failure" for the first and "wrong public key type" for the second), in
 		// place of the root's, and added as a third CRL beside the two real ones.
-		{"j_imposter_in_place_of_issuing_same_kind_of_key", "ca-good.pem", "crl-imposter-instead-of-issuing.pem", 1, func(ca, crl string) []string {
-			return []string{"no CRL in " + crl + " is signed by the key of " + issuingSubj + " (" + ca + ", certificate 2); CRL 2 names that issuer, but its signature is not from that key"}
-		}},
-		{"j_imposter_in_place_of_issuing_other_kind_of_key", "ca-good.pem", "crl-imposter-ec-instead-of-issuing.pem", 1, func(ca, crl string) []string {
-			return []string{"no CRL in " + crl + " is signed by the key of " + issuingSubj + " (" + ca + ", certificate 2); CRL 2 names that issuer, but its signature is not from that key"}
-		}},
-		{"j_imposter_in_place_of_root", "ca-good.pem", "crl-imposter-instead-of-root.pem", 1, func(ca, crl string) []string {
-			return []string{"no CRL in " + crl + " is signed by the key of " + rootSubj + " (" + ca + ", certificate 1); CRL 1 names that issuer, but its signature is not from that key"}
-		}},
-		{"j_imposter_as_a_third_crl", "ca-good.pem", "crl-imposter-third.pem", 1, func(ca, crl string) []string {
-			return []string{"CRL 3 in " + crl + ` (issuer "CN=Test Issuing CA") is signed by none of the keys`}
-		}},
+		{"j_imposter_in_place_of_issuing_same_kind_of_key", "ca-good.pem", "crl-imposter-instead-of-issuing.pem", 1, wrongSignature(2, "certificate 2", "its")},
+		{"j_imposter_in_place_of_issuing_other_kind_of_key", "ca-good.pem", "crl-imposter-ec-instead-of-issuing.pem", 1, wrongSignature(2, "certificate 2", "its")},
+		{"j_imposter_in_place_of_root", "ca-good.pem", "crl-imposter-instead-of-root.pem", 1, wrongSignature(1, "certificate 1", "its")},
+		{"j_imposter_as_a_third_crl", "ca-good.pem", "crl-imposter-third.pem", 1, wrongSignature(3, "certificate 2", "its")},
+		// the same with two certificates of the issuing key in the CA file (an upgraded install): both are named, and "their" key
+		{"j_imposter_in_place_of_issuing_upgraded_install", "ca-upgraded.pem", "crl-imposter-instead-of-issuing.pem", 1, wrongSignature(2, "certificates 2 and 3", "their")},
+		{"a_root_crl_only_upgraded_install_names_both_certificates_of_the_key", "ca-upgraded.pem", "crl-root-only.pem", 1, noCRLFor("certificates 2 and 3")},
 
 		// ---- cases P18 assumes
 		{"third_copy_of_one_of_the_two_crls", "ca-good.pem", "crl-third-copy.pem", 1, func(ca, crl string) []string {
-			return []string{crl + " holds 2 CRLs signed by the key of " + issuingSubj}
+			return []string{crl + " holds 2 CRLs signed by the key of certificate 2 of " + ca + ": CRL 2 and CRL 3" + crlSetNotExact}
 		}},
-		{"right_key_wrong_name_does_not_serve_the_key", "ca-good.pem", "crl-right-key-wrong-name.pem", 1, noCRLFor(issuingSubj, 2)},
+		{"right_key_wrong_name_does_not_serve_the_key", "ca-good.pem", "crl-right-key-wrong-name.pem", 1, noCRLFor("certificate 2")},
 		{"one_key_two_subjects", "ca-one-key-two-subjects.pem", "crl-good.pem", 1, func(ca, crl string) []string {
-			return []string{"certificates 2 and 3 of " + ca + " hold one key but have different subjects"}
+			return []string{"certificates 2 and 3 of " + ca + " hold one key but have different subjects, so no CRL can carry the name of both. It is not started."}
 		}},
 		{"empty_ca_file", "ca-empty.pem", "crl-good.pem", 1, func(ca, crl string) []string { return []string{"the CA file " + ca + " holds no certificate"} }},
 		{"position_of_the_certificate_in_a_32_certificate_file", "ca-many.pem", "crl-many-missing-17.pem", 1, func(ca, crl string) []string {
-			return []string{`"CN=Extra CA 17" (` + ca + ", certificate 19)"}
+			return []string{"no CRL in " + crl + " is signed by the key of certificate 19 of " + ca + crlSetAcceptsRevoked}
 		}},
 
 		// ---- cannot tell: exit 2
@@ -416,7 +421,7 @@ func TestCRLSetOpenSSLTrouble(t *testing.T) {
 	t.Run("l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0", func(t *testing.T) {
 		dir := crlSetToolDir(t, "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = -verify ]; then echo 'verify failure' >&2; exit 0; fi; done\nexec "+real+" \"$@\"\n")
 		r := runCRLSet(t, []string{"PATH=" + dir}, "--ca", ca, "--crl", crl)
-		crlSetWant(t, r, 1, "no CRL in "+crl+" is signed by the key of "+rootSubj+" ("+ca+", certificate 1); CRL 1 names that issuer, but its signature is not from that key")
+		crlSetWant(t, r, 1, "CRL 1 in "+crl+" names certificate 1 of "+ca+" as its issuer and is not signed by its key"+crlSetRefusesAll)
 	})
 	for _, c := range []struct {
 		name, body, want string
@@ -448,7 +453,7 @@ func TestCRLSetNoDateException(t *testing.T) {
 	})
 	t.Run("environment_cannot_admit_an_expired_crl", func(t *testing.T) {
 		env := append(crlSetEnv(), "ALLOW_EXPIRED=1", "CRLSET_ALLOW_EXPIRED=1", "OVPN_ALLOW_EXPIRED_CRL=1", "FAKETIME=2020-01-15 00:00:00", "TZ=Pacific/Kiritimati")
-		crlSetWant(t, runCRLSet(t, env, "--ca", ca, "--crl", crl), 1, "has expired")
+		crlSetWant(t, runCRLSet(t, env, "--ca", ca, "--crl", crl), 1, ", expired on Feb  1 00:00:00 2020 GMT")
 	})
 }
 
@@ -470,7 +475,7 @@ func TestCRLSetEnvironmentDoesNotChangeTheVerdict(t *testing.T) {
 	})
 	t.Run("imposter_stays_refused", func(t *testing.T) {
 		ca, crl := crlSetFixture(t, "ca-good.pem"), crlSetFixture(t, "crl-imposter-instead-of-issuing.pem")
-		crlSetWant(t, runCRLSet(t, env, "--ca", ca, "--crl", crl), 1, "no CRL in "+crl+" is signed by the key of "+issuingSubj)
+		crlSetWant(t, runCRLSet(t, env, "--ca", ca, "--crl", crl), 1, "CRL 2 in "+crl+" names certificate 2 of "+ca+" as its issuer and is not signed by its key")
 	})
 }
 
@@ -490,6 +495,11 @@ func TestCRLSetArguments(t *testing.T) {
 		{"empty_path", []string{"--ca", "", "--crl", crl}, "both --ca and --crl need a file"},
 		{"positional", []string{"--ca", ca, "--crl", crl, "extra"}, `unknown argument "extra"`},
 		{"equals_form", []string{"--ca=" + ca, "--crl", crl}, `unknown argument "--ca=`},
+		{"leaf_without_chain", []string{"--ca", ca, "--crl", crl, "--leaf", ca}, "--leaf needs at least one --chain"},
+		{"chain_without_leaf", []string{"--ca", ca, "--crl", crl, "--chain", ca}, "--chain needs --leaf"},
+		{"leaf_twice", []string{"--ca", ca, "--crl", crl, "--leaf", ca, "--leaf", ca, "--chain", ca}, "--leaf was given twice"},
+		{"leaf_without_value", []string{"--ca", ca, "--crl", crl, "--chain", ca, "--leaf"}, "--leaf needs a file"},
+		{"chain_with_an_empty_part", []string{"--ca", ca, "--crl", crl, "--leaf", ca, "--chain", ca + "::" + ca}, "names an empty file"},
 	} {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
@@ -735,7 +745,7 @@ func TestCRLSetDeadline(t *testing.T) {
 	// a refusal of a rule is still a refusal of a rule when the limit is there: exit 1, the same line
 	t.Run("control_a_rule_refusal_is_unchanged_by_the_deadline", func(t *testing.T) {
 		r := runCRLSetWith(t, crlSetRun{script: crlSetLimitedScript(t, limit)}, crlSetEnv(), "--ca", ca, "--crl", crlSetFixture(t, "crl-root-only.pem"))
-		crlSetWant(t, r, 1, "no CRL in "+crlSetFixture(t, "crl-root-only.pem")+" is signed by the key of "+issuingSubj)
+		crlSetWant(t, r, 1, "no CRL in "+crlSetFixture(t, "crl-root-only.pem")+" is signed by the key of certificate 2 of "+ca)
 	})
 	// sleep is a tool the deadline needs: without it the check says so (exit 2) and does not run unbounded
 	t.Run("sleep_missing_is_cannot_tell", func(t *testing.T) {

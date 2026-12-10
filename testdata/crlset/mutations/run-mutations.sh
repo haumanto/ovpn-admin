@@ -124,7 +124,7 @@ mutate M5a "x" "the temp directory is not removed" \
 mutate M5b "x" "the OpenSSL environment is not cleared (OPENSSL_CONF is the caller's)" \
   'OPENSSL_CONF=/dev/null' 'OPENSSL_CONF=${OPENSSL_CONF:-/dev/null}'
 mutate M5c "x" "an unknown argument is ignored (so an --allow-expired could be added by a caller)" \
-  '      cannot "unknown argument \"$(clean "$1")\" (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"' '      shift'
+  '      cannot "unknown argument \"$(clean "$1")\" ($USAGE)"' '      shift'
 mutate M5d "x" "the status of the signature check is not looked at" \
   'if [ "$SSL_RC" != 0 ] && [ "$SSL_RC" != 1 ]; then
         cannot "openssl ended with status $SSL_RC while it checked' 'if false; then

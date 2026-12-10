@@ -1,28 +1,42 @@
 #!/usr/bin/env bash
-# The CRL-set check of v0.6.0 (SPEC.md 5.5, decision D25), as a standalone script. It is not called by anything yet: a later card runs it at
-# every start of the openvpn container, in the publish gate and in the slave's import.
+# The CRL-set check of v0.6.0 (SPEC.md 5.5, decision D25, and 5.3 point 2), as a standalone script. setup/configure.sh runs it at every start of
+# the openvpn container, on a master and on a slave, and does not start OpenVPN while it fails (it waits, D24). The publish gate, the installer,
+# the slave's import and the self-test are later cards.
 #
-#   crl-set-check.sh --ca <CA file> --crl <CRL file>
+#   crl-set-check.sh --ca <CA file> --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]
 #
-#   exit 0  the set is consistent. Nothing at all is printed.
-#   exit 1  a rule failed. One line on stderr: ERROR: the CRL file does not match the CA file: <cause>
+#   exit 0  the set is consistent (and, with --leaf, every chain says OK). Nothing at all is printed.
+#   exit 1  a rule failed. One line on stderr: ERROR: the CRL file does not match the CA file: <cause>, or, for the chain check (half 2),
+#           ERROR: openssl verify -crl_check_all does not say OK for <certificate> through <chain> with <CRL file>: <openssl's own error lines>
 #   exit 2  the check could not tell. One line on stderr: ERROR: the CRL-to-CA check could not decide: <cause>
 #           This is a refusal, never a pass.
 #
-# The whole run is bounded in time (CHECK_LIMIT seconds of wall clock, below). A wedged openssl must not leave the caller waiting with nothing
-# said: when the limit passes, the check kills what it is waiting for and exits 2 with the one line "ERROR: the CRL-to-CA check could not decide:
-# the check did not finish within <N> seconds". How: the script runs with job control (set -m), so every openssl it starts is its own process
-# group; a watchdog, at the limit, kills the process group of the child the script waits for and tells the script (a signal, and a file), and
-# the script refuses. The waits are the builtin "wait", which a signal interrupts at once. The tools used for this are bash builtins (set, trap,
-# wait, kill, read) and sleep.
+# The causes of exit 1 are the lines of the table of SPEC.md 5.5 (revision 6b), a key named by the positions of its certificates in the CA file
+# and never by a common name. Two causes the table does not list keep a line of their own: a CA file that holds no certificate, and two
+# certificates of one key with different subjects. The line of a start adds the operator's next step after the cause (configure.sh does that).
 #
-# The rule (5.5): every certificate in the CA file can issue a client certificate, so each distinct public key among them needs a CRL of its own
-# key in the CRL file.
-#   1. every PEM block of the CA file is a certificate that parses and is a CA (basicConstraints CA:TRUE);
+# The whole run is bounded in time (CHECK_LIMIT seconds of wall clock, below), from the moment the temporary directory exists until the verdict.
+# A wedged openssl must not leave the caller waiting with nothing said: when the limit passes, the check kills what it is waiting for and exits 2
+# with the one line "ERROR: the CRL-to-CA check could not decide: the check did not finish within <N> seconds". How: the script runs with job
+# control (set -m), so every openssl it starts is its own process group; a watchdog, at the limit, kills the process group of the child the
+# script waits for and tells the script (a signal, and a file), and the script refuses. The waits are the builtin "wait", which a signal
+# interrupts at once. The tools used for this are bash builtins (set, trap, wait, kill, read) and sleep. What is outside that bound: making the
+# temporary directory (mktemp) before it, and removing it (rm) after the line; configure.sh puts a bound of its own around the whole run.
+#
+# Half 1, the rule (5.5): every certificate in the CA file can issue a client certificate, so each distinct public key among them needs a CRL
+# of its own key in the CRL file.
+#   1. every PEM block of the CA file is a certificate that parses and is a CA (basicConstraints CA:TRUE; a certificate without
+#      basicConstraints is a "cannot tell");
 #   2. every PEM block of the CRL file is a CRL that parses; the file holds at least one;
 #   3. for each distinct public key of point 1 there is EXACTLY ONE CRL whose signature verifies under that key, whose issuer name is the
-#      subject of every certificate holding that key, and whose nextUpdate has not passed;
+#      subject of every certificate holding that key, whose thisUpdate has passed and whose nextUpdate has not passed;
 #   4. no CRL verifies under none of those keys, and no key has a second CRL.
+#
+# Half 2, the chain check (5.3 point 2), only with --leaf: for every --chain, the files of that chain joined in the order given are the
+# -CAfile of "openssl verify -crl_check_all -CRLfile <the CRLs half 1 read> <certificate>", and the answer must be "<certificate>: OK". It
+# runs only when half 1 passed. This is what refuses a set that half 1 passes and OpenSSL does not apply: a CRL that names its issuer by
+# serial gives error 3 on the chain of the old self-signed certificate (SPEC.md 5.5). The CRLs it is given are the blocks half 1 read, not the
+# file read a second time, so both halves judge the same bytes. -no-CApath and -no-CAstore keep the default trust store out of the chain.
 #
 # How a signature is verified: `openssl crl -verify -CAfile <one certificate>`. That is the subcommand of OpenSSL 3.0 to 3.5 that checks the
 # signature of a CRL (its -key option names a signing key and does not verify). It looks the issuer up in the CAfile BY NAME and takes the first
@@ -30,10 +44,11 @@
 # A name or a key identifier that matches is never read as "signed by": only "verify OK" counts.
 #
 # Exit 2 ("could not tell") is: a file that cannot be read; text outside the PEM blocks or a block that is not closed; a block that is not a
-# certificate in the CA file or not a CRL in the CRL file; a block that does not parse; a certificate that is not a CA; a CRL without nextUpdate;
-# a tool that is missing; openssl ending with a status the check does not expect, or giving an answer from which no verdict can be read; more
-# than MAX_BLOCKS blocks in a file; a wrong argument. A verdict is only ever read from text that was positively matched: an exit status alone is
-# never a pass, and an openssl that prints nothing is never a pass.
+# certificate in the CA file or not a CRL in the CRL file; a block that does not parse; a certificate without basicConstraints, or one that is
+# not a CA; a CRL without nextUpdate, or a date that cannot be read; a tool that is missing; openssl ending with a status the check does not
+# expect, or giving an answer from which no verdict can be read; more than MAX_BLOCKS blocks in a file; a wrong argument; the time limit. A
+# verdict is only ever read from text that was positively matched: an exit status alone is never a pass, and an openssl that prints nothing is
+# never a pass.
 #
 # There is no date exception here and no argument that makes one: an unknown argument is exit 2. (The publish gate and the slave's import admit
 # one date exception of 5.3, a later card; it does not belong to this script.)
@@ -49,6 +64,9 @@ exec 9>&2
 
 LC_ALL=C
 export LC_ALL
+# The clock is read by bash itself (printf %()T), in UTC whatever the caller's TZ is.
+TZ=UTC0
+export TZ
 # Nothing of the caller's OpenSSL setup may change what an openssl call does (configuration, provider paths, default trust store).
 unset OPENSSL_CONF_INCLUDE OPENSSL_MODULES OPENSSL_ENGINES OPENSSL_MALLOC_FAILURES OPENSSL_MALLOC_FD OPENSSL_ia32cap OPENSSL_FIPS \
   SSL_CERT_FILE SSL_CERT_DIR OPENSSL_TRACE 2>/dev/null || true
@@ -59,10 +77,12 @@ MAX_BLOCKS=200
 # The wall-clock limit of the whole run, in seconds. Measured (testdata/crlset/runs/timing-e1f4ee2-plus-deadline.txt, under a host load of 3 to 5 on
 # 6 CPUs): the largest fixture (32 certificates, 32 CRLs) takes 1.9 to 4.0 s, and the most the 200-block limit allows (200 certificates and 200
 # CRLs, about 600 openssl calls) takes 10.8 to 22.3 s, on the host, in the Go test container and on the shipped alpine:3.24. 120 s is 5 times the
-# slowest of those and 30 times the largest fixture: a cold container on a slow host still passes, a wedged openssl is a refusal within two minutes.
+# slowest of those and 30 times the largest fixture. A wedged openssl is refused when the watchdog sees the limit has passed; the kill and the
+# cleanup that follow take time of their own, which this script does not bound.
 CHECK_LIMIT=120
 P1='ERROR: the CRL file does not match the CA file: '
 P2='ERROR: the CRL-to-CA check could not decide: '
+P3='ERROR: openssl verify -crl_check_all does not say OK for '
 
 WORK=''
 MAIN=$$
@@ -90,7 +110,7 @@ cleanup() {
   fi
 }
 
-# A string that goes into the one line: printable ASCII only, at most 200 characters (a subject can hold a newline or an escape).
+# A string that goes into the one line: printable ASCII only, cut to its first 200 characters (a subject can hold a newline or an escape).
 clean() {
   local s=$1
   s=${s//[^[:print:]]/?}
@@ -120,45 +140,67 @@ trap 'cannot "interrupted"' INT TERM HUP
 trap 'deadline' USR1
 trap 'cannot "the check failed inside itself (line $LINENO) and gave no verdict"' ERR
 
-# ---- arguments: exactly --ca <file> --crl <file>, nothing else
+# ---- arguments: exactly --ca <file> --crl <file>, and either no --leaf and no --chain or one --leaf and at least one --chain
+USAGE='usage: crl-set-check.sh --ca <CA file> --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]'
 CA=''
 CRL=''
+LEAF=''
 HAVE_CA=0
 HAVE_CRL=0
+HAVE_LEAF=0
+CHAINS=()
 while [ $# -gt 0 ]; do
   case $1 in
     --ca)
-      [ $# -ge 2 ] || cannot "--ca needs a file (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"
+      [ $# -ge 2 ] || cannot "--ca needs a file ($USAGE)"
       [ "$HAVE_CA" = 0 ] || cannot "--ca was given twice"
       CA=$2
       HAVE_CA=1
       shift 2
       ;;
     --crl)
-      [ $# -ge 2 ] || cannot "--crl needs a file (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"
+      [ $# -ge 2 ] || cannot "--crl needs a file ($USAGE)"
       [ "$HAVE_CRL" = 0 ] || cannot "--crl was given twice"
       CRL=$2
       HAVE_CRL=1
       shift 2
       ;;
+    --leaf)
+      [ $# -ge 2 ] && [ -n "$2" ] || cannot "--leaf needs a file ($USAGE)"
+      [ "$HAVE_LEAF" = 0 ] || cannot "--leaf was given twice"
+      LEAF=$2
+      HAVE_LEAF=1
+      shift 2
+      ;;
+    --chain)
+      # a chain is one or more files, joined by ":" in the order given (a file name with a ":" cannot be named here)
+      [ $# -ge 2 ] && [ -n "$2" ] || cannot "--chain needs a file ($USAGE)"
+      case $2 in :* | *: | *::*) cannot "--chain \"$(clean "$2")\" names an empty file ($USAGE)" ;; esac
+      CHAINS+=("$2")
+      shift 2
+      ;;
     *)
-      cannot "unknown argument \"$(clean "$1")\" (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"
+      cannot "unknown argument \"$(clean "$1")\" ($USAGE)"
       ;;
   esac
 done
 { [ "$HAVE_CA" = 1 ] && [ "$HAVE_CRL" = 1 ] && [ -n "$CA" ] && [ -n "$CRL" ]; } ||
-  cannot "both --ca and --crl need a file (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"
+  cannot "both --ca and --crl need a file ($USAGE)"
+if [ "$HAVE_LEAF" = 1 ] && [ "${#CHAINS[@]}" = 0 ]; then cannot "--leaf needs at least one --chain ($USAGE)"; fi
+if [ "$HAVE_LEAF" = 0 ] && [ "${#CHAINS[@]}" != 0 ]; then cannot "--chain needs --leaf ($USAGE)"; fi
 CA_S=$(clean "$CA")
 CRL_S=$(clean "$CRL")
 
 # ---- tools
-for tool in awk mktemp mkdir date rm sleep; do
+for tool in awk mktemp mkdir rm sleep; do
   command -v "$tool" >/dev/null 2>&1 || cannot "the tool \"$tool\" is not available on PATH"
 done
 command -v openssl >/dev/null 2>&1 || cannot "the openssl tool is not available on PATH"
 
 WORK=$(mktemp -d 2>/dev/null) || cannot "cannot make a temporary directory"
 [ -d "$WORK" ] || cannot "cannot make a temporary directory"
+# the two directories split_pem fills, made by one call
+mkdir -- "$WORK/ca" "$WORK/crl" 2>/dev/null || cannot "cannot make a temporary directory"
 
 # ---- the deadline: from here the run has CHECK_LIMIT seconds. The watchdog is a background job (its own process group, so that its sleep dies with
 # it) that looks once a second, goes away at once when this script is gone, and when the limit has passed does three things, none of which
@@ -186,7 +228,8 @@ WORK=$(mktemp -d 2>/dev/null) || cannot "cannot make a temporary directory"
 WD=$!
 disown "$WD" 2>/dev/null || true
 
-NOW=$(date -u +%Y%m%d%H%M%S 2>/dev/null) || cannot "cannot read the clock"
+NOW=''
+printf -v NOW '%(%Y%m%d%H%M%S)T' -1 2>/dev/null || cannot "cannot read the clock"
 [[ $NOW =~ ^[0-9]{14}$ ]] || cannot "cannot read the clock"
 
 # The one background child (CHILD) was just started: record it for the watchdog, and see that the limit has not passed already.
@@ -217,11 +260,12 @@ run_ssl() {
   wait_child || SSL_RC=$?
 }
 
-# ---- split a file into its PEM blocks: $2/1.pem, $2/2.pem, ... one block each, and $2/count. A single pass, nothing is read into a variable.
+# ---- split a file into its PEM blocks: $2/1.pem, $2/2.pem, ... one block each, $2/all.pem (every block, in order: the file without anything
+# between its blocks), and $2/count. A single pass, nothing is read into a variable.
 # $1 path, $2 directory, $3 what the file is called in a message ("CA file" / "CRL file")
 split_pem() {
   local path=$1 dir=$2 kind=$3 rc=0
-  mkdir -p -- "$dir"
+  [ -d "$dir" ] || mkdir -p -- "$dir"
   [ -f "$path" ] && [ -r "$path" ] || cannot "the $kind $(clean "$path") cannot be read"
   # the 2>/dev/null belongs to the group, not to the shell: a plain "exec 3<file 2>/dev/null" would silence stderr for good
   if ! { exec 3<"$path"; } 2>/dev/null; then
@@ -237,6 +281,7 @@ split_pem() {
         label = substr($0, 12, length($0) - 16)
         file = dir "/" n ".pem"
         print $0 > file
+        print $0 > (dir "/all.pem")
         inblk = 1
         next
       }
@@ -245,6 +290,7 @@ split_pem() {
     }
     inblk == 1 {
       print $0 > file
+      print $0 > (dir "/all.pem")
       if ($0 ~ /^-----END [A-Z0-9 ]+-----$/) {
         if (substr($0, 10, length($0) - 14) != label) problem("mismatch " n)
         close(file)
@@ -309,6 +355,7 @@ while [ "$i" -le "$CA_N" ]; do
   subj=''
   have_subj=0
   is_ca=0
+  have_bc=0
   inpub=0
   havepub=0
   body=''
@@ -327,12 +374,15 @@ while [ "$i" -le "$CA_N" ]; do
         if [ "$inpub" = 1 ]; then havepub=1; fi
         inpub=0
         ;;
+      "X509v3 Basic Constraints:"*) have_bc=1 ;;
       [[:space:]]*CA:TRUE*) is_ca=1 ;;
       *) if [ "$inpub" = 1 ]; then body+=$line; fi ;;
     esac
   done <"$WORK/o"
   { [ "$have_subj" = 1 ] && [ -n "$subj" ] && [ "$havepub" = 1 ] && [ -n "$body" ]; } ||
     cannot "no subject and public key can be read from the answer of openssl for certificate $i of the CA file $CA_S"
+  # clause 1 cannot read whether a certificate without the extension is a CA (5.5, revision 4 ruling D7): its own sentence
+  [ "$have_bc" = 1 ] || cannot "certificate $i of $CA_S has no basicConstraints"
   [ "$is_ca" = 1 ] || cannot "certificate $i of the CA file $CA_S (\"$(clean "$subj")\") is not a CA"
   CERT_SUBJ[i]=$subj
   if [ -z "${KEY_OF_BODY[$body]:-}" ]; then
@@ -356,14 +406,20 @@ split_pem "$CRL" "$CRL_DIR" "CRL file"
 read -r CRL_N <"$CRL_DIR/count"
 [[ $CRL_N =~ ^[0-9]+$ ]] || cannot "the CRL file $CRL_S could not be read to its end"
 
-declare -a CRL_ISSUER=() CRL_NEXT=() CRL_NEXT_S=()
+declare -a CRL_ISSUER=() CRL_NEXT=() CRL_NEXT_S=() CRL_THIS=() CRL_THIS_S=()
 
-month_number() {
-  case $1 in
-    Jan) echo 01 ;; Feb) echo 02 ;; Mar) echo 03 ;; Apr) echo 04 ;; May) echo 05 ;; Jun) echo 06 ;;
-    Jul) echo 07 ;; Aug) echo 08 ;; Sep) echo 09 ;; Oct) echo 10 ;; Nov) echo 11 ;; Dec) echo 12 ;;
-    *) return 1 ;;
-  esac
+# A date of openssl's answer ("Jan  8 03:44:27 2027 GMT") as YYYYMMDDhhmmss in STAMP; returns 1 when it is not of that form. No process.
+STAMP=''
+MONTHS=JanFebMarAprMayJunJulAugSepOctNovDec
+read_date() {
+  local before day
+  STAMP=''
+  [[ $1 =~ ^([A-Z][a-z]{2})\ +([0-9]{1,2})\ ([0-9]{2}):([0-9]{2}):([0-9]{2})\ ([0-9]{4})\ GMT$ ]] || return 1
+  [[ $MONTHS == *"${BASH_REMATCH[1]}"* ]] || return 1
+  before=${MONTHS%%"${BASH_REMATCH[1]}"*}
+  [ $((${#before} % 3)) = 0 ] || return 1
+  day=$((10#${BASH_REMATCH[2]}))
+  printf -v STAMP '%s%02d%02d%s%s%s' "${BASH_REMATCH[6]}" "$((${#before} / 3 + 1))" "$day" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
 }
 
 j=1
@@ -374,7 +430,7 @@ while [ "$j" -le "$CRL_N" ]; do
   lbl=${lbl%-----}
   [ "$first" = "-----BEGIN X509 CRL-----" ] ||
     cannot "block $j of the CRL file $CRL_S is \"$(clean "$lbl")\" and not a CRL"
-  run_ssl "$WORK/o" crl -in "$f" -noout -issuer -nextupdate -nameopt RFC2253
+  run_ssl "$WORK/o" crl -in "$f" -noout -issuer -lastupdate -nextupdate -nameopt RFC2253
   case $SSL_RC in
     0) ;;
     1) cannot "CRL $j of the CRL file $CRL_S does not parse as a CRL" ;;
@@ -382,6 +438,7 @@ while [ "$j" -le "$CRL_N" ]; do
   esac
   issuer=''
   have_issuer=0
+  this=''
   next=''
   n=0
   while IFS= read -r line && [ "$n" -lt "$MAX_LINES" ]; do
@@ -393,23 +450,23 @@ while [ "$j" -le "$CRL_N" ]; do
           have_issuer=1
         fi
         ;;
+      lastUpdate=*) this=${line#lastUpdate=} ;;
       nextUpdate=*) next=${line#nextUpdate=} ;;
     esac
   done <"$WORK/o"
   { [ "$have_issuer" = 1 ] && [ -n "$issuer" ]; } ||
     cannot "no issuer can be read from the answer of openssl for CRL $j of the CRL file $CRL_S"
+  # openssl prints "nextUpdate=NONE" for a CRL without the field: clause 3 has no date to compare (5.5, revision 3)
   [ -n "$next" ] || cannot "CRL $j of the CRL file $CRL_S has no nextUpdate that can be read"
-  # nextUpdate=Jan  8 03:44:27 2027 GMT
-  if [[ $next =~ ^([A-Z][a-z]{2})\ +([0-9]{1,2})\ ([0-9]{2}):([0-9]{2}):([0-9]{2})\ ([0-9]{4})\ GMT$ ]]; then
-    mon=$(month_number "${BASH_REMATCH[1]}") || cannot "the nextUpdate of CRL $j of the CRL file $CRL_S is not a date the check can read"
-    day=$((10#${BASH_REMATCH[2]}))
-    printf -v stamp '%s%s%02d%s%s%s' "${BASH_REMATCH[6]}" "$mon" "$day" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}"
-  else
-    cannot "the nextUpdate of CRL $j of the CRL file $CRL_S is not a date the check can read"
-  fi
+  [ "$next" != NONE ] || cannot "CRL $j of the CRL file $CRL_S has no nextUpdate"
+  read_date "$next" || cannot "the nextUpdate of CRL $j of the CRL file $CRL_S is not a date the check can read"
+  CRL_NEXT[j]=$STAMP
+  # lastUpdate is openssl's name for thisUpdate, a field every CRL has
+  read_date "$this" || cannot "the thisUpdate of CRL $j of the CRL file $CRL_S is not a date the check can read"
+  CRL_THIS[j]=$STAMP
   CRL_ISSUER[j]=$issuer
-  CRL_NEXT[j]=$stamp
   CRL_NEXT_S[j]=$next
+  CRL_THIS_S[j]=$this
   j=$((j + 1))
 done
 
@@ -459,20 +516,63 @@ while [ "$j" -le "$CRL_N" ]; do
   j=$((j + 1))
 done
 
-# ---- the rule. The first failure is the one line.
+# ---- the rule (half 1). The first failure is the one line. The lines are those of the table of SPEC.md 5.5: a key is named by the positions
+# of its certificates in the CA file ("certificate 2", "certificates 2 and 3"), never by a common name.
+NOT_STARTED='It is not started.'
+REFUSE_ALL="OpenVPN would refuse every client whose certificate is checked against that CRL. $NOT_STARTED"
+NOT_EXACT='The set is not exact; this start refuses it by rule.'
+
+# "certificate 2" / "certificates 2 and 3" / "certificates 1, 2 and 3": the holders of key $1, into WORDS; ITS is "its" or "their"
+WORDS=''
+ITS=''
+holders() {
+  local list=(${KEY_HOLDERS[$1]}) n i
+  n=${#list[@]}
+  if [ "$n" = 1 ]; then
+    WORDS="certificate ${list[0]}"
+    ITS=its
+    return 0
+  fi
+  WORDS="certificates ${list[0]}"
+  i=1
+  while [ "$i" -lt "$((n - 1))" ]; do
+    WORDS="$WORDS, ${list[i]}"
+    i=$((i + 1))
+  done
+  WORDS="$WORDS and ${list[n - 1]}"
+  ITS=their
+}
+
+# "CRL 2 and CRL 3" / "CRL 2, CRL 3 and CRL 4": the CRLs numbered in $@, into WORDS
+crl_list() {
+  local n=$# i=0 c
+  WORDS=''
+  for c in "$@"; do
+    i=$((i + 1))
+    if [ "$i" = 1 ]; then
+      WORDS="CRL $c"
+    elif [ "$i" = "$n" ]; then
+      WORDS="$WORDS and CRL $c"
+    else
+      WORDS="$WORDS, CRL $c"
+    fi
+  done
+}
+
 [ "$CA_N" -ge 1 ] || refuse "the CA file $CA_S holds no certificate"
-[ "$CRL_N" -ge 1 ] || refuse "the CRL file $CRL_S holds no CRL"
+[ "$CRL_N" -ge 1 ] || refuse "$CRL_S holds no CRL. OpenVPN would refuse every client. $NOT_STARTED"
 
 k=1
 while [ "$k" -le "$NKEYS" ]; do
   first=${KEY_FIRST[k]}
-  subj_s=$(clean "${KEY_SUBJ[k]}")
-  # point 3: the issuer name is the subject of EVERY certificate that holds the key
+  # point 3: the issuer name is the subject of EVERY certificate that holds the key (a cause the table of 5.5 does not list: its own line)
   for h in ${KEY_HOLDERS[k]}; do
     if [ "${CERT_SUBJ[h]}" != "${KEY_SUBJ[k]}" ]; then
-      refuse "certificates $first and $h of $CA_S hold one key but have different subjects (\"$subj_s\" and \"$(clean "${CERT_SUBJ[h]}")\"), so no CRL can carry the name of both"
+      refuse "certificates $first and $h of $CA_S hold one key but have different subjects, so no CRL can carry the name of both. $NOT_STARTED"
     fi
   done
+  holders "$k"
+  who=$WORDS
   count=0
   which=''
   imposter=''
@@ -487,37 +587,105 @@ while [ "$k" -le "$NKEYS" ]; do
     j=$((j + 1))
   done
   if [ "$count" -eq 0 ]; then
-    hint=''
+    # the row "a CRL with a wrong signature" holds for this key, so the row "no CRL for a key" is not the one (5.5)
     if [ -n "$imposter" ]; then
-      hint="; CRL $imposter names that issuer, but its signature is not from that key"
+      refuse "CRL $imposter in $CRL_S names $who of $CA_S as its issuer and is not signed by $ITS key. $REFUSE_ALL"
     fi
-    refuse "no CRL in $CRL_S is signed by the key of \"$subj_s\" ($CA_S, certificate $first)$hint"
+    refuse "no CRL in $CRL_S is signed by the key of $who of $CA_S. OpenVPN would accept a revoked certificate of that CA, so it is not started."
   fi
   if [ "$count" -gt 1 ]; then
-    set -- $which
-    refuse "$CRL_S holds $count CRLs signed by the key of \"$subj_s\" ($CA_S, certificate $first): CRL $1 and CRL $2; a key has exactly one"
+    crl_list $which
+    refuse "$CRL_S holds $count CRLs signed by the key of $who of $CA_S: $WORDS. $NOT_EXACT"
   fi
   j=${which# }
+  if [ "${CRL_THIS[j]}" -gt "$NOW" ]; then
+    refuse "CRL $j in $CRL_S, signed by the key of $who of $CA_S, is not valid before $(clean "${CRL_THIS_S[j]}"). $REFUSE_ALL"
+  fi
   if [ "${CRL_NEXT[j]}" -lt "$NOW" ]; then
-    refuse "the CRL signed by the key of \"$subj_s\" ($CA_S, certificate $first) has expired: its nextUpdate was $(clean "${CRL_NEXT_S[j]}") ($CRL_S, CRL $j)"
+    refuse "CRL $j in $CRL_S, signed by the key of $who of $CA_S, expired on $(clean "${CRL_NEXT_S[j]}"). $REFUSE_ALL"
   fi
   k=$((k + 1))
 done
 
-# point 4: a CRL that verifies under none of the keys
+# point 4: a CRL that verifies under none of the keys. If it names a certificate of the CA file as its issuer, its signature is a wrong one (the
+# row "a CRL with a wrong signature"); if it names none, it is an extra CRL.
 j=1
 while [ "$j" -le "$CRL_N" ]; do
   signed=0
+  named=0
   k=1
   while [ "$k" -le "$NKEYS" ]; do
     if [ -n "${SIGNED["$j,$k"]:-}" ]; then signed=1; fi
+    if [ "$named" = 0 ] && [ -n "${NAMED["$j,$k"]:-}" ]; then named=$k; fi
     k=$((k + 1))
   done
   if [ "$signed" = 0 ]; then
-    refuse "CRL $j in $CRL_S (issuer \"$(clean "${CRL_ISSUER[j]}")\") is signed by none of the keys of the certificates in $CA_S"
+    if [ "$named" != 0 ]; then
+      holders "$named"
+      refuse "CRL $j in $CRL_S names $WORDS of $CA_S as its issuer and is not signed by $ITS key. $REFUSE_ALL"
+    fi
+    refuse "CRL $j in $CRL_S is signed by no key of $CA_S. $NOT_EXACT"
   fi
   j=$((j + 1))
 done
+
+# ---- the chain check (half 2, 5.3 point 2), only with --leaf, only after half 1 passed. The CRLs are the blocks half 1 read ($CRL_DIR/all.pem).
+if [ "$HAVE_LEAF" = 1 ]; then
+  LEAF_S=$(clean "$LEAF")
+  [ -f "$LEAF" ] && [ -r "$LEAF" ] || cannot "the certificate $LEAF_S cannot be read"
+  [ -s "$CRL_DIR/all.pem" ] || cannot "the CRLs of $CRL_S could not be kept for the chain check"
+  # join_files OUT FILE...: the files one after the other into OUT, by bash builtins (no process; a read that hangs is ended by the deadline's
+  # signal, which a read builtin does not hold back)
+  join_files() {
+    local out=$1 f line
+    shift
+    : >"$out" || return 1
+    for f in "$@"; do
+      while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "${line%$'\r'}"
+      done <"$f" >>"$out" || return 1
+    done
+  }
+  c=0
+  for chain in "${CHAINS[@]}"; do
+    c=$((c + 1))
+    IFS=: read -r -a parts <<<"$chain"
+    chain_s=''
+    for f in "${parts[@]}"; do
+      [ -f "$f" ] && [ -r "$f" ] || cannot "the certificate file $(clean "$f") cannot be read"
+      chain_s="${chain_s:+$chain_s + }$(clean "$f")"
+    done
+    if [ "${#parts[@]}" = 1 ]; then
+      cafile=${parts[0]}
+    else
+      cafile=$WORK/chain$c.pem
+      join_files "$cafile" "${parts[@]}" || cannot "the chain $chain_s could not be read"
+    fi
+    run_ssl "$WORK/o" verify -no-CApath -no-CAstore -crl_check_all -CAfile "$cafile" -CRLfile "$CRL_DIR/all.pem" "$LEAF"
+    # The answer is read, and the status with it. OK: status 0 and the line "<certificate>: OK", no error line. Not OK: status 2, at least one
+    # line "error <n> at <depth> depth lookup: <reason>" and the line "error <certificate>: verification failed", no OK line (OpenSSL 3.0
+    # and 3.5 alike). Anything else (a file that does not load ends 1 or 2 without those lines) gives no verdict.
+    ok=0
+    failed=0
+    errs=''
+    n=0
+    while IFS= read -r line && [ "$n" -lt "$MAX_LINES" ]; do
+      n=$((n + 1))
+      case $line in
+        "$LEAF: OK") ok=1 ;;
+        "error $LEAF: verification failed") failed=1 ;;
+        error\ [0-9]*\ at\ [0-9]*\ depth\ lookup:\ *) errs="${errs:+$errs; }${line}" ;;
+      esac
+    done <"$WORK/o"
+    if [ "$SSL_RC" = 0 ] && [ "$ok" = 1 ] && [ "$failed" = 0 ] && [ -z "$errs" ]; then
+      :
+    elif [ "$SSL_RC" = 2 ] && [ "$ok" = 0 ] && [ "$failed" = 1 ] && [ -n "$errs" ]; then
+      fail 1 "$P3" "$LEAF_S through $chain_s with $CRL_S: $(clean "$errs"). $NOT_STARTED"
+    else
+      cannot "no verdict can be read from openssl verify for $LEAF_S through $chain_s (status $SSL_RC)"
+    fi
+  done
+fi
 
 trap - ERR
 exit 0
