@@ -344,7 +344,8 @@ func TestUpgradeSh_TheHelpSaysWhatTheRootUpgradeDoesForClientsAndWhenItIsFinishe
 	}
 	out := string(b)
 	for _, w := range []string{"--root-request", "--root-bundle DIR", "--root-fingerprint HEX", "Your users keep their config files",
-		"Each connected tunnel drops once", "run the same command again", "Confirm it in the panel", "does not close it by itself"} {
+		"Each connected tunnel drops once", "run the same command again", "Confirm it in the panel", "closes it by itself at the first start",
+		"ends in less than 30 days"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("--help lacks %q", w)
 		}

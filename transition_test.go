@@ -1,0 +1,842 @@
+package main
+
+// v0.6.0: the close of the transition (SPEC.md 7.4, decision D22) and the two checks of the CA file at a start (SPEC.md 7.2, revision 8: the
+// old anchor's end date, and two certificates of one subject), with the unrevoke that the close refuses.
+//
+// The start is the real text: setup/configure.sh between its frames "# --- the transition and the CA file: begin/end ---" (setup/transition.sh
+// beside it), preceded, on a master, by pki_generated_assemble (setup/pki-generated.sh) as configure.sh runs it, and followed by the CRL set check
+// (gateSegment: the text between tcv2_chmod_keys and "# Select iptables backend.", with setup/crl-set-check.sh), then "echo REACHED". REACHED
+// is the start going on to the network and to openvpn. The PKI is made here with crypto/x509, with dates set to the second: the old self-signed
+// certificate (legacy-ca.crt), the root, the issuing certificate signed by the root for the same key and subject, a server certificate and
+// client certificates. A client from before the root names its issuer by key identifier, name and serial, as easy-rsa's own line writes it
+// (authorityKeyIdentifier = keyid,issuer:always); a certificate made since the root names it by key only (D4). index.txt and
+// certs_by_serial/ are written as easy-rsa writes them.
+//
+// The duplicate-subject rows use the shape the build's start check passed and both shipped daemons refused (row X14 of the design; the logs are
+// rev7-evidence/shape-6b-2710-r2.log and rev7-evidence/shape-6b-2623-r2.log): root-ca.crt, ca.crt, legacy-ca.crt in one CA file.
+//
+// V060GATE_SRC names another tree for the shell scripts: the tip before this card (the rows red) or a mutated copy (the mutation proof). On the
+// tip the frame is not there, and the start is the generated files and the CRL set check only. This file uses only names that the tip has too,
+// so it also compiles against the tip's Go code (the unrevoke row is red there as well).
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	trBegin = "# --- the transition and the CA file: begin ---"
+	trEnd   = "# --- the transition and the CA file: end ---"
+	// the sentence of D22 for a refused unrevoke
+	trUnrevokeRefused = "this certificate was issued before the root and can no longer be accepted by the server: rotate the user instead"
+)
+
+// ---- the PKI
+
+type trOpts struct {
+	legacyEnds time.Duration   // the end of legacy-ca.crt, from now (negative: ended)
+	caEnds     time.Duration   // the end of the root-signed issuing certificate, from now (0: 3 years)
+	pre        []time.Duration // the ends of the clients from before the root, from now; each is a V line of index.txt
+	post       []time.Duration // the ends of the clients made since the root
+	noRoot     bool            // an install that has no root: ca.crt is the self-signed certificate, no root file, no legacy-ca.crt
+}
+
+type trCert struct {
+	der []byte
+	c   *x509.Certificate
+}
+
+func (c trCert) pem() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.der})
+}
+
+type trPKI struct {
+	root, ca, legacy, server trCert
+	pre, post                []trCert
+	crl, rootCrl             []byte
+}
+
+func trKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func trSign(t *testing.T, tmpl, parent *x509.Certificate, pub any, signer *ecdsa.PrivateKey) trCert {
+	t.Helper()
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return trCert{der, c}
+}
+
+// trAKIWithSerial is the authorityKeyIdentifier easy-rsa writes into a certificate by default: key identifier, issuer name and serial.
+func trAKIWithSerial(t *testing.T, keyID, issuerName []byte, serial *big.Int) pkix.Extension {
+	t.Helper()
+	kid, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, Bytes: keyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 4, IsCompound: true, Bytes: issuerName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ser, err := asn1.Marshal(serial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ser[0] = 0x82 // [2] IMPLICIT INTEGER
+	body := append(append(kid, names...), ser...)
+	val, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 35}, Value: val}
+}
+
+func trCA(cn string, serial int64, notBefore, notAfter time.Time, skid []byte) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          skid,
+	}
+}
+
+func trLeaf(cn string, serial int64, notBefore, notAfter time.Time, eku x509.ExtKeyUsage) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{eku},
+	}
+}
+
+func trMake(t *testing.T, o trOpts) *trPKI {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	p := &trPKI{}
+	rootKey, issKey := trKey(t), trKey(t)
+	spki, err := x509.MarshalPKIXPublicKey(&issKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skid := sha256.Sum256(spki) // one key identifier for both certificates of the issuing key (R19)
+	rootTmpl := trCA("Test Root CA", 0x0101, now.Add(-time.Hour), now.AddDate(20, 0, 0), []byte("root-key-identifier-01"))
+	p.root = trSign(t, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if o.legacyEnds == 0 {
+		o.legacyEnds = 10 * 365 * 24 * time.Hour
+	}
+	legacyTmpl := trCA("ca", 0x1111, now.AddDate(-2, 0, 0), now.Add(o.legacyEnds), skid[:20])
+	p.legacy = trSign(t, legacyTmpl, legacyTmpl, &issKey.PublicKey, issKey)
+	if o.caEnds == 0 {
+		o.caEnds = 3 * 365 * 24 * time.Hour
+	}
+	caTmpl := trCA("ca", 0x3333, now.AddDate(0, 0, -30), now.Add(o.caEnds), skid[:20])
+	caTmpl.MaxPathLen, caTmpl.MaxPathLenZero = 0, true
+	p.ca = trSign(t, caTmpl, p.root.c, &issKey.PublicKey, rootKey)
+	issuer := p.ca.c // a certificate made since the root: the issuer by key only
+	if o.noRoot {
+		issuer = p.legacy.c
+	}
+	p.server = trSign(t, trLeaf("server", 0x5555, now.Add(-time.Hour), now.AddDate(2, 0, 0), x509.ExtKeyUsageServerAuth), issuer, &trKey(t).PublicKey, issKey)
+	for i, d := range o.pre {
+		tmpl := trLeaf(fmt.Sprintf("old%d", i+1), int64(0x6001+i), now.AddDate(-1, 0, 0), now.Add(d), x509.ExtKeyUsageClientAuth)
+		tmpl.ExtraExtensions = []pkix.Extension{trAKIWithSerial(t, skid[:20], p.legacy.c.RawSubject, p.legacy.c.SerialNumber)}
+		p.pre = append(p.pre, trSign(t, tmpl, p.legacy.c, &trKey(t).PublicKey, issKey))
+	}
+	for i, d := range o.post {
+		tmpl := trLeaf(fmt.Sprintf("new%d", i+1), int64(0x7001+i), now.Add(-time.Hour), now.Add(d), x509.ExtKeyUsageClientAuth)
+		p.post = append(p.post, trSign(t, tmpl, issuer, &trKey(t).PublicKey, issKey))
+	}
+	crl := func(iss *x509.Certificate, key *ecdsa.PrivateKey) []byte {
+		der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(1), ThisUpdate: now.Add(-time.Hour), NextUpdate: now.AddDate(0, 0, 180)}, iss, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: der})
+	}
+	if o.noRoot {
+		p.crl = crl(p.legacy.c, issKey)
+	} else {
+		p.crl = crl(p.ca.c, issKey)
+		p.rootCrl = crl(p.root.c, rootKey)
+	}
+	return p
+}
+
+func trIndexLine(c trCert, flag string) string {
+	exp := c.c.NotAfter.UTC().Format("060102150405Z")
+	rev := ""
+	if flag == "R" {
+		rev = time.Now().UTC().Format("060102150405Z")
+	}
+	return fmt.Sprintf("%s\t%s\t%s\t%s\tunknown\t/CN=%s\n", flag, exp, rev, trSerial(c), c.c.Subject.CommonName)
+}
+
+func trSerial(c trCert) string { return strings.ToUpper(fmt.Sprintf("%04x", c.c.SerialNumber)) }
+
+func trWriteFile(t *testing.T, p string, b []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// trWrite lays the PKI out in <e>/pki as an upgraded install has it (or an install with no root, o.noRoot); index.txt lists the server and
+// every client as valid, each with its copy in certs_by_serial/.
+func trWrite(t *testing.T, e string, p *trPKI, o trOpts) {
+	t.Helper()
+	pki := filepath.Join(e, "pki")
+	var index strings.Builder
+	for _, c := range append(append([]trCert{p.server}, p.pre...), p.post...) {
+		index.WriteString(trIndexLine(c, "V"))
+		trWriteFile(t, filepath.Join(pki, "certs_by_serial", trSerial(c)+".pem"), c.pem())
+	}
+	trWriteFile(t, filepath.Join(pki, "index.txt"), []byte(index.String()))
+	trWriteFile(t, filepath.Join(pki, "issued", "server.crt"), p.server.pem())
+	trWriteFile(t, filepath.Join(pki, "crl.pem"), p.crl)
+	if o.noRoot {
+		trWriteFile(t, filepath.Join(pki, "ca.crt"), p.legacy.pem())
+		return
+	}
+	trWriteFile(t, filepath.Join(pki, "ca.crt"), p.ca.pem())
+	trWriteFile(t, filepath.Join(pki, "legacy-ca.crt"), p.legacy.pem())
+	trWriteFile(t, filepath.Join(pki, "root-ca.crt"), p.root.pem())
+	trWriteFile(t, filepath.Join(pki, "root-crl.pem"), p.rootCrl)
+	sum := sha256.Sum256(p.root.pem())
+	trWriteFile(t, filepath.Join(pki, "root-ca.id"), []byte(hex.EncodeToString(sum[:])+"\n"))
+}
+
+// trSlaveFiles writes the three generated files as a slave receives them from its master (a slave assembles nothing).
+func trSlaveFiles(t *testing.T, e string, caChain []byte, p *trPKI) {
+	t.Helper()
+	pki := filepath.Join(e, "pki")
+	trWriteFile(t, filepath.Join(pki, "ca-chain.crt"), caChain)
+	trWriteFile(t, filepath.Join(pki, "server-chain.crt"), p.ca.pem())
+	trWriteFile(t, filepath.Join(pki, "crl-bundle.pem"), append(append([]byte{}, p.crl...), p.rootCrl...))
+}
+
+// ---- the start
+
+type trStartOpts struct {
+	role    string            // "" master
+	replace map[string]string // a declared value of the frame and its replacement
+	limit   time.Duration     // how long to watch the run when no line comes
+	hold    time.Duration     // after the first ERROR or WARNING line: how long to go on watching
+	onLine  func(r *gateRun)  // called once, at the first ERROR or WARNING line (the run still going)
+}
+
+// trStart runs the start over the easy-rsa directory e (see the head of this file) and returns what it printed.
+func trStart(t *testing.T, e string, o trStartOpts) *gateRun {
+	t.Helper()
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Fatal("openssl is not installed here: the start is run for real, never faked")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash is not installed here")
+	}
+	if o.limit == 0 {
+		o.limit = 60 * time.Second
+	}
+	setup := filepath.Join(t.TempDir(), "setup")
+	if err := os.MkdirAll(setup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"crl-set-check.sh", "pki-generated.sh", "transition.sh"} {
+		if b, err := os.ReadFile(filepath.Join(gateSrc(t), "setup", f)); err == nil {
+			if err := os.WriteFile(filepath.Join(setup, f), b, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	frame := rootFrame(t, trBegin, trEnd)
+	for from, to := range o.replace {
+		if frame == "" {
+			break // the tip before this card: no frame, nothing to change
+		}
+		if strings.Count(frame, "\n"+from) != 1 {
+			t.Fatalf("the frame does not declare %q once at the start of a line", from)
+		}
+		frame = strings.Replace(frame, "\n"+from, "\n"+to, 1)
+	}
+	var src strings.Builder
+	fmt.Fprintf(&src, "EASY_RSA_LOC='%s'\nOVPN_ROLE='%s'\nTMPDIR='%s'\nexport TMPDIR\nset -ex\ncd \"${EASY_RSA_LOC}\"\n", e, o.role, t.TempDir())
+	if o.role != "slave" {
+		src.WriteString(`. "$(dirname "${BASH_SOURCE[0]}")/pki-generated.sh"` + "\n")
+		src.WriteString(`pki_generated_assemble "${EASY_RSA_LOC}/pki" || echo "ERROR: the generated files of pki/ were not all written (line above); the start check below decides" >&2` + "\n")
+	}
+	src.WriteString(frame)
+	src.WriteString(gateSegment(t))
+	src.WriteString("echo REACHED\n")
+	probe := filepath.Join(setup, "start.sh")
+	if err := os.WriteFile(probe, []byte(src.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", probe)
+	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &gateRun{dir: e, start: time.Now()}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.sid = cmd.Process.Pid
+	defer gateKillSession(r.sid)
+	var wg sync.WaitGroup
+	read := func(rd *bufio.Scanner, into *[]gateLine) {
+		defer wg.Done()
+		for rd.Scan() {
+			r.mu.Lock()
+			*into = append(*into, gateLine{rd.Text(), time.Since(r.start)})
+			r.mu.Unlock()
+		}
+	}
+	wg.Add(2)
+	go read(bufio.NewScanner(stdout), &r.stdout)
+	go read(bufio.NewScanner(stderr), &r.stderr)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		err := cmd.Wait()
+		r.mu.Lock()
+		r.exited = true
+		r.elapsed = time.Since(r.start)
+		if ee, ok := err.(*exec.ExitError); ok {
+			r.code = ee.ExitCode()
+		}
+		r.mu.Unlock()
+		close(done)
+	}()
+	deadline := time.After(o.limit)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	var holdUntil <-chan time.Time
+	called := false
+	for {
+		select {
+		case <-done:
+			return r
+		case <-deadline:
+			if holdUntil == nil {
+				gateKillSession(r.sid)
+				<-done
+				return r
+			}
+		case <-holdUntil:
+			gateKillSession(r.sid)
+			<-done
+			return r
+		case <-tick.C:
+			if !called && len(r.errors()) > 0 {
+				called = true
+				if o.onLine != nil {
+					o.onLine(r)
+				}
+				holdUntil = time.After(o.hold)
+			}
+		}
+	}
+}
+
+func trStdout(r *gateRun) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, l := range r.stdout {
+		out = append(out, l.text)
+	}
+	return out
+}
+
+// trCloseLines are the lines of the close (stdout).
+func trCloseLines(r *gateRun) []string {
+	var out []string
+	for _, l := range trStdout(r) {
+		if strings.HasPrefix(l, "The transition is closed") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func trCat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+
+func trWantClosed(t *testing.T, e string, p *trPKI, r *gateRun, why string) {
+	t.Helper()
+	pki := filepath.Join(e, "pki")
+	closeLines := trCloseLines(r)
+	want := "The transition is closed (SPEC.md D22): " + why + ". pki/legacy-ca.crt is now legacy-ca.crt.closed, and pki/ca-chain.crt holds the root and the issuing certificate only. From now on this server accepts only client certificates that chain to the root: a config file made before the root no longer connects, and the panel refuses to unrevoke a certificate issued before the root (rotate the user instead). This cannot be undone without a re-issue."
+	if len(closeLines) != 1 || closeLines[0] != want {
+		t.Fatalf("the close line: got %d line(s) %q\nwant exactly one:\n  %q\nstdout: %q\nstderr:\n%s", len(closeLines), closeLines, want, trStdout(r), r.stderrText())
+	}
+	if _, err := os.Lstat(filepath.Join(pki, "legacy-ca.crt")); !os.IsNotExist(err) {
+		t.Fatalf("pki/legacy-ca.crt is still there after the close (%v)", err)
+	}
+	if got := rtRead(t, filepath.Join(pki, "legacy-ca.crt.closed")); !bytes.Equal(got, p.legacy.pem()) {
+		t.Fatal("pki/legacy-ca.crt.closed is not the old self-signed certificate")
+	}
+	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), trCat(p.root.pem(), p.ca.pem()); !bytes.Equal(got, want) {
+		t.Fatalf("pki/ca-chain.crt after the close is not root-ca.crt then ca.crt:\n%s", got)
+	}
+}
+
+func trWantOpen(t *testing.T, e string, p *trPKI, r *gateRun) {
+	t.Helper()
+	pki := filepath.Join(e, "pki")
+	if l := trCloseLines(r); len(l) != 0 {
+		t.Fatalf("the transition was closed: %q", l)
+	}
+	if got := rtRead(t, filepath.Join(pki, "legacy-ca.crt")); !bytes.Equal(got, p.legacy.pem()) {
+		t.Fatal("pki/legacy-ca.crt is not the old self-signed certificate any more")
+	}
+	if _, err := os.Lstat(filepath.Join(pki, "legacy-ca.crt.closed")); !os.IsNotExist(err) {
+		t.Fatalf("pki/legacy-ca.crt.closed exists (%v)", err)
+	}
+}
+
+func trWantReachedSilently(t *testing.T, r *gateRun) {
+	t.Helper()
+	if !r.exited || r.code != 0 || !r.reached() || len(r.errors()) != 0 {
+		t.Fatalf("the start did not go on silently: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+	}
+}
+
+// trEndText is the end date as openssl prints it (the notAfter of "openssl x509 -enddate").
+func trEndText(c trCert) string {
+	s := c.c.NotAfter.UTC().Format("Jan _2 15:04:05 2006 MST")
+	return strings.Replace(s, "UTC", "GMT", 1)
+}
+
+// ---- the rows of the card
+
+// Row 1. legacy-ca.crt has ended, two clients from before the root are still valid on their own dates. The count is zero (nothing chains to an
+// ended anchor), so this start closes the transition, and goes on: the CA file is root then issuing, and the CRL set check passes. Not a refusal
+// with no way out. Before this card the same tree waited for ever on the CRL set check (the chain of legacy-ca.crt does not verify any more).
+func TestTransition_AnExpiredLegacyWithValidClientsFromBeforeTheRootReachesTheCloseNotADeadRefusal(t *testing.T) {
+	o := trOpts{legacyEnds: -2 * 24 * time.Hour, pre: []time.Duration{300 * 24 * time.Hour, 400 * 24 * time.Hour}, post: []time.Duration{700 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{hold: 3 * time.Second, limit: 90 * time.Second})
+	trWantClosed(t, e, p, r, "pki/legacy-ca.crt ended on "+trEndText(p.legacy)+", and since then no certificate issued before the root can be accepted")
+	trWantReachedSilently(t, r)
+}
+
+// Row 2. Clients from before the root are still valid and legacy-ca.crt ends in 10 days: the start refuses, names the file, the date and the
+// way out, and waits (D24). The way out works: once the last client from before the root is revoked in index.txt (what Users, Revoke does, and
+// what Renew does when its grace ends), the same start closes the transition by itself at its next look and goes on.
+func TestTransition_LegacyEndingIn10DaysWithValidClientsFromBeforeTheRootRefusesWithTheWayOut(t *testing.T) {
+	o := trOpts{legacyEnds: 10*24*time.Hour + time.Hour, pre: []time.Duration{300 * 24 * time.Hour}, post: []time.Duration{700 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	index := filepath.Join(e, "pki", "index.txt")
+	var reachedBeforeTheWayOut bool
+	var linesBeforeTheWayOut []gateLine
+	r := trStart(t, e, trStartOpts{
+		replace: map[string]string{"transition_retry=5": "transition_retry=1"},
+		hold:    40 * time.Second,
+		onLine: func(r *gateRun) {
+			time.Sleep(2500 * time.Millisecond) // two more looks: it still waits
+			reachedBeforeTheWayOut = r.reached()
+			linesBeforeTheWayOut = r.errors()
+			// the way out: the client from before the root is revoked
+			b, err := os.ReadFile(index)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			nb := strings.Replace(string(b), trIndexLine(p.pre[0], "V"), trIndexLine(p.pre[0], "R"), 1)
+			if nb == string(b) {
+				t.Error("index.txt: the line of the client from before the root was not found")
+			}
+			if err := os.WriteFile(index, []byte(nb), 0o644); err != nil {
+				t.Error(err)
+			}
+		},
+	})
+	want := "ERROR: pki/legacy-ca.crt ends on " + trEndText(p.legacy) + " (10 days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: renew in the panel (Users, Renew) each of the 1 certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md)."
+	if len(linesBeforeTheWayOut) != 1 || linesBeforeTheWayOut[0].text != want {
+		t.Fatalf("the refusal: got %v\nwant exactly one line\n  %q\nstderr:\n%s", linesBeforeTheWayOut, want, r.stderrText())
+	}
+	if reachedBeforeTheWayOut {
+		t.Fatal("the start went on (REACHED) while the client from before the root was still valid")
+	}
+	trWantClosed(t, e, p, r, "no certificate issued before the root is still valid")
+	if !r.exited || r.code != 0 || !r.reached() {
+		t.Fatalf("after the way out the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+	}
+	if n := len(r.errors()); n != 1 {
+		t.Fatalf("the wait printed %d lines in a few seconds, want one (at most once every 120 seconds); stderr:\n%s", n, r.stderrText())
+	}
+}
+
+// Row 3. The count is zero and the transition is closed (ca-chain.crt is root, then issuing; legacy-ca.crt.closed): an unrevoke of a
+// certificate from before the root is refused with the design's sentence, and nothing is changed. While the transition is open, and for a
+// certificate made since the root, the unrevoke goes on.
+func TestTransition_AfterTheCloseAnUnrevokeOfACertificateFromBeforeTheRootIsRefused(t *testing.T) {
+	if _, err := exec.LookPath("openssl"); err != nil {
+		t.Fatal("openssl is not installed here")
+	}
+	setup := func(t *testing.T, closed bool) (*OvpnAdmin, string, *trPKI) {
+		oAdmin, pki := setupFakeEasyrsa(t)
+		o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}, post: []time.Duration{300 * 24 * time.Hour}}
+		p := trMake(t, o)
+		trWriteFile(t, filepath.Join(pki, "ca.crt"), p.ca.pem())
+		trWriteFile(t, filepath.Join(pki, "root-ca.crt"), p.root.pem())
+		trWriteFile(t, filepath.Join(pki, "root-crl.pem"), p.rootCrl)
+		trWriteFile(t, filepath.Join(pki, "crl.pem"), p.crl)
+		if closed {
+			trWriteFile(t, filepath.Join(pki, "legacy-ca.crt.closed"), p.legacy.pem())
+			trWriteFile(t, filepath.Join(pki, "ca-chain.crt"), trCat(p.root.pem(), p.ca.pem()))
+		} else {
+			trWriteFile(t, filepath.Join(pki, "legacy-ca.crt"), p.legacy.pem())
+			trWriteFile(t, filepath.Join(pki, "ca-chain.crt"), trCat(p.root.pem(), p.legacy.pem()))
+		}
+		// both clients revoked, as easy-rsa leaves them: the line R, the files under revoked/
+		var index strings.Builder
+		for _, c := range []trCert{p.pre[0], p.post[0]} {
+			index.WriteString(trIndexLine(c, "R"))
+			s := trSerial(c)
+			trWriteFile(t, filepath.Join(pki, "revoked", "certs_by_serial", s+".crt"), c.pem())
+			trWriteFile(t, filepath.Join(pki, "revoked", "private_by_serial", s+".key"), []byte("key of "+c.c.Subject.CommonName+"\n"))
+			trWriteFile(t, filepath.Join(pki, "revoked", "reqs_by_serial", s+".req"), []byte("req of "+c.c.Subject.CommonName+"\n"))
+		}
+		trWriteFile(t, filepath.Join(pki, "index.txt"), []byte(index.String()))
+		return oAdmin, pki, p
+	}
+	t.Run("closed, from before the root: refused, nothing changed", func(t *testing.T) {
+		oAdmin, pki, p := setup(t, true)
+		before := rootTreeState(t, filepath.Dir(pki))
+		err, msg := oAdmin.userUnrevoke("old1")
+		if err == nil || !strings.Contains(msg, trUnrevokeRefused) || !strings.Contains(err.Error(), trUnrevokeRefused) {
+			t.Fatalf("userUnrevoke(old1) = %v, %q; want a refusal with %q", err, msg, trUnrevokeRefused)
+		}
+		if got := userOpErrorStatus(err); got != 400 {
+			t.Errorf("the HTTP status of the refusal is %d, want 400", got)
+		}
+		if d := rootDiff(before, rootTreeState(t, filepath.Dir(pki))); len(d) != 0 {
+			t.Fatalf("the refused unrevoke changed files: %v", d)
+		}
+		mustExist(t, pki, "revoked/certs_by_serial/"+trSerial(p.pre[0])+".crt")
+	})
+	t.Run("closed, made since the root: not refused", func(t *testing.T) {
+		oAdmin, pki, p := setup(t, true)
+		_, msg := oAdmin.userUnrevoke("new1")
+		if strings.Contains(msg, trUnrevokeRefused) || strings.Contains(msg, "is refused") {
+			t.Fatalf("userUnrevoke(new1) was refused: %q", msg)
+		}
+		mustExist(t, pki, "issued/new1.crt", "certs_by_serial/"+trSerial(p.post[0])+".pem")
+	})
+	t.Run("open, from before the root: not refused", func(t *testing.T) {
+		oAdmin, pki, p := setup(t, false)
+		_, msg := oAdmin.userUnrevoke("old1")
+		if strings.Contains(msg, trUnrevokeRefused) || strings.Contains(msg, "is refused") {
+			t.Fatalf("userUnrevoke(old1) was refused while the transition is open: %q", msg)
+		}
+		mustExist(t, pki, "issued/old1.crt", "certs_by_serial/"+trSerial(p.pre[0])+".pem")
+	})
+	t.Run("closed, the CA file cannot be read: refused", func(t *testing.T) {
+		oAdmin, pki, _ := setup(t, true)
+		if err := os.Remove(filepath.Join(pki, "ca-chain.crt")); err != nil {
+			t.Fatal(err)
+		}
+		before := rootTreeState(t, filepath.Dir(pki))
+		err, msg := oAdmin.userUnrevoke("new1")
+		if err == nil || !strings.Contains(msg, "cannot be told") {
+			t.Fatalf("userUnrevoke(new1) with no CA file = %v, %q; want a refusal that says it cannot be told", err, msg)
+		}
+		if d := rootDiff(before, rootTreeState(t, filepath.Dir(pki))); len(d) != 0 {
+			t.Fatalf("the refused unrevoke changed files: %v", d)
+		}
+	})
+}
+
+// Row 4. Two certificates of one subject in the CA file: refused, with the positions. The 6b shape of X14 (root, issuing, old self-signed: the
+// last two are both CN=ca and hold one key) passed the build's start check and ended both shipped daemons at start; two certificates of one
+// subject and two keys; and two names that differ in bytes but not in OpenSSL's canonical form (case and inner spaces), which the daemon calls one
+// name (X509_NAME_cmp). Run on a slave, whose CA file is the one its master sent (a master assembles its own and never writes these shapes).
+func TestTransition_ACAFileWithTwoCertificatesOfOneSubjectIsRefused(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	now := time.Now()
+	k := trKey(t)
+	otherTmpl := trCA("ca", 0x7777, now.Add(-time.Hour), now.AddDate(5, 0, 0), []byte("another-key-identifier"))
+	other := trSign(t, otherTmpl, otherTmpl, &k.PublicKey, k)
+	k2 := trKey(t)
+	rootTwinTmpl := trCA("test   ROOT ca", 0x0909, now.Add(-time.Hour), now.AddDate(5, 0, 0), []byte("root-twin-key-identifier"))
+	rootTwin := trSign(t, rootTwinTmpl, rootTwinTmpl, &k2.PublicKey, k2)
+	for _, c := range []struct {
+		name  string
+		chain []byte
+		i, j  int
+	}{
+		{"root, issuing, old self-signed (X14, shape 6b)", trCat(p.root.pem(), p.ca.pem(), p.legacy.pem()), 2, 3},
+		{"two keys under CN=ca", trCat(p.root.pem(), p.legacy.pem(), other.pem()), 2, 3},
+		{"one name in OpenSSL's canonical form", trCat(p.root.pem(), p.legacy.pem(), rootTwin.pem()), 1, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			trSlaveFiles(t, e, c.chain, p)
+			r := trStart(t, e, trStartOpts{role: "slave", hold: 2 * time.Second})
+			want := fmt.Sprintf("ERROR: pki/ca-chain.crt holds two certificates with one subject, certificates %d and %d. OpenVPN does not load such a CA file. It is not started.", c.i, c.j)
+			errs := r.errors()
+			if r.reached() || len(errs) == 0 || errs[0].text != want {
+				t.Fatalf("reached=%v, lines %v\nwant the start to wait with\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+			}
+		})
+	}
+}
+
+// ---- the count: the structure with -no_check_time, each date by itself (R1-11, X11); the rows the mutation proof needs
+
+// The issuing certificate has expired (the state of 9.3) and the clients made since the root are valid on their own dates; the one client from
+// before the root is revoked. With -no_check_time on the structure test those clients chain to the root and are not counted, so the count is
+// zero and the transition closes. Counted with the dates checked, each of them would fail through the expired issuing certificate, pass
+// through legacy-ca.crt, and keep the transition open: X11. (The start then waits on the CRL set check: the issuing certificate has expired.)
+func TestTransition_AnExpiredIssuingCertificateDoesNotTurnClientsMadeSinceTheRootIntoPreRoot(t *testing.T) {
+	o := trOpts{caEnds: -24 * time.Hour, post: []time.Duration{300 * 24 * time.Hour, 500 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second, limit: 90 * time.Second})
+	trWantClosed(t, e, p, r, "no certificate issued before the root is still valid")
+	errs := r.errors()
+	if r.reached() || len(errs) == 0 || !strings.HasPrefix(errs[0].text, "ERROR: openssl verify -crl_check_all does not say OK for ") {
+		t.Fatalf("after the close the start must wait on the CRL set check (the issuing certificate has expired); reached=%v, stderr:\n%s", r.reached(), r.stderrText())
+	}
+}
+
+// A client from before the root whose own end date has passed, while index.txt still marks it valid (easy-rsa does not change the flag when a
+// certificate expires), does not keep the transition open: its date is looked at by itself.
+func TestTransition_AnExpiredClientFromBeforeTheRootDoesNotKeepTheTransitionOpen(t *testing.T) {
+	o := trOpts{pre: []time.Duration{-24 * time.Hour}, post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second, limit: 90 * time.Second})
+	trWantClosed(t, e, p, r, "no certificate issued before the root is still valid")
+	trWantReachedSilently(t, r)
+}
+
+// ---- the edges of the refusal and of the close
+
+// A valid client from before the root and a legacy-ca.crt that ends in 31 days: no refusal, no close, the transition stays open, nothing is
+// printed. At 29 days the start refuses. The boundary is openssl's own -checkend 2592000.
+func TestTransition_TheWindowIs30Days(t *testing.T) {
+	for _, c := range []struct {
+		days   int
+		refuse bool
+	}{{31, false}, {29, true}} {
+		t.Run(fmt.Sprintf("%d days", c.days), func(t *testing.T) {
+			o := trOpts{legacyEnds: time.Duration(c.days)*24*time.Hour + time.Hour, pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+			trWantOpen(t, e, p, r)
+			if !c.refuse {
+				trWantReachedSilently(t, r)
+				return
+			}
+			errs := r.errors()
+			if r.reached() || len(errs) != 1 || !strings.HasPrefix(errs[0].text, fmt.Sprintf("ERROR: pki/legacy-ca.crt ends on %s (%d days). ", trEndText(p.legacy), c.days)) {
+				t.Fatalf("reached=%v; want one refusal line; stderr:\n%s", r.reached(), r.stderrText())
+			}
+		})
+	}
+}
+
+// A slave does not close (it gets its CA file from the master) and refuses an old anchor near its end with the master's way out.
+func TestTransition_ASlaveRefusesAnOldAnchorNearItsEndAndPointsToTheMaster(t *testing.T) {
+	o := trOpts{legacyEnds: 10*24*time.Hour + time.Hour, pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	if err := os.Remove(filepath.Join(e, "pki", "index.txt")); err != nil { // a slave's count would not be asked: no index needed
+		t.Fatal(err)
+	}
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	r := trStart(t, e, trStartOpts{role: "slave", hold: 2 * time.Second})
+	want := "ERROR: pki/legacy-ca.crt ends on " + trEndText(p.legacy) + " (10 days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition on the master first: renew there, in the panel (Users, Renew), each certificate issued before the root that is still valid and let its grace end, or revoke it; the master's next start then closes the transition, and this slave goes on by itself once the sync has brought the new CA file (docs/ROOT-CA.md)."
+	errs := r.errors()
+	if r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+	trWantOpen(t, e, p, r)
+}
+
+// A count that cannot be made (a valid line of index.txt whose certificate is not in certs_by_serial/) closes nothing: the transition stays
+// open, a WARNING says why, and with a far end date the start goes on.
+func TestTransition_ACountThatCannotBeMadeClosesNothing(t *testing.T) {
+	o := trOpts{post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	if err := os.Remove(filepath.Join(e, "pki", "certs_by_serial", trSerial(p.post[0])+".pem")); err != nil {
+		t.Fatal(err)
+	}
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	trWantOpen(t, e, p, r)
+	want := "WARNING: the certificates issued before the root could not be counted (the certificate of serial " + trSerial(p.post[0]) + ", valid in pki/index.txt, is not in pki/certs_by_serial/): the transition stays open (SPEC.md 7.4, D22)."
+	errs := r.errors()
+	if !r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant the start to go on after\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+}
+
+// The close happens once: a second start over the closed tree prints no close line, renames nothing, and goes on.
+func TestTransition_TheCloseIsSaidOnce(t *testing.T) {
+	o := trOpts{post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	trWantClosed(t, e, p, r, "no certificate issued before the root is still valid")
+	trWantReachedSilently(t, r)
+	before := rootTreeState(t, e)
+	r2 := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	trWantReachedSilently(t, r2)
+	if l := trCloseLines(r2); len(l) != 0 {
+		t.Fatalf("the second start said the close again: %q", l)
+	}
+	if d := rootDiff(before, rootTreeState(t, e)); len(d) != 0 {
+		t.Fatalf("the second start changed files: %v", d)
+	}
+}
+
+// An install with no root has no transition: its CA file is the one self-signed certificate, and an end date near is not this check's (the
+// near end of the issuing certificate is the page's and the self-test's, section 10).
+func TestTransition_AnInstallWithoutARootHasNoTransition(t *testing.T) {
+	o := trOpts{noRoot: true, legacyEnds: 10 * 24 * time.Hour, post: []time.Duration{5 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	trWantReachedSilently(t, r)
+	if l := trCloseLines(r); len(l) != 0 {
+		t.Fatalf("closed on an install with no root: %q", l)
+	}
+}
+
+// ---- the real path: easy-rsa's own files
+
+// A v0.5.1 install made by easy-rsa and upgraded in place by the installer (the helpers of rootca_test.go): the installer's summary counts two
+// certificates from before the root (olduser and the previous server certificate). A start keeps the transition open and goes on, silent.
+// Once both are revoked (olduser by easyrsa revoke; the previous server certificate as the panel's Confirm of the renewal leaves it, its line R),
+// and the CRL is made again, the next start closes the transition with easy-rsa's own index.txt and certs_by_serial/, and goes on. A host
+// without easy-rsa skips this row (it runs in the panel image).
+func TestTransition_ARealV051InstallClosesOnceItsLastOldCertificateIsRevoked(t *testing.T) {
+	e := rootV051(t)
+	rootInstallOK(t, e, rootSharedBundle(t))
+	pki := filepath.Join(e, "pki")
+	legacy := rtRead(t, filepath.Join(pki, "legacy-ca.crt"))
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second, limit: 90 * time.Second})
+	trWantReachedSilently(t, r)
+	if l := trCloseLines(r); len(l) != 0 {
+		t.Fatalf("closed with two certificates from before the root still valid: %q", l)
+	}
+	if out, err := rootRun(t, e, []string{"EASYRSA_BATCH=1"}, "", "easyrsa", "revoke", "olduser"); err != nil {
+		t.Fatalf("easyrsa revoke olduser: %v\n%s", err, out)
+	}
+	index := filepath.Join(pki, "index.txt")
+	lines := strings.Split(string(rtRead(t, index)), "\n")
+	var servers []int
+	for i, l := range lines {
+		if f := strings.Split(l, "\t"); len(f) == 6 && f[0] == "V" && strings.HasSuffix(f[5], "/CN=server") {
+			servers = append(servers, i)
+		}
+	}
+	if len(servers) != 2 {
+		t.Fatalf("index.txt has %d valid lines for the server, want 2 (the previous one and the installer's):\n%s", len(servers), rtRead(t, index))
+	}
+	f := strings.Split(lines[servers[0]], "\t")
+	f[0], f[2] = "R", time.Now().UTC().Format("060102150405Z")
+	lines[servers[0]] = strings.Join(f, "\t")
+	trWriteFile(t, index, []byte(strings.Join(lines, "\n")))
+	if out, err := rootRun(t, e, []string{"EASYRSA_BATCH=1"}, "", "easyrsa", "gen-crl"); err != nil {
+		t.Fatalf("easyrsa gen-crl: %v\n%s", err, out)
+	}
+	r = trStart(t, e, trStartOpts{hold: 2 * time.Second, limit: 90 * time.Second})
+	closeLines := trCloseLines(r)
+	if len(closeLines) != 1 || !strings.HasPrefix(closeLines[0], "The transition is closed (SPEC.md D22): no certificate issued before the root is still valid. ") {
+		t.Fatalf("the close line: %q\nstderr:\n%s", closeLines, r.stderrText())
+	}
+	trWantReachedSilently(t, r)
+	if got := rtRead(t, filepath.Join(pki, "legacy-ca.crt.closed")); !bytes.Equal(got, legacy) {
+		t.Fatal("pki/legacy-ca.crt.closed is not the old self-signed certificate")
+	}
+	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), trCat(rtRead(t, filepath.Join(pki, "root-ca.crt")), rtRead(t, filepath.Join(pki, "ca.crt"))); !bytes.Equal(got, want) {
+		t.Fatal("pki/ca-chain.crt after the close is not root-ca.crt then ca.crt")
+	}
+}
+
+// The frame is in configure.sh once, after the generated files are assembled (master) and before the CRL set check, and it sources the file
+// that holds the functions.
+func TestTransition_TheBlockStandsAfterTheAssemblyAndBeforeTheSetCheck(t *testing.T) {
+	b := string(rtRead(t, filepath.Join(gateSrc(t), "setup", "configure.sh")))
+	at := func(s string) int {
+		if n := strings.Count(b, s); n != 1 {
+			t.Fatalf("configure.sh holds %q %d times, want once", s, n)
+		}
+		return strings.Index(b, s)
+	}
+	assemble, begin, end, setCheck := at(`pki_generated_assemble "${EASY_RSA_LOC}/pki" ||`), at(trBegin+"\n"), at(trEnd+"\n"), at("# --- CRL set check: begin ---")
+	if !(assemble < begin && begin < end && end < setCheck) {
+		t.Fatalf("order: assemble %d, begin %d, end %d, set check %d", assemble, begin, end, setCheck)
+	}
+	if !regexp.MustCompile(`(?m)^\. "\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\)/transition\.sh"$`).MatchString(b[begin:end]) {
+		t.Fatal("the frame does not source setup/transition.sh")
+	}
+}

@@ -144,9 +144,11 @@ v0.6.0, the offline root (UPGRADING.md, v0.5.0 to v0.6.0; docs/ROOT-CA.md). Two 
 
   The transition: after the upgrade the server still trusts the old self-signed CA certificate, so that the files
   from before the root keep working. The installer prints how many certificates keep it open. This script does not
-  close it, and this version does not close it by itself either (SPEC.md D22, the close at a start with that count at
-  zero, is not built). The renewal of the server certificate that the installer made is closed by step 10 of the
-  note: Confirm it in the panel once you have seen a client connect.
+  close it. The openvpn container closes it by itself at the first start at which no certificate from before the root
+  is still valid (SPEC.md D22), and from then on accepts only certificates that chain to the root. While it is open, a
+  start refuses, and the VPN does not serve, when the old CA certificate (pki/legacy-ca.crt) ends in less than 30 days:
+  renew or revoke the users from before the root well before that date. The renewal of the server certificate that
+  the installer made is closed by step 10 of the note: Confirm it in the panel once you have seen a client connect.
 
 Environment:
   ALPINE_VERSION          optional; the Alpine base of the openvpn image, passed to the build as

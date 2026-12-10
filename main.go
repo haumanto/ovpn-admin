@@ -1694,6 +1694,15 @@ func (oAdmin *OvpnAdmin) userUnrevoke(username string) (error, string) {
 		filesBack, wasRevoked := true, false
 		for i := range usersFromIndexTxt {
 			if usersFromIndexTxt[i].DistinguishedName == "/CN="+username && usersFromIndexTxt[i].Flag == "R" {
+				// after the close of the transition (D22) a certificate from before the root is not made valid again; asked before
+				// anything is changed
+				if err := transitionUnrevokeCheck(usersFromIndexTxt[i]); err != nil {
+					msg := fmt.Sprintf("Unrevoke of user \"%s\" is refused: %v", username, err)
+					if isInputError(err) {
+						return inputError{msg}, msg
+					}
+					return errors.New(msg), msg
+				}
 				wasRevoked = true
 				// every file is tried, every failure is named: index.txt only says valid once all of them are back
 				restoreRevokedFiles(username, usersFromIndexTxt[i].SerialNumber, func(what string, err error) {

@@ -500,6 +500,27 @@ else
   set -x
   [ "${tcv2_rc}" -eq 0 ] || exit 1
 fi
+# --- the transition and the CA file: begin ---
+# v0.6.0 (SPEC.md 7.4, decision D22; 7.2, revision 8: the old anchor's end date and two certificates of one subject; D24 for the wait). After
+# the three generated files are assembled and before the CRL set check and the gates, on a master and on a slave, in the design's order:
+#   1. the close of the transition (master only): the certificates issued before the root are counted (setup/transition.sh says how: the
+#      structure with -no_check_time, each date by itself). At zero, pki/legacy-ca.crt becomes pki/legacy-ca.crt.closed, the generated files are
+#      assembled again without it, and one line says that the transition closed and what that means. A slave does not close: it gets the CA
+#      file of its master with the sync.
+#   2. the checks of pki/ca-chain.crt: it holds no two certificates of one subject (OpenVPN does not load such a file, X14), and while it holds
+#      the old self-signed certificate (an open transition) that certificate does not end within 30 days. The refusal names the file, the date
+#      and the way out: the close of step 1, reached by renewing or revoking the certificates from before the root.
+# A failure is a WAIT, never an exit (D24): nothing below runs, the line is printed at the first failure and then at most once every
+# transition_period seconds, and every transition_retry seconds the whole of it is asked again, the close included, so that a wait on the end
+# date ends by itself once the last certificate from before the root has been renewed or revoked in the panel. Tracing is off for the block.
+{ set +x; } 2>/dev/null
+transition_period=120 # seconds between two printed lines while the start waits (D24, ruling C4)
+transition_retry=5    # seconds between two runs of the block while the start waits (the wait procedure of 7.2)
+# shellcheck source=transition.sh
+. "$(dirname "${BASH_SOURCE[0]}")/transition.sh"
+transition_wait "${EASY_RSA_LOC}/pki" "${OVPN_ROLE:-master}"
+set -x
+# --- the transition and the CA file: end ---
 # the server key and private/server.key at 0600, on every start, master and slave, before the start gate. On a slave this also repairs a
 # file that a v0.4.4 panel wrote at 0644 (SPEC.md 1.2, 8)
 tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
