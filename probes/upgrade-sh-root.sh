@@ -53,12 +53,15 @@ silent() { # silent CONTAINER WHAT: no ERROR/WARN line of the start script; no O
   scriptnoise "$1" | head -3 | cut -c1-220 | sed 's/^/  /'
   [ "$n" = 0 ] && [ -z "$extra" ] || fail "$2 is not silent"
 }
-# projstate: every file under the project dir but the logs that the running VPN writes by itself (state_master/*.log, audit_master/audit.tsv),
-# with its sha256, and the project's containers (id, image, state)
+# projstate: every file under the project dir, with its sha256, but the files that the running v0.5.1 stack writes by itself (the VPN's and
+# the panel's own logs and records under state_master/, the connection audit audit_master/audit.tsv, the panel's expiry-notice record
+# pki/cert-notify-state.json), and the project's containers (id, image, state). dryrun_events T0 T1: what docker reports for the
+# project's containers between two times (create, start, stop, die, exec...); a dry run must make none.
 projstate() {
-  asroot "cd '$D' && find . -type d | sed 's|\$|/|' | sort; find . -type f ! -path './state_master/*.log' ! -path './audit_master/audit.tsv' -print0 | sort -z | xargs -0 sha256sum"
+  asroot "cd '$D' && find . -type d | sed 's|\$|/|' | sort; find . -type f ! -path './state_master/*' ! -path './audit_master/audit.tsv' ! -path './easyrsa_master/pki/cert-notify-state.json' -print0 | sort -z | xargs -0 sha256sum"
   docker ps -a --filter "label=com.docker.compose.project=$PJ" --format '{{.ID}} {{.Image}} {{.State}} {{.Names}}' | sort
 }
+dryrun_events() { docker events --since "$1" --until "$2" --filter "label=com.docker.compose.project=$PJ" --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}}'; }
 showrun() { # showrun WHAT: the output of the last upsh, without the panel's log lines, indented
   echo "$1: status $st"
   printf '%s\n' "$out" | grep -v '^time=' | sed 's/^/  | /'
@@ -91,11 +94,16 @@ waitlog "$PJ-live" ' ok$' 60 && echo "live client (liveuser, a v0.5.1 download):
 c0=$(docker ps --filter "label=com.docker.compose.project=$PJ" --format '{{.ID}} {{.Image}}' | sort | tr '\n' ' ')
 
 projstate >"$WORK/state-b0.txt"
+e0=$(date +%s)
 upsh "$PJ-run-req-dry" "$D" "$PJ" "$PORT" -- --root-request --dry-run --yes
+e1=$(date +%s)
 showrun "--root-request --dry-run"
 projstate >"$WORK/state-b1.txt"
 [ "$st" = 0 ] || fail "--root-request --dry-run"
 if cmp -s "$WORK/state-b0.txt" "$WORK/state-b1.txt"; then echo "  the dry run changed no file under the project and no container"; else fail "the dry run of --root-request changed something"; diff "$WORK/state-b0.txt" "$WORK/state-b1.txt" | head -5; fi
+ev=$(dryrun_events "$e0" "$((e1 + 1))")
+echo "  docker events of the project's containers during the dry run: $(printf '%s' "$ev" | grep -c .) $(printf '%s' "$ev" | tr '\n' ';' | cut -c1-200)"
+[ -z "$ev" ] || fail "the dry run of --root-request made docker events"
 
 upsh "$PJ-run-req" "$D" "$PJ" "$PORT" -- --root-request --yes
 echo "--root-request: status $st"
@@ -121,11 +129,16 @@ echo "$fp" >"$WORK/fp"
 asroot "mkdir -p '$D/easyrsa_master/root-in' && cp -a '$WORK/transfer/root-bundle' '$D/easyrsa_master/root-in/'"
 
 projstate >"$WORK/state-b2.txt"
+e0=$(date +%s)
 upsh "$PJ-run-inst-dry" "$D" "$PJ" "$PORT" -- --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint "$fp" --dry-run --yes
+e1=$(date +%s)
 showrun "--root-bundle --dry-run"
 projstate >"$WORK/state-b3.txt"
 [ "$st" = 0 ] || fail "--root-bundle --dry-run"
 if cmp -s "$WORK/state-b2.txt" "$WORK/state-b3.txt"; then echo "  the dry run changed no file under the project and no container"; else fail "the dry run of --root-bundle changed something"; diff "$WORK/state-b2.txt" "$WORK/state-b3.txt" | head -5; fi
+ev=$(dryrun_events "$e0" "$((e1 + 1))")
+echo "  docker events of the project's containers during the dry run: $(printf '%s' "$ev" | grep -c .) $(printf '%s' "$ev" | tr '\n' ';' | cut -c1-200)"
+[ -z "$ev" ] || fail "the dry run of --root-bundle made docker events"
 asroot "ls '$D/backups' 2>/dev/null | wc -l" | sed 's/^/  backup archives after the dry run: /'
 
 t0=$(date +%s)
