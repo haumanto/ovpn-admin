@@ -125,7 +125,7 @@ krow() { # krow K POINT STEP EXPECT
     if docker logs "$p-openvpn-1" 2>&1 | grep -q 'Initialization Sequence Completed'; then
       r=$(client "$p-c51" "${p}_ovpn" "$WORK/clientcfg" "$(ipof "$p-openvpn-1")") && pre=pass || pre=fail
     else
-      r="v0.5.1 server: ${line:-no line}; $(docker logs "$p-openvpn-1" 2>&1 | grep -E 'error|Error|ERROR' | tail -1 | cut -c1-160)"
+      r="v0.5.1 server: ${line:-no serve line}; container $(docker inspect -f '{{.State.Status}} exit {{.State.ExitCode}}' "$p-openvpn-1" 2>/dev/null); last lines: $(docker logs "$p-openvpn-1" 2>&1 | grep -v '^[.+*]*$' | tail -3 | tr '\n' ' ' | cut -c1-400)"
       pre=fail
     fi
     echo "  v0.5.1 restart before the commit: olduser: $r"
