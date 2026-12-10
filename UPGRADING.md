@@ -4,6 +4,7 @@ One script covers every version of a master that was started from one compose fi
 
 Pick your section:
 
+* [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
   * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
@@ -295,6 +296,126 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
   ```
 
   A command with no path after `-C /` extracts every source: do not run it. `sudo tar -tzf "$ARCHIVE" | grep -F home/you/openvpn/state_master` shows that a path is a member of the archive (use your own path). That archive was taken before the key existed. It has no `tls-crypt-v2-server.key`, so the next upgrade makes a new key and every config handed out since is refused: a second re-issue.
+
+## v0.5.x → v0.6.0: the offline root
+
+**Read steps 1 to 3 before anything else. This release needs a second computer and a ceremony away from the server. Your users keep their config files. Each connected tunnel drops once, for about 15 seconds.**
+
+**If you run slaves, do not upgrade yet.** No slave has been run on v0.6.0. The design's plan for slaves (step 11) is reasoned and has not been run.
+
+The script and the installer call this section "UPGRADING.md, v0.5.0 to v0.6.0" and cite its steps by number. Every measured upgrade started from v0.5.1 (`0f664e7`); an upgrade straight from v0.5.0 has not been run. `RELEASE-v0.6.0.md` lists what was measured, on which version, and what is not built.
+
+What changes on the server: a root certificate authority, made on another computer, signs a certificate for the key your server already signs with. The server keeps your old CA certificate as `pki/legacy-ca.crt`, so that every file you handed out keeps working. **While that file is in use, the server checks every client against it, not against the root.** The root acts on the server at a start only: if the root's revocation list names your issuing certificate, the next start refuses. A running server does not act on that until it is restarted.
+
+1. **Users who already have a config file keep it.** No user needs a new file because of this upgrade. Measured with the Linux `openvpn` client, 2.7.10 and 2.6.23: a file made on v0.5.1, unchanged, connected after the upgrade (3 of 3 pings). Not tested: OpenVPN Connect, Tunnelblick, any client older than 2.6.
+2. **Do not run the plain upgrade for this release.** `scripts/upgrade.sh --target-version v0.6.0` without the root flags of steps 6 and 8 upgrades you to v0.6.0 **without a root**: one CA, as in v0.5.x. The design wants the script and the start to refuse there. That refusal is not built. Use steps 6 and 8.
+3. **Read the ceremony runbook, `docs/ROOT-CA.md`, once, to the end.** **It is not in this tree yet.** The script's messages and the start's error lines point to it. Until it exists, step 7 has only the short form given there.
+4. **Note your current version** (`git describe --tags --always`). You need it for step 14. Update the checkout: `git fetch --tags && git checkout v0.6.0` (once that tag exists).
+5. **If you mount your own `openvpn.conf`:** change the `ca` and `crl-verify` lines and add the `extra-certs` line, as in the shipped `setup/openvpn.conf`:
+
+   ```
+   ca /etc/openvpn/easyrsa/pki/ca-chain.crt
+   extra-certs /etc/openvpn/easyrsa/pki/server-chain.crt
+   crl-verify /etc/openvpn/easyrsa/pki/crl-bundle.pem
+   ```
+
+   **This version does not check these lines for you** (the design's start gate for them is not built). The start check reads the generated files, not your lines, so it passes, and the server starts with your old lines (reasoned). What the old lines then do: with `ca pki/ca.crt` the server holds the issuing certificate alone, and in the lab that file refused every client, old and new, on both OpenVPN versions. With `crl-verify pki/crl.pem` the server works and leaves the root's CRL out without a word (the design's run X4).
+6. **Fetch the request.** First the dry run, then the real run:
+
+   ```bash
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request --dry-run
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request
+   ```
+
+   Add `--project-name NAME` and `--compose-file NAME` if yours are not `openvpn-master` and `docker-compose.yaml`. The dry run prints the plan and every command and changes nothing (measured: 0 files and 0 containers changed, 0 docker events). The real run builds the new images and writes one file, `easyrsa_master/pki/reqs/ca.req`, and prints its SHA-256. Write that down for the ceremony. Your stack keeps running the old version: nothing is stopped, recreated or backed up. **From now until step 8 has finished, do not run `docker compose up` yourself.** What that would do has not been run.
+7. **Hold the ceremony**, on a computer that is not the VPN host and is off the network. Take `ca.req` and its SHA-256 with you. The tool is `setup/root-ceremony.sh`, run in the project's `openvpn` image with `--network none`: `init` makes the root once, `sign <request>` signs the request and writes the bundle to `/transfer/root-bundle/` (`root-ca.crt`, `ca.crt`, `root-crl.pem`, `root-ca.id` and a manifest), and `copy` copies the root to the second medium. Before you sign, check that the request is the one step 6 printed. Write down the SHA-256 of the bundle's `root-ca.crt` on paper: that is the fingerprint of step 8. The root key stays on the ceremony media; it never goes onto the server. Nothing on the server waits for you. (The full runbook is `docs/ROOT-CA.md`, step 3.)
+8. **Upgrade the master.** Copy the `root-bundle` directory to `easyrsa_master/root-in/root-bundle`. Then the dry run, then the real run:
+
+   ```bash
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper> --dry-run
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper>
+   ```
+
+   The dry run prints the plan in order, with the path of the backup it would make, and changes nothing (measured: 0 files and 0 containers changed, 0 docker events, 0 archives). The real run does, in this order:
+
+   1. **Check:** the installer's `--root-check`, in the image of step 6. It writes nothing. If the bundle, the fingerprint or the PKI is wrong, the run stops here with nothing changed and no backup.
+   2. **Backup:** `DIR/backups/pre-v0.6.0-<UTC time>.tar.gz`, mode 600, with `easyrsa_master`, `ccd_master` and `audit_master` (when your compose file mounts it). The run prints its path, size and sha256. It does not hold the state directory: copy that yourself. (Without `--target-version v0.6.0` the file is named after the script's default version.)
+   3. **Stop the panel.** The VPN keeps serving.
+   4. **Install the root** while the old VPN still serves. The installer keeps a journal at `easyrsa_master/root-install.journal` while it works. It renews the server certificate, and keeps the old certificate and key in `easyrsa_master/pki/server-backup-<digits>/`. At its end it prints the root fingerprint, the issuing serial, the signed-until date, and how many certificates keep the transition open.
+   5. **Recreate `openvpn` and `ovpn-admin`** on the new images. **Every connected tunnel drops once here** and reconnects by itself: about 15 seconds in the lab.
+
+   The command is finished when it ends with status 0 and prints `Upgrade to v0.6.0 finished`. In the lab the whole run took 28 seconds.
+
+   **If the script or the installer stops in the middle, for any reason, run the same command again. It finishes what was begun.** That is the design's promise, with two exceptions below (a stop inside step 3, and limit N8). It was measured: the run was killed with SIGKILL at each of 18 stop points, and each time the next run did what the design says (19 of 19 rows with the way back of step 14). Read the design's list of known limits before you rely on it: "a reader must not take the installer for crash-proof" (SPEC.md, 7.3).
+
+   **If the upgrade refuses**, read the line. What to do:
+
+   - **The check refuses** (a wrong fingerprint, a bundle that does not verify, a bundle for another key): nothing was changed and no backup was made. Fix what the line names and run the same command again.
+   - **`a server certificate renewal is pending. Finish it first (restart openvpn, then Confirm in the panel), then run this command again. Nothing was changed.`** Do what it says. (This does not apply to the renewal that an interrupted run of this same command made: the installer knows it by its journal and goes on.)
+   - **The step-3 exception: the refusal names a backup directory**, `pki/server-backup-<digits>`. The stop came while the server certificate was being renewed. The refusal begins `step 3 of this install, the renewal of the server certificate, was stopped half way.` Do what it says, with the directory it names:
+
+     ```bash
+     docker compose -p openvpn-master stop
+     B=easyrsa_master/pki/server-backup-<digits>       # the directory the refusal names
+     sudo cp -p "$B/server.crt" easyrsa_master/pki/issued/
+     sudo cp -p "$B/server.key" easyrsa_master/pki/private/
+     [ ! -f "$B/server.req" ] || sudo cp -p "$B/server.req" easyrsa_master/pki/reqs/
+     sudo rm -f easyrsa_master/pki/<each leftover file the refusal lists>
+     ```
+
+     Then run the command of this step again. It starts the new `openvpn` first, which waits until the install has finished, then the panel. Copy, do not move. **Do not delete or rename the backup directory:** it is your copy of the old server certificate and key. Until you have done this, do not restart the old containers. The installer does not repair this by itself: a half-written key cannot be told from a new one. Measured: 3 of 3 such stops finished this way, each with exactly one more backup directory and every earlier one unchanged.
+   - **`an install of another bundle was interrupted`**: finish that install with its own bundle, or go back by step 14.
+   - **`... does not exist: this install is older than v0.5.0`**: upgrade to v0.5.x first (section v0.4.4 → v0.5.0).
+   - **A refusal at step 4 because your old `ca.crt` has no basicConstraints extension.** This one does not finish with the same command: the install stays interrupted, and the way out is step 14. The design accepts it because easy-rsa writes that extension into every CA certificate it makes (its limit N8; reasoned, not run).
+
+   **If the new `openvpn` does not serve after the recreation**, the script still starts the panel, waits up to `--mgmt-timeout` (180 seconds by default), prints the `openvpn` log and `the VPN is NOT serving`, and ends with an error. It never reports success then. If the root was installed, it says so and gives the `docker compose ... up -d` command to use once you have fixed what the log names. (The design wants the script to stop waiting at once; the record that needs is not built.)
+9. **Check.**
+   - The script ended with status 0 and `Upgrade to v0.6.0 finished`.
+   - A client with its old file connects.
+   - Write down the signed-until date the installer printed. Before that date the root must sign the issuing certificate again.
+   - **Write down the end date of the old CA certificate.** The transition must be closed before it, and this version cannot close it (see below). Read it with:
+
+     ```bash
+     docker compose -p openvpn-master exec openvpn openssl x509 -noout -enddate -in /etc/openvpn/easyrsa/pki/legacy-ca.crt
+     ```
+
+     It prints one line, `notAfter=<date>`, and changes nothing. (The `openssl` command ran in the shipped `openvpn` image; this `exec` form has not been run on a live stack.)
+   - The self-test has no check for the root in this version (the design's `root_ca` line is not built).
+
+   **The transition, and its end date.** The transition is the time `legacy-ca.crt` is in the server's CA file. In it, the server checks every client against `legacy-ca.crt`. When that certificate ends with the transition still open, a running server refuses every client from then on, old files and new files alike, and the server itself names no cause (the design's limit N12; reasoned, not run). The design closes the transition by itself at the first start at which no certificate from before the root is still valid, and refuses a start when `legacy-ca.crt` ends in less than 30 days. **Neither is built in this version.** The same date applies on v0.5.x, where this certificate is your only CA. Do not let that date arrive on this version.
+10. **Confirm the server certificate** in the panel once you have seen a client connect (Server certificate, Confirm). The installer renewed it.
+11. **Slaves.** Not run on v0.6.0. The design's plan: upgrade every slave the same day, after the master. Until a slave is upgraded, a user created after step 8, and any file downloaded again after step 8, fails on that slave, and **any restart of an old slave, a reboot of its host included, makes it refuse every client** (reasoned, not run). This is why the top of this section says: if you run slaves, do not upgrade yet.
+12. **Keep `easyrsa_master` in your backups as before.** It holds the issuing key. It does not hold the root, and must never.
+13. **Old backups hold your issuing key.** Every backup made before today contains the key that still signs. Keep them as safe as the server, or destroy them.
+14. **Rollback.** Two ways. Neither has been run after a finished upgrade.
+    - **The design's way, which keeps what you did on v0.6.0.** Stop the stack, put the old CA certificate back as `ca.crt`, and start your old version:
+
+      ```bash
+      docker compose -p openvpn-master stop
+      sudo cp -p easyrsa_master/pki/legacy-ca.crt easyrsa_master/pki/ca.crt
+      git checkout <the version you noted in step 4>
+      docker compose -p openvpn-master up -d --build
+      curl -fsS http://127.0.0.1:8080/ping
+      ```
+
+      Old files work again. A config downloaded on v0.6.0 does not: download it again on the old version. Certificates issued on v0.6.0 stay valid. Do this on every slave you had already upgraded too.
+
+      **If you go back after an interrupted install**, also remove `easyrsa_master/root-install.journal` and `easyrsa_master/root-install.tmp/`. **If that install stopped at step 3**, the renewal of the server certificate (the installer's last output names step 3, or the `openvpn` log says `interrupted at step 3`), do one thing first, before you remove the journal: copying `legacy-ca.crt` does not put the server certificate and key back, and after such a stop they may not fit each other. Run the command of step 8 once more, with the bundle that install used. If it refuses and names a backup directory, stop the stack, restore and remove what the refusal names (as in step 8), and do not run the command again. If it does not refuse that way, the certificate and key fit again. Then do this step. If you cannot tell at which step the install stopped, run the command once more anyway. Measured once: after a stop between the two renames of step 3, this way back started v0.5.1 and the old client connected (3 of 3 pings).
+    - **The backup archive, which returns the data to the moment before the install.** It undoes everything you did on v0.6.0 in the PKI, revocations included: a user you revoked since is valid again. Use it only if the data itself is damaged, and only with your old version:
+
+      ```bash
+      docker compose -p openvpn-master stop
+      sudo mv easyrsa_master easyrsa_master.failed-upgrade && sudo mv ccd_master ccd_master.failed-upgrade && sudo mv audit_master audit_master.failed-upgrade
+      sudo tar -xzf backups/pre-v0.6.0-<UTC time>.tar.gz -C .
+      git checkout <the version you noted in step 4>
+      docker compose -p openvpn-master up -d --build
+      curl -fsS http://127.0.0.1:8080/ping
+      ```
+
+      Leave out the `audit_master` move if your compose file does not mount it. Keep the `*.failed-upgrade` directories until the old version runs. This is the [Rollback](#rollback) of every release, with this release's archive. Not run for v0.6.0.
+15. **`--storage.backend=kubernetes.secrets`:** not supported, no root. Stay where you are.
+
+Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older than 2.6; a slave; OpenVPN 2.6.23 through the upgrade script; the `docker-compose` V1 command and registry images with the root flags; an upgrade straight from v0.5.0; the rollback of step 14 after a finished upgrade.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
