@@ -279,6 +279,17 @@ func TestUpgradeSh_WithTheStackStoppedTheNewOpenvpnIsStartedFirstOnlyWhenAnInsta
 	if first < 0 || check < 0 || first > check {
 		t.Errorf("the new openvpn is not started before the check: first %d, check %d\n%s", first, check, strings.Join(calls, "\n"))
 	}
+	// and it is not recreated after the install: it goes on by itself once the journal is gone; the panel is started after its wait
+	install := callIndex(calls, "--root-install=/mnt/easyrsa/root-in/root-bundle --root-fingerprint=")
+	mgmt := callIndex(calls, "exec -T openvpn sh -c (printf")
+	panel := callIndex(calls, "up -d --no-build --no-deps ovpn-admin")
+	if install < 0 || mgmt < 0 || panel < 0 || !(install < mgmt && mgmt < panel) {
+		t.Errorf("order after the install: install %d, management %d, panel %d\n%s", install, mgmt, panel, strings.Join(calls, "\n"))
+	}
+	noCall(t, calls, "the new openvpn started first", "--force-recreate")
+	if !strings.Contains(stdout, "0. openvpn:    not running, and the journal of an interrupted install is there") || !strings.Contains(stdout, "5. panel:") {
+		t.Errorf("the plan does not say so:\n%s", stdout)
+	}
 }
 
 func TestUpgradeSh_TheTestSeamReachesTheInstallerOnlyAndOnlyWhenBothVariablesAreSet(t *testing.T) {

@@ -861,12 +861,27 @@ root_install() {
 
 # openvpn and ovpn-admin recreated together on the new images (11.1 step 8; probes/rootca-upgrade.sh): the panel comes up even when the new
 # openvpn waits on a failed start check (D24), and the script then says that the VPN is not serving and ends with an error.
+# When this run started the new openvpn first (root_vpn_first), that container is already the new one, and it goes on by itself as soon as
+# the installer has removed the journal (SPEC.md 7.2, the wait procedure: it reads the table again every 5 seconds). It is not recreated: a
+# recreate can stop it in the middle of its own easy-rsa run, and the easy-rsa lock file left behind stops the next start (measured: the
+# start of the recreated container ended with "ERROR: lock-file exists!"). Only the panel is started then.
 root_recreate() {
   STAGE="recreate openvpn and ovpn-admin"
+  local served=0
   log ""
-  log "== Recreate openvpn and ovpn-admin on the new images (every tunnel drops once here and reconnects)"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --force-recreate openvpn ovpn-admin
-  if ! wait_management; then
+  if [[ $VPN_START_FIRST -eq 1 ]]; then
+    # the openvpn of step 0 finishes its start first (its own gen-crl among it), then the panel, as the ordered start of every release does
+    log "== The new openvpn, started first by this run, goes on by itself now that the journal is gone; then ovpn-admin on the new image"
+    if wait_management; then served=1; fi
+    STAGE="start ovpn-admin"
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --no-deps ovpn-admin
+  else
+    log "== Recreate openvpn and ovpn-admin on the new images (every tunnel drops once here and reconnects)"
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --force-recreate openvpn ovpn-admin
+    if wait_management; then served=1; fi
+  fi
+  if [[ $served -eq 0 ]]; then
+    STAGE="wait for management interface"
     printf 'ERROR: the VPN is NOT serving. The root is installed (the installer ended with status 0) and the panel was started, but the new openvpn container did not open its management interface within %ss. Its log above says why; a container that waits on a start check repeats the reason at most once every 120 seconds.\n' "$MGMT_TIMEOUT" >&2
     exit 1
   fi
@@ -954,7 +969,11 @@ print_plan() {
     log "3. stop panel: $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE stop ovpn-admin   (the VPN keeps running)"
     log "4. install:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-fingerprint=${ROOT_FP}"
     log "               (the installer keeps its journal at ${EASYRSA_DIR}/root-install.journal; a stop is finished by running this command again)"
-    log "5. recreate:   $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --force-recreate openvpn ovpn-admin   (every tunnel drops once)"
+    if [[ $VPN_START_FIRST -eq 1 ]]; then
+      log "5. panel:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --no-deps ovpn-admin   (after the wait below: openvpn, the new one of step 0, goes on by itself)"
+    else
+      log "5. recreate:   $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --force-recreate openvpn ovpn-admin   (every tunnel drops once)"
+    fi
     log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
     log "health:        GET $HEALTH_URL for up to ${HEALTH_TIMEOUT}s"
     log "never run:     down, down -v, volume removal, rm"
@@ -1070,7 +1089,7 @@ wait_management() {
   STAGE="wait for management interface"
   if [[ $DRY_RUN -eq 1 ]]; then
     local after="ovpn-admin is started only after it passes"
-    [[ "$MODE" != root-install ]] || after="ovpn-admin was started with openvpn; this only tells whether the VPN serves"
+    [[ "$MODE" != root-install ]] || after="in the root upgrade ovpn-admin is started whether or not this passes; it tells whether the VPN serves"
     printf '+ %s -p %s -f %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; %s)\n' \
       "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT" "$after"
     return 0
@@ -1107,7 +1126,7 @@ wait_management() {
     log "NOT ready: the management interface did not answer within ${MGMT_TIMEOUT}s (${attempt} attempts)"
     log "last probe output (passwords and tokens redacted): ${out:-<none>}" | redact
     if [[ "$MODE" == root-install ]]; then
-      log "ovpn-admin was started together with openvpn (the root upgrade recreates both at once)."
+      log "ovpn-admin is started all the same: the root upgrade starts the panel also when the VPN does not serve."
     else
       log "ovpn-admin was NOT started or recreated."
     fi

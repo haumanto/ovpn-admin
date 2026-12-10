@@ -14,9 +14,11 @@
 #   3. next run: the same command from a new runner, no seam. Pass: status 0 ("finishes in one run"), or, at the three points of P16
 #               inside step 3, a refusal that names the backup directory; then what the refusal asks (stop the stack; copy server.crt,
 #               server.key, server.req back; remove the leftover files it lists) and the same command again: status 0, one more backup
-#               directory, every earlier one unchanged.
-#   4. end:     the script recreated the stack. Pass: the new start is silent and serves, olduser connects (3 of 3 pings), the files are
-#               the upgraded install's (no journal, no root-install.tmp, ca.crt = the bundle's, ca-chain.crt = root-ca.crt + legacy-ca.crt).
+#               directory, every earlier one unchanged. With the stack stopped and the journal there, that run starts the new openvpn
+#               first (it waits while the journal is there), runs the installer beside it, and starts the panel after its start.
+#   4. end:     the stack runs on the new images. Pass: the new start serves with no ERROR/WARNING line of the start script but the S4 line
+#               a start first printed while the journal was there, olduser connects (3 of 3 pings), the files are the upgraded install's
+#               (no journal, no root-install.tmp, ca.crt = the bundle's, ca-chain.crt = root-ca.crt + legacy-ca.crt).
 # And once, for the way back (P16, K2; 11.1 step 14) after a stop between the routine's two renames: the command once more, the restore it
 # names, legacy-ca.crt over ca.crt, the journal and root-install.tmp/ removed, the v0.5.1 checkout and images started: olduser must connect.
 # Not repeated here (rows of probes/rootca-upgrade-kill.sh, on the same disk states): the S4 start of the new openvpn 61 s after the kill
@@ -89,7 +91,7 @@ setup() {
 
 # killat R P PORT POINT: the script with the seam, the pause, both SIGKILLs; sets rs and is (exit codes) and inst (the installer container)
 killat() {
-  local R=$1 p=$2 port=$3 point=$4 t=0 c
+  local R=$1 p=$2 port=$3 point=$4 t=0 c wpid
   inst=""
   upsh_start "$p-run1" "$R" "$p" "$port" OVPN_ROOT_INSTALL_PAUSE_AT="$point" OVPN_ROOT_INSTALL_PAUSE_FILE=/tmp/root-install-pause -- "${CMD[@]}"
   while [ -z "$inst" ]; do
@@ -102,10 +104,15 @@ killat() {
     sleep 0.2
   done
   echo "  paused: $(docker exec "$inst" cat /tmp/root-install-pause) (pid in the installer container's namespace; container $(docker inspect -f '{{.Name}}' "$inst"))"
+  # compose run --rm makes the daemon remove the installer's container when it exits: its exit code is read by a wait that runs before the kill
+  docker wait "$inst" >"$KD/$p.instwait" 2>&1 &
+  wpid=$!
+  sleep 0.5
   docker kill --signal KILL "$p-run1" >/dev/null
   docker kill --signal KILL "$inst" >/dev/null
   rs=$(docker wait "$p-run1")
-  is=$(docker wait "$inst")
+  wait "$wpid"
+  is=$(head -1 "$KD/$p.instwait")
   echo "  kill: docker kill --signal KILL, the runner (scripts/upgrade.sh and its compose client) exit $rs, the installer exit $is; the script's last lines before the kill: $(docker logs "$p-run1" 2>&1 | grep -v '^time=' | grep -v '^ *$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
   docker rm "$p-run1" >/dev/null
 }
@@ -149,9 +156,14 @@ krow() { # krow K POINT STEP EXPECT
     [ "$st" = 0 ] || rf "the next run did not finish in one run"
   fi
   waitlog "$p-openvpn-1" 'Initialization Sequence Completed|^ERROR' 60
-  echo "  end, the start of the new openvpn: $(docker logs "$p-openvpn-1" 2>&1 | grep -E 'Initialization Sequence Completed|^ERROR' | head -1 | cut -c1-200); image $(docker inspect -f '{{.Config.Image}}' "$p-openvpn-1"); start-script ERROR/WARNING lines: $(scriptnoise "$p-openvpn-1" | wc -l)"
+  # after a restore the openvpn that ends the row is the one the script started first: while the journal was there it printed the S4 line
+  # (7.1), which is counted apart; any other ERROR/WARNING line of the start script fails the row
+  local s4n noise
+  s4n=$(docker logs "$p-openvpn-1" 2>&1 | grep -c '^ERROR: an install of a root bundle was interrupted at step')
+  noise=$(scriptnoise "$p-openvpn-1" | grep -vc '^ERROR: an install of a root bundle was interrupted at step')
+  echo "  end, the start of the new openvpn: $(docker logs "$p-openvpn-1" 2>&1 | grep -E 'Initialization Sequence Completed|^ERROR' | grep -v 'interrupted at step' | head -1 | cut -c1-200); image $(docker inspect -f '{{.Config.Image}}' "$p-openvpn-1"); start-script ERROR/WARNING lines: $noise (and S4 lines while the journal was there: $s4n)"
   docker logs "$p-openvpn-1" 2>&1 | grep -q 'Initialization Sequence Completed' || rf "the end start does not serve"
-  [ "$(scriptnoise "$p-openvpn-1" | wc -l)" = 0 ] || rf "the end start is not silent"
+  [ "$noise" = 0 ] || rf "the end start is not silent"
   r=$(oclient "$p-c-end" "$net" "$WORK/clientcfg" openvpn 1194) || rf "olduser at the end"
   echo "  end, olduser: $r"
   diskstate "$R" | grep -E '^(journal|root-install.tmp|ca.crt|backups|server.crt)' | sed 's/^/  end: /'
@@ -183,7 +195,7 @@ k2row() { # the way back of 11.1 step 14 after a stop between the routine's two 
   for c in $(docker ps -a --format '{{.Names}}' | grep "^$p-"); do docker rm -f "$c" >/dev/null; done
 }
 
-echo "### tree $(git -C "$REPO" rev-parse --short HEAD); scripts/upgrade.sh under test sha256 $(sha256sum <"${UPSHFILE:-/dev/null}" | cut -c1-16) (HEAD's $(git -C "$REPO" show HEAD:scripts/upgrade.sh | sha256sum | cut -c1-16)); images $IMG051_OVPN -> $IMG060_OVPN $IMG060_PANEL; runner $RUNNER; fingerprint $fp; $(date -u +%FT%TZ)"
+echo "### tree $(git -C "$REPO" rev-parse --short HEAD); scripts/upgrade.sh under test sha256 $(if [ -n "$UPSHFILE" ]; then sha256sum <"$UPSHFILE"; else git -C "$REPO" show HEAD:scripts/upgrade.sh | sha256sum; fi | cut -c1-16) (HEAD's $(git -C "$REPO" show HEAD:scripts/upgrade.sh | sha256sum | cut -c1-16)); images $IMG051_OVPN -> $IMG060_OVPN $IMG060_PANEL; runner $RUNNER; fingerprint $fp; $(date -u +%FT%TZ)"
 sel=("$@")
 k=100
 n=0
