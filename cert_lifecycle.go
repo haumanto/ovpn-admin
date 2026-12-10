@@ -1257,13 +1257,48 @@ func (oAdmin *OvpnAdmin) serverRenew() (serverRenewResult, error) {
 var serverBackupRe = regexp.MustCompile(`^server-backup-[0-9]+$`)
 
 // serverRenewLocked issues a new server certificate and installs it, and leaves the previous one valid and the
-// running OpenVPN on it (it reads the files only when it starts). The new one is issued under a temporary base
-// like a client certificate, verified, and replaces pki/issued/server.crt and pki/private/server.key one file at
-// a time by rename, so neither is ever missing. The previous certificate and key are copied to
-// pki/server-backup-<unix>/ first. server-renewal.json records the restart that is pending. Nothing is revoked
-// here: that is the confirm, after the restart.
+// running OpenVPN on it (it reads the files only when it starts): renewServerCertPKI under the panel's lock, with a
+// backup directory named from the clock, then the panel's own refresh (users, gauges, notices).
 func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr error) {
 	now := certNow()
+	r, err := renewServerCertPKI(fmt.Sprintf("server-backup-%d", now.Unix()), now, serverRenewHooks{})
+	if err != nil {
+		return res, err
+	}
+	serverCertCache.Clear()
+	resetCertNotifyState(certKindServer, serverCertName)
+	oAdmin.clients = oAdmin.usersList()
+	if certs, err := scanCertsLocked(); err == nil {
+		setCertGauges(certs, now)
+	}
+	res.PreviousSerial, res.NewSerial = r.oldSerial, r.newSerial
+	res.Message = fmt.Sprintf("A new server certificate (serial %s, valid until %s, lifetime %d days) is installed on disk. OpenVPN still serves the previous certificate (serial %s, valid until %s) and keeps serving it until the openvpn container is restarted: restart it in a window, check that clients connect, then confirm. The previous certificate stays valid until you confirm", r.newSerial, r.newCert.NotAfter.UTC().Format(time.RFC3339), effectiveCertDays(), r.oldSerial, r.oldCert.NotAfter.UTC().Format(time.RFC3339))
+	log.Infof("Server certificate renewed on disk: previous serial %s, new serial %s; restart of openvpn pending", r.oldSerial, r.newSerial)
+	return res, nil
+}
+
+// serverRenewHooks are the moments renewServerCertPKI hands its caller (SPEC.md 7.3: the installer's journal records the new serial
+// before the first rename, ruling D3; and the stop points of P16). The panel passes none.
+type serverRenewHooks struct {
+	beforeFirstRename func(newSerial string) error // after the new certificate is verified, before the first rename; an error stops the renewal
+	betweenRenames    func()                       // after the key is renamed into place, before the certificate is
+	beforeSave        func()                       // after the last rename, before server-renewal.json is written
+}
+
+type serverRenewPKIResult struct {
+	oldCert, newCert     *x509.Certificate
+	oldSerial, newSerial string
+}
+
+// renewServerCertPKI is the part of the server renewal that reads and writes the PKI, and nothing else (SPEC.md 7.3, "How a
+// command-line mode gets the server renewal"): the refusals, the backup, build-server-full, verifyIssued, the renames and
+// server-renewal.json, with its own transaction. The new certificate is issued under a temporary base like a client
+// certificate, verified, and replaces pki/issued/server.crt and pki/private/server.key one file at a time by rename, so
+// neither is ever missing. The previous certificate and key are copied to pki/<backupName>/ first. server-renewal.json
+// records the restart that is pending. Nothing is revoked here: that is the confirm, after the restart. On an error the
+// files are put back; the backup directory is removed last, and only when every other undo step succeeded (revision 6,
+// item F4), so that a backup is never removed while the files it holds may still be needed.
+func renewServerCertPKI(backupName string, now time.Time, hooks serverRenewHooks) (res serverRenewPKIResult, retErr error) {
 	st, err := loadServerRenewal()
 	if err != nil {
 		return res, fmt.Errorf("Failed to renew the server certificate: %v. Nothing was changed", err)
@@ -1286,16 +1321,26 @@ func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr erro
 			return res, fmt.Errorf("Failed to renew the server certificate: %s exists, an earlier renewal was interrupted. Remove the server%s files and try again. Nothing was changed", p, certTmpSuffix)
 		}
 	}
-	backupName := fmt.Sprintf("server-backup-%d", now.Unix())
+	if !serverBackupRe.MatchString(backupName) {
+		return res, fmt.Errorf("Failed to renew the server certificate: %q is not a server-backup directory name. Nothing was changed", backupName)
+	}
 	backup := pkiFile(backupName)
 	if fExist(backup) {
 		return res, fmt.Errorf("Failed to renew the server certificate: %s exists already. Nothing was changed", backup)
 	}
 
 	tx := &pkiTx{}
-	fail := func(step string, cause error) (serverRenewResult, error) {
+	backupMade := false
+	fail := func(step string, cause error) (serverRenewPKIResult, error) {
 		log.Errorf("serverRenew: %s: %v", step, cause)
 		rbErr := tx.rollback()
+		// F4: the backup directory goes last, and only when every other undo step succeeded
+		if rbErr == nil && backupMade {
+			if err := os.RemoveAll(backup); err != nil {
+				log.Errorf("renewal rollback: removing %s: %v", backup, err)
+				rbErr = err
+			}
+		}
 		served := "unknown"
 		if c, err := readCertFile(live.crt); err == nil {
 			served = "serial " + serialHex(c)
@@ -1307,7 +1352,7 @@ func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr erro
 		default:
 			msg = fmt.Sprintf("Failed to renew the server certificate (%s). Nothing changed: the previous certificate (serial %s) is installed, valid, and the one OpenVPN serves", step, oldSerial)
 		}
-		return serverRenewResult{}, errors.New(msg)
+		return serverRenewPKIResult{}, errors.New(msg)
 	}
 
 	tx.snapshotFile(*indexTxtPath, 0644)
@@ -1325,7 +1370,7 @@ func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr erro
 	if err := os.Mkdir(backup, 0700); err != nil {
 		return fail("the backup directory could not be created", err)
 	}
-	tx.addUndo(func() error { return os.RemoveAll(backup) })
+	backupMade = true
 	if err := os.Chmod(backup, 0700); err != nil {
 		return fail("the backup directory could not be made private", err)
 	}
@@ -1358,21 +1403,32 @@ func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr erro
 	if normSerial(newSerial) == normSerial(oldSerial) {
 		return fail("the new certificate has the serial of the old one", errors.New("same serial"))
 	}
+	if hooks.beforeFirstRename != nil {
+		if err := hooks.beforeFirstRename(newSerial); err != nil {
+			return fail("the caller could not record the new serial", err)
+		}
+	}
 
 	// 3. installed: the key, then the certificate; each replaced by rename, so none is ever missing
 	if err := os.Chmod(tmp.key, 0600); err != nil {
 		return fail("the new private key could not be made private", err)
 	}
-	for _, m := range [][2]string{{tmp.key, live.key}, {tmp.crt, live.crt}, {tmp.req, live.req}, {tmp.inline, live.inline}, {tmp.inlinePrivate, live.inlinePrivate}} {
+	for i, m := range [][2]string{{tmp.key, live.key}, {tmp.crt, live.crt}, {tmp.req, live.req}, {tmp.inline, live.inline}, {tmp.inlinePrivate, live.inlinePrivate}} {
 		if !fExist(m[0]) {
 			continue
 		}
 		if err := os.Rename(m[0], m[1]); err != nil {
 			return fail("the new certificate could not be installed", err)
 		}
+		if i == 0 && hooks.betweenRenames != nil {
+			hooks.betweenRenames()
+		}
 	}
 	if err := os.Chmod(live.key, 0600); err != nil {
 		return fail("the new private key could not be made private", err)
+	}
+	if hooks.beforeSave != nil {
+		hooks.beforeSave()
 	}
 
 	// 4. the restart that is pending
@@ -1388,18 +1444,8 @@ func (oAdmin *OvpnAdmin) serverRenewLocked() (res serverRenewResult, retErr erro
 	if err := saveServerRenewal(st); err != nil {
 		return fail("server-renewal.json could not be written", err)
 	}
-
 	tx.undo = nil
-	serverCertCache.Clear()
-	resetCertNotifyState(certKindServer, serverCertName)
-	oAdmin.clients = oAdmin.usersList()
-	if certs, err := scanCertsLocked(); err == nil {
-		setCertGauges(certs, now)
-	}
-	res.PreviousSerial, res.NewSerial = oldSerial, newSerial
-	res.Message = fmt.Sprintf("A new server certificate (serial %s, valid until %s, lifetime %d days) is installed on disk. OpenVPN still serves the previous certificate (serial %s, valid until %s) and keeps serving it until the openvpn container is restarted: restart it in a window, check that clients connect, then confirm. The previous certificate stays valid until you confirm", newSerial, newCert.NotAfter.UTC().Format(time.RFC3339), effectiveCertDays(), oldSerial, oldCert.NotAfter.UTC().Format(time.RFC3339))
-	log.Infof("Server certificate renewed on disk: previous serial %s, new serial %s; restart of openvpn pending", oldSerial, newSerial)
-	return res, nil
+	return serverRenewPKIResult{oldCert: oldCert, newCert: newCert, oldSerial: oldSerial, newSerial: newSerial}, nil
 }
 
 // serverConfirmRenew revokes the previous server certificate by its file once OpenVPN has been restarted, rebuilds

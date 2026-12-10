@@ -5,12 +5,13 @@
 #
 #   pki_generated_assemble <pki directory>
 #
-# What is written, for the install this release knows, which has ONE authority (no root yet: the offline root and its files root-ca.crt,
-# root-crl.pem, root-ca.id and legacy-ca.crt are a later card, and this file does not read or write any of them):
+# What is written (3.1). With a root (root-ca.crt, root-crl.pem and root-ca.id all in pki/, put there by the installer, 7.3):
 #   server-chain.crt  ca.crt, and nothing else                         (3.1: "ca.crt, and nothing else")
-#   ca-chain.crt      ca.crt                                           (3.1: root-ca.crt, then ca.crt, then legacy-ca.crt; here only the one)
-#   crl-bundle.pem    crl.pem, the CRL easy-rsa wrote, byte for byte   (3.1: crl.pem, then root-crl.pem; here only the one)
-# Nothing is signed or regenerated here: each file is a copy of what easy-rsa already wrote (ca.crt by build-ca, crl.pem by gen-crl).
+#   ca-chain.crt      root-ca.crt, then ca.crt, then legacy-ca.crt while it is there
+#   crl-bundle.pem    crl.pem, then root-crl.pem
+# With none of the three root files (one authority, an install that has no root yet): server-chain.crt and ca-chain.crt are ca.crt, and
+# crl-bundle.pem is crl.pem, byte for byte. With one or two of them nothing is written (all or none).
+# Nothing is signed or regenerated here: each file is a join of what easy-rsa and the installer already wrote. The root key is never read.
 #
 # The order is the one of SPEC.md 7.3, step 6: every file is first written whole to a temp file in pki/ and then renamed into place, and
 # the CRL bundle is renamed last. 7.3 step 4 (the candidates are checked before anything OpenVPN reads is replaced) is, at a start, the start
@@ -55,9 +56,29 @@ pki_generated_put() {
 }
 
 pki_generated_assemble() {
-  local pki=$1
+  local pki=$1 f have=() missing=() chain=()
+  # the three root files (7.1): all of them or none. With one or two, nothing is written and the start check refuses on its own; the files
+  # are never assembled as the single-authority set while a root is half there (the start's root-state block names the missing ones first).
+  for f in root-ca.crt root-crl.pem root-ca.id; do
+    if [ -e "${pki}/${f}" ] || [ -L "${pki}/${f}" ]; then have+=("${f}"); else missing+=("pki/${f}"); fi
+  done
+  if [ "${#have[@]}" -ne 0 ] && [ "${#missing[@]}" -ne 0 ]; then
+    echo "ERROR: the generated files are not written: the root files in pki/ are incomplete: ${missing[*]}" >&2
+    return 1
+  fi
   pki_generated_put "${pki}" server-chain.crt "${pki}/ca.crt" || return 1
-  pki_generated_put "${pki}" ca-chain.crt "${pki}/ca.crt" || return 1
+  if [ "${#have[@]}" -eq 0 ]; then
+    # one authority: no root yet
+    pki_generated_put "${pki}" ca-chain.crt "${pki}/ca.crt" || return 1
+    pki_generated_put "${pki}" crl-bundle.pem "${pki}/crl.pem" || return 1
+    return 0
+  fi
+  # a root (3.1): root-ca.crt, then ca.crt, then legacy-ca.crt while it is there; crl.pem, then root-crl.pem
+  chain=("${pki}/root-ca.crt" "${pki}/ca.crt")
+  if [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; then
+    chain+=("${pki}/legacy-ca.crt")
+  fi
+  pki_generated_put "${pki}" ca-chain.crt "${chain[@]}" || return 1
   # last: the file OpenVPN reads at every connection (7.3 step 6, "the CRL bundle last")
-  pki_generated_put "${pki}" crl-bundle.pem "${pki}/crl.pem" || return 1
+  pki_generated_put "${pki}" crl-bundle.pem "${pki}/crl.pem" "${pki}/root-crl.pem" || return 1
 }

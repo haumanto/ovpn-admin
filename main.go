@@ -669,6 +669,14 @@ func main() {
 		os.Exit(runSelfTestCLI(os.Stdout, newSelfTest(nil)))
 	}
 
+	// --root-request and --root-install (SPEC.md 7.3, D13) are one-shot modes as well: no listener, no scheduler, no trail
+	if *rootRequestCLI || *rootInstallDir != "" || *rootCheckCLI {
+		if *logLevel == "info" {
+			setLogLevel(log.WarnLevel)
+		}
+		os.Exit(runRootCLI(os.Stdout, os.Stderr))
+	}
+
 	// the refusals come first: nothing (no listener, no scheduler, no state file) starts before they have passed
 	if err := validateBasicAuthConfig(*basicUsername, *basicPassword); err != nil {
 		log.Fatal(err)
@@ -1172,7 +1180,7 @@ func (oAdmin *OvpnAdmin) renderClientConfigChecked(username string) (string, err
 
 		conf := openvpnClientConfig{}
 		conf.Hosts = hosts
-		conf.CA = fRead(*easyrsaDirPath + "/pki/ca.crt")
+		conf.CA = fRead(clientConfigCAFile())
 
 		// The client key of tls-crypt-v2, made for this download and stored nowhere (SPEC.md 7.1). First, so that a server that cannot make
 		// one never reads the user's private key. It is never logged: runCommand is not used, and the trace line that logged the whole

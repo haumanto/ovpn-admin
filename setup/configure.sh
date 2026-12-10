@@ -332,6 +332,107 @@ cd "${EASY_RSA_LOC}"
 . "$(dirname "${BASH_SOURCE[0]}")/tls-crypt-v2.sh"
 tcv2_remove_record || exit 1
 
+# --- root state: begin ---
+# v0.6.0, the offline root (SPEC.md 7.1, the rows S4 and "root files incomplete"; 7.2 item 2; D24 for the wait). Read before anything below
+# writes into pki/ (gen-crl, the generated files, a first start), so that a state this block refuses is left as it was found.
+#   S4, master only: root-install.journal beside pki/ exists. An install of a root bundle (the panel binary's --root-install, 7.3) was stopped,
+#     or is at work. OpenVPN is not started. The line names the step and the command from the journal; a journal younger than
+#     root_state_quiet seconds is an install at work, and the wait prints nothing. A journal of any age holds the wait (7.2, ruling D4).
+#   The root files, master and slave: root-ca.crt, root-crl.pem and root-ca.id are all in pki/ or none is. With one or two of them OpenVPN is
+#     not started and the line names the missing ones; the start never falls back to the set of one authority while a root is half there.
+#   7.2 item 2: with all three, the SHA-256 of root-ca.crt is the first line of root-ca.id (the root the ceremony recorded).
+# The root key is never read and never needed here: a start reads the root certificate and the root CRL only.
+# A refusal is a WAIT, never an exit (D24): the table is read again every root_state_retry seconds and the line is printed at the first
+# failure and then at most once every root_state_period seconds; the start goes on by itself when the state is good. Tracing is off for the
+# block, as for the start check below.
+{ set +x; } 2>/dev/null
+root_state_period=120 # seconds between two printed lines while the start waits (D24, ruling C4)
+root_state_retry=5    # seconds between two reads of the table (the wait procedure of 7.2)
+root_state_quiet=60   # seconds: a journal younger than this is an install at work (S4)
+root_state_eval() { # sets root_state_line; returns 0: go on, 1: wait and say why, 2: wait in silence
+  local pki="${EASY_RSA_LOC}/pki" journal="${EASY_RSA_LOC}/root-install.journal" f line step="" cmd="" name have=0 missing=() want got age
+  root_state_line=""
+  if [ "${OVPN_ROLE:-master}" != "slave" ] && { [ -e "${journal}" ] || [ -L "${journal}" ]; }; then
+    if [ -r "${journal}" ]; then
+      while IFS= read -r line || [ -n "${line}" ]; do
+        case ${line} in
+          "step "*) step=${line#step } ;;
+          "command "*) cmd=${line#command } ;;
+        esac
+      done <"${journal}"
+    fi
+    case ${step} in
+      1) name="the root files" ;;
+      2) name="the old CA certificate and the key-only lines" ;;
+      3) name="the renewal of the server certificate" ;;
+      4) name="the candidates and their checks" ;;
+      5) name="the commit of pki/ca.crt" ;;
+      6) name="the three generated files" ;;
+      7) name="the summary" ;;
+      *) step="?" name="the journal names no step that can be read" ;;
+    esac
+    cmd=${cmd//[[:cntrl:]]/}
+    root_state_line="ERROR: an install of a root bundle was interrupted at step ${step} (${name}). Run the same command again to finish it: ${cmd:-<the command you ran>} --root-fingerprint=<yours>."
+    if [ "${step}" = 3 ]; then
+      root_state_line="${root_state_line} If that command refuses and names a backup directory, step 3 was stopped half way: stop the stack, restore that directory over pki/ and remove the leftover files the refusal lists, then run the same command again. Do not remove the backup directory."
+    fi
+    root_state_line="${root_state_line} To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14."
+    age=$(($(printf '%(%s)T' -1) - $(stat -c %Y -- "${journal}" 2>/dev/null || echo 0)))
+    if [ "${age}" -lt "${root_state_quiet}" ]; then
+      return 2
+    fi
+    return 1
+  fi
+  for f in root-ca.crt root-crl.pem root-ca.id; do
+    if [ -e "${pki}/${f}" ] || [ -L "${pki}/${f}" ]; then
+      have=$((have + 1))
+    else
+      missing+=("pki/${f}")
+    fi
+  done
+  if [ "${have}" -ne 0 ] && [ "${#missing[@]}" -ne 0 ]; then
+    if [ "${OVPN_ROLE:-master}" = "slave" ]; then
+      root_state_line="ERROR: the root files in pki/ are incomplete: ${missing[*]}. A slave gets them with the sync from its master: wait for the next sync, then look at the master."
+    else
+      root_state_line="ERROR: the root files in pki/ are incomplete: ${missing[*]}. Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md."
+    fi
+    return 1
+  fi
+  if [ "${have}" -ne 0 ]; then
+    want=""
+    if [ -r "${pki}/root-ca.id" ]; then
+      IFS= read -r want <"${pki}/root-ca.id" || true
+    fi
+    want=${want//[[:space:]]/}
+    got=$(sha256sum <"${pki}/root-ca.crt" 2>/dev/null) || got=""
+    got=${got%% *}
+    if [ -z "${got}" ] || [ "${got}" != "${want}" ]; then
+      root_state_line="ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (the SHA-256 of root-ca.crt is ${got:-unreadable}, the first line of root-ca.id says ${want:-nothing}). Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md."
+      return 1
+    fi
+  fi
+  return 0
+}
+root_state_wait() { # reads the table until it says go on; prints its line at the first failure and then at most once every root_state_period s
+  local said=0 last=0 rc
+  while :; do
+    rc=0
+    root_state_eval || rc=$?
+    if [ "${rc}" = 0 ]; then
+      return 0
+    fi
+    if [ "${rc}" = 1 ] && { [ "${said}" = 0 ] || [ "$((SECONDS - last))" -ge "${root_state_period}" ]; }; then
+      printf '%s\n' "${root_state_line}" >&2
+      said=1
+      last=${SECONDS}
+    fi
+    sleep "${root_state_retry}"
+  done
+}
+root_state_wait
+set -x
+# --- root state: end ---
+
 if [ -e "${SERVER_CERT}" ]; then
   echo "Found existing certs - reusing"
 else
