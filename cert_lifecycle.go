@@ -12,7 +12,6 @@ import (
 	"crypto"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -486,23 +485,17 @@ func ensureUniqueSubjectNo() error {
 	return atomicWriteFile(p, []byte("unique_subject = no\n"), 0644)
 }
 
-// crlMissingRevoked lists the serials that index.txt marks revoked and the CRL does not list.
+// crlMissingRevoked lists the serials that index.txt marks revoked and the CRL OpenVPN reads
+// (pki/crl-bundle.pem, readServedCrl) does not list: a bundle that a stop left behind a newer crl.pem is
+// found here too, and the repair rebuilds both.
 func crlMissingRevoked() ([]string, error) {
 	lines, err := readIndexTxt()
 	if err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(pkiFile("crl.pem"))
+	crl, err := readServedCrl()
 	if err != nil {
-		return nil, fmt.Errorf("reading the CRL: %w", err)
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return nil, errors.New("crl.pem holds no PEM block")
-	}
-	crl, err := x509.ParseRevocationList(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parsing the CRL: %w", err)
+		return nil, err
 	}
 	listed := map[string]bool{}
 	for _, e := range crl.RevokedCertificateEntries {

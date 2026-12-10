@@ -17,7 +17,7 @@ package main
 //	ban_jail         the ban chain and its INPUT jump in iptables -S (OVPN_BAN, and OVPN_BAN6 with IPv6 on), and for every active row of
 //	                 bans.tsv of that family a "-A CHAIN -s SRC -j DROP" rule, compared source by source (FAIL names the missing ones;
 //	                 a rule without a row is the ban engine's business); bans.tsv readable
-//	crl_age          nextUpdate of pki/crl.pem
+//	crl_age          nextUpdate of pki/crl-bundle.pem, the CRL OpenVPN reads (pki/crl.pem while no bundle exists yet)
 //	cert_expiry      every client certificate, the server certificate and the CA (the scan of the expiry notices)
 //	key_modes        ca.key and server.key 0600 and root-owned; index.txt not world readable (FAIL); users.db: WARN when world
 //	                 readable (measured: openvpn-user creates it 0644 and the login hook, user nobody, reads it), FAIL when world writable

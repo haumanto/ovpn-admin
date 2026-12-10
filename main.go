@@ -146,7 +146,7 @@ var (
 
 	ovpnCrlExpire = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ovpn_crl_expire_days",
-		Help: "days until the nextUpdate of the certificate revocation list (pki/crl.pem), negative when it has expired",
+		Help: "days until the nextUpdate of the certificate revocation list OpenVPN reads (pki/crl-bundle.pem), negative when it has expired",
 	},
 	)
 
@@ -2811,28 +2811,35 @@ func ovpnUserPrepareDb() {
 	}
 }
 
-// easyrsaGenCrl regenerates the CRL with easyrsa (filesystem backend). The error is the caller's to
-// report: a CRL that was not rebuilt means a revoked certificate can still connect.
+// easyrsaGenCrl regenerates the CRL with easyrsa (filesystem backend) and puts it into place as the file
+// OpenVPN reads, pki/crl-bundle.pem (publishCrlBundle), so that every check after it reads the new list. The
+// error is the caller's to report: a CRL that was not rebuilt means a revoked certificate can still connect.
+// A bundle that could not be put into place is logged here and not returned: every caller then reads the
+// bundle (confirmRevokedInCrl, confirmNotRevokedInCrl, crlHasSerial), which fails closed on the old or missing
+// file, or calls crlFix, which publishes again and returns the error.
 func easyrsaGenCrl() error {
 	if _, err := runCommand(*easyrsaDirPath, "", *easyrsaBinPath, "gen-crl"); err != nil {
 		return err
 	}
+	if err := publishCrlBundle(); err != nil {
+		log.Errorf("easyrsa gen-crl: %v", err)
+	}
 	return nil
 }
 
-// crlNextUpdate reads the CRL that OpenVPN uses (pki/crl.pem) and returns its nextUpdate.
+// crlNextUpdate reads the CRL that OpenVPN uses (pki/crl-bundle.pem, readServedCrl) and returns its nextUpdate.
+// While no bundle exists yet it reads pki/crl.pem: that is an existing install whose panel runs this release
+// before its openvpn container has started with it once (the container writes the bundle at every start of a
+// master). The refresh then rebuilds from crl.pem's date, and every rebuild writes the bundle. Only a missing
+// bundle falls back; a bundle that cannot be read or parsed is an error. The revoke and unrevoke checks never
+// fall back (crlHasSerial).
 func crlNextUpdate() (time.Time, error) {
-	data, err := os.ReadFile(*easyrsaDirPath + "/pki/crl.pem")
-	if err != nil {
-		return time.Time{}, fmt.Errorf("reading the CRL: %w", err)
+	crl, err := readServedCrl()
+	if errors.Is(err, os.ErrNotExist) {
+		crl, err = readCrlPem()
 	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return time.Time{}, errors.New("crl.pem holds no PEM block")
-	}
-	crl, err := x509.ParseRevocationList(block.Bytes)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("parsing the CRL: %w", err)
+		return time.Time{}, err
 	}
 	return crl.NextUpdate, nil
 }
@@ -2956,7 +2963,7 @@ func (oAdmin *OvpnAdmin) crlRefreshLoop(firstDelay, interval, retry time.Duratio
 	}
 }
 
-// confirmRevokedInCrl reads the CRL that OpenVPN uses (pki/crl.pem) and checks that it lists the
+// confirmRevokedInCrl reads the CRL that OpenVPN uses (pki/crl-bundle.pem) and checks that it lists the
 // serial of the revoked certificate of username (index.txt flag R). It fails closed: a missing or
 // unreadable CRL, or a serial that is not in it, is an error.
 func confirmRevokedInCrl(username string) error {
@@ -2991,21 +2998,13 @@ func confirmRevokedInKubernetes(username string) error {
 	return checkSerialInCrl(serial, username)
 }
 
-// crlHasSerial reads the CRL file OpenVPN reads (pki/crl.pem) and tells whether it lists serial, and how
-// many entries it has. It is the one place that parses that file for a serial: the revoke check and the
-// unrevoke check both use it.
+// crlHasSerial reads the CRL file OpenVPN reads (pki/crl-bundle.pem, readServedCrl) and tells whether it lists
+// serial, and how many entries it has. It is the one place that parses that file for a serial: the revoke check
+// and the unrevoke check both use it.
 func crlHasSerial(serial *big.Int) (bool, int, error) {
-	data, err := os.ReadFile(*easyrsaDirPath + "/pki/crl.pem")
+	crl, err := readServedCrl()
 	if err != nil {
-		return false, 0, fmt.Errorf("reading the CRL: %w", err)
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		return false, 0, errors.New("crl.pem holds no PEM block")
-	}
-	crl, err := x509.ParseRevocationList(block.Bytes)
-	if err != nil {
-		return false, 0, fmt.Errorf("parsing the CRL: %w", err)
+		return false, 0, err
 	}
 	for _, entry := range crl.RevokedCertificateEntries {
 		if entry.SerialNumber.Cmp(serial) == 0 {
@@ -3015,7 +3014,7 @@ func crlHasSerial(serial *big.Int) (bool, int, error) {
 	return false, len(crl.RevokedCertificateEntries), nil
 }
 
-// checkSerialInCrl checks that the CRL file OpenVPN reads (pki/crl.pem) lists serial.
+// checkSerialInCrl checks that the CRL file OpenVPN reads (pki/crl-bundle.pem) lists serial.
 func checkSerialInCrl(serial *big.Int, username string) error {
 	listed, entries, err := crlHasSerial(serial)
 	if err != nil {
@@ -3203,7 +3202,9 @@ func getOvpnCaCertExpireDate() time.Time {
 
 // https://community.openvpn.net/openvpn/ticket/623
 // crlFix makes pki/ and pki/crl.pem readable for OpenVPN, which reads the CRL as an unprivileged user
-// (nobody). A chmod that fails is an error: a CRL the daemon cannot read is a failed revoke.
+// (nobody), and puts the rebuilt CRL into place as pki/crl-bundle.pem, the file OpenVPN reads from v0.6.0 on
+// (publishCrlBundle, SPEC.md 5.1: a new step after every rebuild). Every rebuild of the CRL ends here. A chmod
+// or a bundle that fails is an error: a CRL the daemon does not read is a failed revoke.
 func crlFix() error {
 	var errs []error
 	if err := os.Chmod(*easyrsaDirPath+"/pki", 0755); err != nil {
@@ -3211,6 +3212,10 @@ func crlFix() error {
 		errs = append(errs, err)
 	}
 	if err := os.Chmod(*easyrsaDirPath+"/pki/crl.pem", 0644); err != nil {
+		log.Error(err)
+		errs = append(errs, err)
+	}
+	if err := publishCrlBundle(); err != nil {
 		log.Error(err)
 		errs = append(errs, err)
 	}

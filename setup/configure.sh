@@ -385,6 +385,13 @@ if [ "${OVPN_ROLE:-master}" = "slave" ]; then
   set -x
 else
   easyrsa gen-crl
+  # v0.6.0 (SPEC.md 3.1, D6; 7.1 S2: gen-crl, then the three generated files, then the start check): pki/server-chain.crt, pki/ca-chain.crt
+  # and pki/crl-bundle.pem, each by the rename of a finished temp file and the CRL bundle last (the order of 7.3 step 6), on every start of a
+  # master, a fresh install and an existing one alike. A failure here does not stop the script: the start check below then refuses and waits,
+  # with its own sentence (D24). A slave generates nothing: the three files come with the sync from its master (6.4).
+  # shellcheck source=pki-generated.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/pki-generated.sh"
+  pki_generated_assemble "${EASY_RSA_LOC}/pki" || echo "ERROR: the generated files of pki/ were not all written (line above); the start check below decides" >&2
   # A master: the key is made with the PKI (above) or by the init command and by nothing else. Missing, or present and not a key: stop.
   # Never created here on an existing PKI, never replaced (SPEC.md 1.2).
   { set +x; } 2>/dev/null
@@ -405,7 +412,8 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 #     by that key, carries the issuer name of its certificates, and whose thisUpdate has passed and nextUpdate has not; no other CRL. Every
 #     "cannot tell" (a file that cannot be read or does not parse, a tool that is missing or fails, the time limit, ...) refuses too.
 #   half 2, the chain check (5.3 point 2): "openssl verify -crl_check_all" of pki/issued/server.crt with the CRLs of half 1, through
-#     pki/root-ca.crt + pki/ca.crt and, while pki/legacy-ca.crt exists, through pki/legacy-ca.crt, must say OK on every chain. It refuses the
+#     pki/root-ca.crt + pki/ca.crt (through pki/ca.crt alone on an install with no root file, which has that one authority) and, while
+#     pki/legacy-ca.crt exists, through pki/legacy-ca.crt, must say OK on every chain. It refuses the
 #     set that half 1 passes and OpenSSL does not apply: a CRL that names its issuer by serial gives error 3 on the chain of legacy-ca.crt.
 # There is no date exception at a start (5.5). A pass prints nothing.
 # A failure is a WAIT, never an exit (D24): nothing below this block runs (no iptables rule, no openvpn), so the VPN port stays closed; the
@@ -432,7 +440,20 @@ case ${crl_set_tool} in /*) ;; *) crl_set_tool=${PWD}/${crl_set_tool} ;; esac
 crl_set_tool=${crl_set_tool}/crl-set-check.sh
 crl_set_hint=' On a master: docker compose -p <project> exec ovpn-admin /app/ovpn-admin --selftest says what is wrong with the bundle. On a slave: wait for the next sync, then look at the master.'
 crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); returns 0 on a pass only
-  local args=(--ca pki/ca-chain.crt --crl pki/crl-bundle.pem --leaf pki/issued/server.crt --chain pki/root-ca.crt:pki/ca.crt) out rc text
+  local args=(--ca pki/ca-chain.crt --crl pki/crl-bundle.pem --leaf pki/issued/server.crt) out rc text f rooted=0
+  # The chain of the issuing certificate (5.3 point 2): pki/root-ca.crt + pki/ca.crt as soon as any root file is in pki/ (7.1: root-ca.crt,
+  # root-crl.pem, root-ca.id), so that a rooted PKI that lost pki/root-ca.crt is refused as before. An install with none of them has one
+  # authority, the self-signed pki/ca.crt, and that is its one chain; it is what pki/ca-chain.crt holds there (setup/pki-generated.sh).
+  for f in root-ca.crt root-crl.pem root-ca.id; do
+    if [ -e "${EASY_RSA_LOC}/pki/${f}" ] || [ -L "${EASY_RSA_LOC}/pki/${f}" ]; then
+      rooted=1
+    fi
+  done
+  if [ "${rooted}" = 1 ]; then
+    args+=(--chain pki/root-ca.crt:pki/ca.crt)
+  else
+    args+=(--chain pki/ca.crt)
+  fi
   if [ -e "${EASY_RSA_LOC}/pki/legacy-ca.crt" ] || [ -L "${EASY_RSA_LOC}/pki/legacy-ca.crt" ]; then
     args+=(--chain pki/legacy-ca.crt)
   fi

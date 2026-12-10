@@ -616,6 +616,11 @@ func (openVPNPKI *OpenVPNPKI) updateCRLOnDisk() (err error) {
 	err = os.WriteFile(fmt.Sprintf("%s/pki/crl.pem", *easyrsaDirPath), crl, 0644)
 	if err != nil {
 		log.Errorf("error write crl.pem:%s", err.Error())
+		return
+	}
+	// the file OpenVPN reads (crlbundle.go); a failure is logged and the checks that read the bundle report it
+	if perr := publishCrlBundle(); perr != nil {
+		log.Errorf("updateCRLOnDisk: %v", perr)
 	}
 	return
 }
