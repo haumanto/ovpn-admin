@@ -53,9 +53,10 @@ silent() { # silent CONTAINER WHAT: no ERROR/WARN line of the start script; no O
   scriptnoise "$1" | head -3 | cut -c1-220 | sed 's/^/  /'
   [ "$n" = 0 ] && [ -z "$extra" ] || fail "$2 is not silent"
 }
-# projstate: every file under the project dir but the client configs (sha256), and the project's containers (id, image, state)
+# projstate: every file under the project dir but the logs that the running VPN writes by itself (state_master/*.log, audit_master/audit.tsv),
+# with its sha256, and the project's containers (id, image, state)
 projstate() {
-  asroot "cd '$D' && find . -type d | sed 's|\$|/|' | sort; find . -type f -print0 | sort -z | xargs -0 sha256sum"
+  asroot "cd '$D' && find . -type d | sed 's|\$|/|' | sort; find . -type f ! -path './state_master/*.log' ! -path './audit_master/audit.tsv' -print0 | sort -z | xargs -0 sha256sum"
   docker ps -a --filter "label=com.docker.compose.project=$PJ" --format '{{.ID}} {{.Image}} {{.State}} {{.Names}}' | sort
 }
 showrun() { # showrun WHAT: the output of the last upsh, without the panel's log lines, indented
