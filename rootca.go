@@ -981,7 +981,9 @@ func (in *rootInstaller) step4() error {
 	if err != nil {
 		return err
 	}
-	// the files as they are on disk, joined as the start script joins them (setup/pki-generated.sh), so that the next start rewrites nothing
+	// the files as they are on disk, joined as the start script joins them (setup/pki-generated.sh), so that the next start rewrites nothing.
+	// The CA file is root-ca.crt, then legacy-ca.crt while it is there, else ca.crt: never ca.crt and legacy-ca.crt together, which carry
+	// one subject and which OpenVPN 2.6.23 and 2.7.10 refuse to load in one CA file (Conductor ruling 1 on t_1f0fe656, measured).
 	var legacy []byte
 	if data, err := os.ReadFile(pkiFile("legacy-ca.crt")); err == nil {
 		legacy = data
@@ -992,9 +994,13 @@ func (in *rootInstaller) step4() error {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return err
 	}
+	caFile := rootJoin(in.b.rootPEM, in.b.caPEM)
+	if legacy != nil {
+		caFile = rootJoin(in.b.rootPEM, legacy)
+	}
 	cands := map[string][]byte{
 		"server-chain.crt": in.b.caPEM,
-		"ca-chain.crt":     rootJoin(in.b.rootPEM, in.b.caPEM, legacy),
+		"ca-chain.crt":     caFile,
 		"crl-bundle.pem":   rootJoin(crl, in.b.crlPEM),
 		"chain-root.pem":   rootJoin(in.b.rootPEM, in.b.caPEM), // for the check of 5.3 point 2 only; never renamed into pki/
 	}

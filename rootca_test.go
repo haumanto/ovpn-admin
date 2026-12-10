@@ -503,10 +503,12 @@ func rootWantInstalled(t *testing.T, e, bundle string, oldCA []byte) {
 	if !bytes.Equal(rtRead(t, filepath.Join(pki, "legacy-ca.crt")), oldCA) {
 		t.Errorf("pki/legacy-ca.crt is not the old self-signed ca.crt")
 	}
-	root, ca, legacy := rtRead(t, filepath.Join(bundle, "root-ca.crt")), rtRead(t, filepath.Join(bundle, "ca.crt")), oldCA
-	if got := rtRead(t, filepath.Join(pki, "ca-chain.crt")); !bytes.Equal(got, rtJoin(root, ca, legacy)) {
-		t.Errorf("pki/ca-chain.crt is not root-ca.crt, then ca.crt, then legacy-ca.crt (3.1)")
+	root, legacy := rtRead(t, filepath.Join(bundle, "root-ca.crt")), oldCA
+	ca := rtRead(t, filepath.Join(bundle, "ca.crt"))
+	if got := rtRead(t, filepath.Join(pki, "ca-chain.crt")); !bytes.Equal(got, rtJoin(root, legacy)) {
+		t.Errorf("pki/ca-chain.crt is not root-ca.crt, then legacy-ca.crt (Conductor ruling 1: the CA file that keeps the old clients)")
 	}
+	rootWantOneCertPerSubject(t, filepath.Join(pki, "ca-chain.crt"))
 	if got := rtRead(t, filepath.Join(pki, "server-chain.crt")); !bytes.Equal(got, ca) {
 		t.Errorf("pki/server-chain.crt is not the root-signed ca.crt alone (3.1: the server never sends two certificates of one key)")
 	}
@@ -696,7 +698,12 @@ func TestRoot_RevocationThroughBothAuthorities(t *testing.T) {
 		t.Fatalf("a client after the root: %v\n%s", err, out)
 	}
 	for _, u := range []string{"olduser", "newuser"} {
+		// BLOCKED on the easy-rsa pin (Conductor ruling 2): newuser is a key-only (D4) certificate, and easy-rsa 3.2.3, the panel image's
+		// version, dies revoking it ("forbid_selfsign - signing_serial"); this row fails there until the panel image pins 3.2.5 or later.
 		if out, err := rootRun(t, e, []string{"EASYRSA_BATCH=1"}, "", "easyrsa", "revoke", u); err != nil {
+			if strings.Contains(out, "forbid_selfsign") {
+				t.Fatalf("revoke %s: BLOCKED on the easy-rsa >= 3.2.5 pin of the panel image (Conductor ruling 2): this easy-rsa cannot revoke a key-only (D4) certificate: %v\n%s", u, err, out)
+			}
 			t.Fatalf("revoke %s: %v\n%s", u, err, out)
 		}
 	}
@@ -837,22 +844,40 @@ func rootGatePKI(t *testing.T) string {
 	return e
 }
 
-// The control: all three root files. The start writes the chain (root, issuing, old) and the bundle (issuing CRL, root CRL) and goes on,
-// silent. Before this card: the start writes the files of one authority and refuses, the root's CRL missing from the bundle (error 3).
+// The control: all three root files. The start writes the chain (root, then the old self-signed certificate: Conductor ruling 1) and the
+// bundle (issuing CRL, root CRL) and goes on, silent. Before this card: the start writes the files of one authority and refuses, the root's
+// CRL missing from the bundle (error 3).
 func TestRootStart_AWholeRootSetStartsWithTheChainAndTheBundleOfTheRoot(t *testing.T) {
 	e := rootGatePKI(t)
 	r := rootStart(t, e, rootStartOpts{withGate: true})
 	rootWantReached(t, r)
 	pki := filepath.Join(e, "pki")
-	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), rtJoin(gateRead(t, "root.crt"), gateRead(t, "ca.crt"), gateRead(t, "legacy.crt")); !bytes.Equal(got, want) {
-		t.Errorf("ca-chain.crt is not root-ca.crt, ca.crt, legacy-ca.crt in that order (3.1)")
+	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), rtJoin(gateRead(t, "root.crt"), gateRead(t, "legacy.crt")); !bytes.Equal(got, want) {
+		t.Errorf("ca-chain.crt is not root-ca.crt, then legacy-ca.crt, in that order (Conductor ruling 1)")
 	}
+	rootWantOneCertPerSubject(t, filepath.Join(pki, "ca-chain.crt"))
 	if got, want := rtRead(t, filepath.Join(pki, "crl-bundle.pem")), rtJoin(gateRead(t, "iss-crl.pem"), gateRead(t, "root-crl.pem")); !bytes.Equal(got, want) {
 		t.Errorf("crl-bundle.pem is not crl.pem, then root-crl.pem (3.1, D8)")
 	}
 	if got := rtRead(t, filepath.Join(pki, "server-chain.crt")); !bytes.Equal(got, gateRead(t, "ca.crt")) {
 		t.Errorf("server-chain.crt is not ca.crt alone")
 	}
+}
+
+// A rooted install without legacy-ca.crt (no client from before the root to keep): the CA file is root-ca.crt, then ca.crt, the chain rule's
+// own shape, and the start goes on. Before this card: the start writes the files of one authority and refuses (error 3).
+func TestRootStart_WithoutLegacyTheCAFileIsTheRootThenTheIssuingCertificate(t *testing.T) {
+	e := rootGatePKI(t)
+	if err := os.Remove(filepath.Join(e, "pki", "legacy-ca.crt")); err != nil {
+		t.Fatal(err)
+	}
+	r := rootStart(t, e, rootStartOpts{withGate: true})
+	rootWantReached(t, r)
+	pki := filepath.Join(e, "pki")
+	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), rtJoin(gateRead(t, "root.crt"), gateRead(t, "ca.crt")); !bytes.Equal(got, want) {
+		t.Errorf("without legacy-ca.crt, ca-chain.crt is not root-ca.crt, then ca.crt")
+	}
+	rootWantOneCertPerSubject(t, filepath.Join(pki, "ca-chain.crt"))
 }
 
 // All-or-nothing: one root file deleted at a time; the start waits and its line names that file; no generated file is written (never the
@@ -952,6 +977,24 @@ func rtJoin(parts ...[]byte) []byte {
 		}
 	}
 	return out
+}
+
+// rootWantOneCertPerSubject: no two certificates of the CA file carry one subject. OpenVPN 2.6.23 and 2.7.10 refuse such a file at start
+// ("Cannot load CA certificate file ... (entry 3 did not validate)", "Exiting due to fatal error"), measured with root-ca.crt, ca.crt and
+// legacy-ca.crt in one file (Conductor ruling 1 on t_1f0fe656).
+func rootWantOneCertPerSubject(t *testing.T, path string) {
+	t.Helper()
+	seen := map[string]int{}
+	for i, b := range rootPEMBlocks(t, path) {
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			t.Fatalf("certificate %d of %s does not parse: %v", i+1, path, err)
+		}
+		if j, ok := seen[string(c.RawSubject)]; ok {
+			t.Errorf("certificates %d and %d of %s carry one subject (%s): OpenVPN refuses that CA file at start and exits", j, i+1, filepath.Base(path), c.Subject)
+		}
+		seen[string(c.RawSubject)] = i + 1
+	}
 }
 
 // rtKeyOnly: every authorityKeyIdentifier line (of section sec, when given) names no issuer, and there is at least one.

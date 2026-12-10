@@ -7,8 +7,13 @@
 #
 # What is written (3.1). With a root (root-ca.crt, root-crl.pem and root-ca.id all in pki/, put there by the installer, 7.3):
 #   server-chain.crt  ca.crt, and nothing else                         (3.1: "ca.crt, and nothing else")
-#   ca-chain.crt      root-ca.crt, then ca.crt, then legacy-ca.crt while it is there
+#   ca-chain.crt      root-ca.crt, then legacy-ca.crt while it is there, else root-ca.crt, then ca.crt (Conductor ruling 1 on t_1f0fe656)
 #   crl-bundle.pem    crl.pem, then root-crl.pem
+# Why ca-chain.crt never holds ca.crt and legacy-ca.crt together: both carry the subject of the issuing CA, and OpenVPN 2.6.23 and 2.7.10
+# refuse such a CA file at start ("Cannot load CA certificate file ... (entry 3 did not validate)", then "Exiting due to fatal error").
+# legacy-ca.crt takes the place of ca.crt while it is there: a client from before the root sends the old self-signed certificate with its
+# own and names it by serial, so the server needs that certificate as an anchor; with root-ca.crt + ca.crt the server refuses it
+# ("self-signed certificate in certificate chain"). Measured on both daemons with an old, a new, and two revoked clients.
 # With none of the three root files (one authority, an install that has no root yet): server-chain.crt and ca-chain.crt are ca.crt, and
 # crl-bundle.pem is crl.pem, byte for byte. With one or two of them nothing is written (all or none).
 # Nothing is signed or regenerated here: each file is a join of what easy-rsa and the installer already wrote. The root key is never read.
@@ -73,10 +78,11 @@ pki_generated_assemble() {
     pki_generated_put "${pki}" crl-bundle.pem "${pki}/crl.pem" || return 1
     return 0
   fi
-  # a root (3.1): root-ca.crt, then ca.crt, then legacy-ca.crt while it is there; crl.pem, then root-crl.pem
-  chain=("${pki}/root-ca.crt" "${pki}/ca.crt")
+  # a root: root-ca.crt, then legacy-ca.crt while it is there, else ca.crt (never both, see the head of this file); crl.pem, then root-crl.pem
   if [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; then
-    chain+=("${pki}/legacy-ca.crt")
+    chain=("${pki}/root-ca.crt" "${pki}/legacy-ca.crt")
+  else
+    chain=("${pki}/root-ca.crt" "${pki}/ca.crt")
   fi
   pki_generated_put "${pki}" ca-chain.crt "${chain[@]}" || return 1
   # last: the file OpenVPN reads at every connection (7.3 step 6, "the CRL bundle last")
