@@ -1,3 +1,12 @@
+# easy-rsa: PINNED to exactly this upstream release. The version is set here and nowhere else (the stages below re-declare it
+# without a default). FLOOR 3.2.5: v0.6.0 issues key-only certificates (D4: authorityKeyIdentifier = keyid, no issuer serial), and
+# easy-rsa 3.2.3, Alpine 3.23's package, refuses to revoke one ("easyrsa revoke" dies with "forbid_selfsign - signing_serial").
+# 3.2.5 is not packaged for Alpine 3.23, so the release tarball is fetched and checked against EASYRSA_SHA256 (the build fails on a
+# mismatch); OpenSSL stays Alpine 3.23's. Same files as Alpine 3.24's easy-rsa-3.2.5-r0, except that the release fills in the
+# version that "easyrsa --version" prints. To bump: set both lines (sha256 of EasyRSA-<version>.tgz from the GitHub release), never lower.
+ARG EASYRSA_VERSION=3.2.5
+ARG EASYRSA_SHA256=662ee3b453155aeb1dff7096ec052cd83176c460cfa82ac130ef8568ec4df490
+
 FROM node:24-alpine AS frontend-builder
 WORKDIR /app
 COPY frontend/package.json frontend/package-lock.json ./
@@ -51,9 +60,26 @@ RUN set -eu; \
       go build -trimpath -ldflags '-linkmode external -extldflags "-static -s" -s -w' -o /out/openvpn-user .; \
     fi
 
+# easy-rsa: the pinned release (EASYRSA_VERSION, at the top of this file), checked against its sha256 before it is unpacked. Only the
+# files Alpine's package installs are kept (easyrsa, openssl-easyrsa.cnf, vars.example, x509-types/). Plain files, any build platform.
+FROM --platform=$BUILDPLATFORM alpine:3.23 AS easyrsa-fetch
+ARG EASYRSA_VERSION
+ARG EASYRSA_SHA256
+RUN set -eu; \
+    wget -q -O /tmp/easyrsa.tgz "https://github.com/OpenVPN/easy-rsa/releases/download/v${EASYRSA_VERSION}/EasyRSA-${EASYRSA_VERSION}.tgz"; \
+    echo "${EASYRSA_SHA256}  /tmp/easyrsa.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/easyrsa.tgz -C /tmp; \
+    src="/tmp/EasyRSA-${EASYRSA_VERSION}"; \
+    mkdir -p /out/easy-rsa; \
+    cp -R "${src}/easyrsa" "${src}/openssl-easyrsa.cnf" "${src}/vars.example" "${src}/x509-types" /out/easy-rsa/; \
+    chmod 0755 /out/easy-rsa/easyrsa; \
+    grep -qx "EASYRSA_version=\"${EASYRSA_VERSION}\"" /out/easy-rsa/easyrsa
+
 FROM alpine:3.23
+ARG EASYRSA_VERSION
 WORKDIR /app
 COPY --from=backend-builder /app/ovpn-admin /app
+COPY --from=easyrsa-fetch /out/easy-rsa /usr/share/easy-rsa
 # sqlite: ovpn-admin fixes users.db rows migrated from openvpn-user <= 1.0.4 (secret IS NULL) at startup
 # iptables: provides iptables and ip6tables for "ovpn-admin --selftest" (admin_fence and ban_jail read the firewall of the shared
 # network namespace, network_mode: service:openvpn); the panel only ever runs -C and -S, it never changes a rule
@@ -64,9 +90,12 @@ COPY --from=backend-builder /app/ovpn-admin /app
 # "apk upgrade zlib": the base image snapshot can carry a zlib older than the branch (CVE-2026-4738, fixed in 1.4-r0) and
 # "apk add" does not upgrade a package that is already installed. Upgrading only the named package changes nothing else.
 # "apk upgrade busybox": same reason, for CVE-2026-140044 (fixed in 1.37.0-r31 on Alpine 3.23, 1.37.0-r32 on 3.24).
-RUN apk add --update bash easy-rsa openssl "openvpn=2.6.23-r1" coreutils sqlite iptables && \
+# easy-rsa is NOT an apk here (Alpine 3.23 has only 3.2.3, see EASYRSA_VERSION at the top); "openssl" is the one it runs. The build
+# fails unless "easyrsa --version" reports exactly the pinned version.
+RUN apk add --update bash openssl "openvpn=2.6.23-r1" coreutils sqlite iptables && \
     apk upgrade zlib && \
     apk upgrade busybox && \
     ln -s /usr/share/easy-rsa/easyrsa /usr/local/bin && \
+    easyrsa --version | grep -Eq "^Version:[[:space:]]+${EASYRSA_VERSION}\$" && \
     rm -rf /tmp/* /var/tmp/* /var/cache/apk/* /var/cache/distfiles/*
 COPY --from=openvpn-user-builder /out/openvpn-user /usr/local/bin/openvpn-user
