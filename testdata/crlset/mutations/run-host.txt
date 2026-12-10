@@ -1,0 +1,331 @@
+openssl: OpenSSL 3.5.5 27 Jan 2026 (Library: OpenSSL 3.5.5 27 Jan 2026)
+baseline:
+  exit 0  subtests passed: 85  skipped: 0  failed: 0
+
+== M1a  [rule 1]  a certificate that is not a CA is accepted
+   was:  [ "$is_ca" = 1 ] || cannot
+   now:  true || cannot
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/ca_file_certificate_that_is_not_a_ca
+
+== M1b  [rule 1]  a block that is not a certificate is not turned away by its label
+   was:  [ "$first" = "-----BEGIN CERTIFICATE-----" ] ||
+   now:  true ||
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/ca_file_block_that_is_a_crl
+
+== M1c  [rule 1]  openssl failing on a certificate is not a refusal
+   was:  1) cannot "certificate $i of the CA file $CA_S does not parse as a certificate" ;;
+   now:  1) : ;;
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/ca_block_that_does_not_parse
+
+== M1d  [rule 1]  openssl ending with an unexpected status on a certificate is not a refusal
+   was:  *) cannot "openssl ended with status $SSL_RC on certificate $i of the CA file $CA_S, which the check does not expect" ;;
+   now:  *) : ;;
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetOpenSSLTrouble/l_openssl_stub_ends_3
+     TestCRLSetOpenSSLTrouble/l_openssl_stub_killed_by_a_signal
+
+== M1e  [rule 1]  text outside the PEM blocks is tolerated
+   was:  problem("stray " NR)
+   now:  next
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetFixtureRows/ca_file_with_text_outside_pem_blocks
+     TestCRLSetFixtureRows/crl_file_with_text_outside_pem_blocks
+
+== M2a  [rule 2]  an empty CRL file is not refused for being empty
+   was:  [ "$CRL_N" -ge 1 ] || refuse
+   now:  true || refuse
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/e_empty_crl_file
+
+== M2b  [rule 2]  a block of the CRL file that is not a CRL is not turned away by its label
+   was:  [ "$first" = "-----BEGIN X509 CRL-----" ] ||
+   now:  true ||
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/crl_file_block_that_is_a_certificate
+
+== M2c  [rule 2]  a CRL block that does not parse is not a refusal
+   was:  1) cannot "CRL $j of the CRL file $CRL_S does not parse as a CRL" ;;
+   now:  1) : ;;
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/crl_block_that_does_not_parse
+
+== M2d  [rule 2]  a cut-off PEM block is not noticed
+   was:  if (inblk) problem("unterminated " n)
+   now:  if (0) problem("unterminated " n)
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetFixtureRows/f_crl_file_cut_off_inside_a_pem_block
+     TestCRLSetFixtureRows/ca_file_cut_off_inside_a_pem_block
+
+== M3a  [rule 3]  the signature is not verified: a CRL whose issuer name matches counts as signed
+   was:  [ "$saw_ok" = 1 ] && [ "$saw_bad" = 0 ] && [ "$saw_type" = 0 ] && [ "$SSL_RC" = 0 ]; then
+   now:  true; then
+   CAUGHT: suite exit 1, 10 failing subtests:
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_other_kind_of_key
+     TestCRLSetFixtureRows/j_imposter_in_place_of_root
+     TestCRLSetFixtureRows/j_imposter_as_a_third_crl
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_nothing_and_0
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_but_status_1
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_and_verify_failure_together
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_some_other_words_and_status_1
+     TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused
+
+== M3b  [rule 3]  the verdict of openssl crl -verify is read from the exit status alone (0 = signed)
+   was:  [ "$saw_ok" = 1 ] && [ "$saw_bad" = 0 ] && [ "$saw_type" = 0 ] && [ "$SSL_RC" = 0 ]; then
+   now:  [ "$SSL_RC" = 0 ]; then
+   CAUGHT: suite exit 1, 3 failing subtests:
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_nothing_and_0
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_OK_and_verify_failure_together
+
+== M3c  [rule 3]  the issuer name is not compared with the subject of the key
+   was:  if [ "${CRL_ISSUER[j]}" = "${KEY_SUBJ[k]}" ]; then
+   now:  if true; then
+   CAUGHT: suite exit 1, 33 failing subtests:
+     TestCRLSetFixtureRows/control_two_crls_one_per_key
+     TestCRLSetFixtureRows/control_crl_order_does_not_matter
+     TestCRLSetFixtureRows/control_ca_order_does_not_matter
+     TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls
+     TestCRLSetFixtureRows/same_certificate_twice_is_one_key
+     TestCRLSetFixtureRows/many_certificates_many_keys
+     TestCRLSetFixtureRows/a_root_crl_only
+     TestCRLSetFixtureRows/b_issuing_crl_only
+     TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+     TestCRLSetFixtureRows/d_unrelated_crl_as_a_third
+     TestCRLSetFixtureRows/g_two_crls_of_one_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl
+     ... and 21 more
+
+== M3d  [rule 3]  the date is not checked: an expired CRL passes
+   was:  if [ "${CRL_NEXT[j]}" -lt "$NOW" ]; then
+   now:  if [ 1 -lt 0 ]; then
+   CAUGHT: suite exit 1, 3 failing subtests:
+     TestCRLSetFixtureRows/h_expired_issuing_crl
+     TestCRLSetFixtureRows/h_expired_root_crl
+     TestCRLSetNoDateException/environment_cannot_admit_an_expired_crl
+
+== M3e  [rule 3]  a CRL that expires in the future is refused (the date comparison turned round)
+   was:  if [ "${CRL_NEXT[j]}" -lt "$NOW" ]; then
+   now:  if [ "${CRL_NEXT[j]}" -gt "$NOW" ]; then
+   CAUGHT: suite exit 1, 30 failing subtests:
+     TestCRLSetFixtureRows/control_two_crls_one_per_key
+     TestCRLSetFixtureRows/control_crl_order_does_not_matter
+     TestCRLSetFixtureRows/control_ca_order_does_not_matter
+     TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls
+     TestCRLSetFixtureRows/same_certificate_twice_is_one_key
+     TestCRLSetFixtureRows/many_certificates_many_keys
+     TestCRLSetFixtureRows/a_root_crl_only
+     TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+     TestCRLSetFixtureRows/d_unrelated_crl_as_a_third
+     TestCRLSetFixtureRows/g_two_crls_of_one_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl
+     TestCRLSetFixtureRows/h_expired_root_crl
+     ... and 18 more
+
+== M3f  [rule 3]  every certificate is its own key: a shared key demands one CRL per certificate
+   was:  if [ -z "${KEY_OF_BODY[$body]:-}" ]; then
+   now:  if true; then
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/one_key_two_subjects
+
+== M3g  [rule 3]  certificates of one key may have different subjects
+   was:  if [ "${CERT_SUBJ[h]}" != "${KEY_SUBJ[k]}" ]; then
+   now:  if false; then
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/one_key_two_subjects
+
+== M3h  [rule 3]  a key with no CRL is not refused
+   was:  if [ "$count" -eq 0 ]; then
+   now:  if false; then
+   CAUGHT: suite exit 1, 12 failing subtests:
+     TestCRLSetFixtureRows/a_root_crl_only
+     TestCRLSetFixtureRows/b_issuing_crl_only
+     TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+     TestCRLSetFixtureRows/i_one_more_ca_certificate_without_a_crl
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_other_kind_of_key
+     TestCRLSetFixtureRows/j_imposter_in_place_of_root
+     TestCRLSetFixtureRows/right_key_wrong_name_does_not_serve_the_key
+     TestCRLSetFixtureRows/position_of_the_certificate_in_a_32_certificate_file
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_says_verify_failure_and_ends_0_like_openssl_3_0
+     TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused
+     TestCRLSetDeadline/control_a_rule_refusal_is_unchanged_by_the_deadline
+
+== M3i  [rule 3]  only the first certificate's key is looked at (the loop over the keys stops one short)
+   was:  while [ "$k" -le "$NKEYS" ]; do
+  first=${KEY_FIRST[k]}
+   now:  while [ "$k" -le 1 ]; do
+  first=${KEY_FIRST[k]}
+   CAUGHT: suite exit 1, 16 failing subtests:
+     TestCRLSetFixtureRows/a_root_crl_only
+     TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+     TestCRLSetFixtureRows/g_two_crls_of_one_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl
+     TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key
+     TestCRLSetFixtureRows/i_one_more_ca_certificate_without_a_crl
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_same_kind_of_key
+     TestCRLSetFixtureRows/j_imposter_in_place_of_issuing_other_kind_of_key
+     TestCRLSetFixtureRows/third_copy_of_one_of_the_two_crls
+     TestCRLSetFixtureRows/right_key_wrong_name_does_not_serve_the_key
+     TestCRLSetFixtureRows/one_key_two_subjects
+     ... and 4 more
+
+== M4a  [rule 4]  a CRL that is signed by none of the keys is not refused
+   was:  if [ "$signed" = 0 ]; then
+   now:  if false; then
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetFixtureRows/d_unrelated_crl_as_a_third
+     TestCRLSetFixtureRows/j_imposter_as_a_third_crl
+
+== M4b  [rule 4]  a second CRL of one key is not refused
+   was:  if [ "$count" -gt 1 ]; then
+   now:  if [ "$count" -gt 99 ]; then
+   CAUGHT: suite exit 1, 4 failing subtests:
+     TestCRLSetFixtureRows/g_two_crls_of_one_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key
+     TestCRLSetFixtureRows/third_copy_of_one_of_the_two_crls
+
+== M5a  [rule x]  the temp directory is not removed
+   was:  rm -rf -- "$WORK" 2>/dev/null || true
+   now:  : 
+   CAUGHT: suite exit 1, 74 failing subtests:
+     TestCRLSetFixtureRows/control_two_crls_one_per_key
+     TestCRLSetFixtureRows/control_crl_order_does_not_matter
+     TestCRLSetFixtureRows/control_ca_order_does_not_matter
+     TestCRLSetFixtureRows/upgraded_install_three_certs_two_keys_two_crls
+     TestCRLSetFixtureRows/same_certificate_twice_is_one_key
+     TestCRLSetFixtureRows/many_certificates_many_keys
+     TestCRLSetFixtureRows/a_root_crl_only
+     TestCRLSetFixtureRows/b_issuing_crl_only
+     TestCRLSetFixtureRows/c_unrelated_crl_in_place_of_issuing
+     TestCRLSetFixtureRows/d_unrelated_crl_as_a_third
+     TestCRLSetFixtureRows/e_empty_crl_file
+     TestCRLSetFixtureRows/f_crl_file_cut_off_inside_a_pem_block
+     ... and 62 more
+
+== M5b  [rule x]  the OpenSSL environment is not cleared (OPENSSL_CONF is the caller's)
+   was:  OPENSSL_CONF=/dev/null
+   now:  OPENSSL_CONF=${OPENSSL_CONF:-/dev/null}
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetEnvironmentDoesNotChangeTheVerdict/pass_stays_a_pass
+     TestCRLSetEnvironmentDoesNotChangeTheVerdict/imposter_stays_refused
+
+== M5c  [rule x]  an unknown argument is ignored (so an --allow-expired could be added by a caller)
+   was:        cannot "unknown argument \"$(clean "$1")\" (usage: crl-set-check.sh --ca <CA file> --crl <CRL file>)"
+   now:        shift
+   CAUGHT: suite exit 1, 3 failing subtests:
+     TestCRLSetNoDateException/allow_expired_flag_is_not_an_argument
+     TestCRLSetArguments/positional
+     TestCRLSetArguments/equals_form
+
+== M5d  [rule x]  the status of the signature check is not looked at
+   was:  if [ "$SSL_RC" != 0 ] && [ "$SSL_RC" != 1 ]; then
+        cannot "openssl ended with status $SSL_RC while it checked
+   now:  if false; then
+        cannot "openssl ended with status $SSL_RC while it checked
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_status_3
+     TestCRLSetOpenSSLTrouble/l_openssl_wrapper_breaks_only_the_signature_check_verify_failure_but_status_3
+
+== M4c  [rule 4]  an expired CRL of a key is ignored once a signed CRL of that key has been counted (the verifier's mutant)
+   was:      if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))
+   now:      if [ -n "${SIGNED["$j,$k"]:-}" ] && { [ "$count" -eq 0 ] || [ "${CRL_NEXT[j]}" -ge "$NOW" ]; }; then
+      count=$((count + 1))
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key
+
+== M4d  [rule 4]  an expired CRL is never counted as a CRL of its key (so it is never a second one)
+   was:      if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))
+   now:      if [ -n "${SIGNED["$j,$k"]:-}" ] && [ "${CRL_NEXT[j]}" -ge "$NOW" ]; then
+      count=$((count + 1))
+   CAUGHT: suite exit 1, 5 failing subtests:
+     TestCRLSetFixtureRows/h_expired_issuing_crl
+     TestCRLSetFixtureRows/h_expired_root_crl
+     TestCRLSetFixtureRows/h_expired_issuing_crl_after_the_valid_one_of_the_same_key
+     TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key
+     TestCRLSetNoDateException/environment_cannot_admit_an_expired_crl
+
+== M4e  [rule 4]  an expired CRL of a key is ignored unless it is the last CRL of the file (position decides: the verifier's mutant the other way round)
+   was:      if [ -n "${SIGNED["$j,$k"]:-}" ]; then
+      count=$((count + 1))
+   now:      if [ -n "${SIGNED["$j,$k"]:-}" ] && { [ "${CRL_NEXT[j]}" -ge "$NOW" ] || [ "$j" -eq "$CRL_N" ]; }; then
+      count=$((count + 1))
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetFixtureRows/h_expired_root_crl
+     TestCRLSetFixtureRows/h_expired_issuing_crl_before_the_valid_one_of_the_same_key
+
+== M6a  [rule x]  the watchdog never fires (it waits for the script to end instead of for the limit)
+   was:    while [ "$SECONDS" -lt "$end" ]; do
+   now:    while true; do
+   CAUGHT: suite exit 1, 6 failing subtests:
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl
+     TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit
+     TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored
+
+== M6b  [rule x]  the limit is ten times longer
+   was:  CHECK_LIMIT=120
+   now:  CHECK_LIMIT=1200
+   CAUGHT: suite exit 1, 7 failing subtests:
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl
+     TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit
+     TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored
+     TestCRLSetDeadlineLimitIsPinned
+
+== M6c  [rule x]  a timeout is reported as a rule refusal (exit 1) and not as cannot-tell
+   was:  cannot "the check did not finish within $CHECK_LIMIT seconds"
+   now:  refuse "the check did not finish within $CHECK_LIMIT seconds"
+   CAUGHT: suite exit 1, 6 failing subtests:
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl
+     TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit
+     TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored
+
+== M6d  [rule x]  the child is killed alone, not with its process group (the wrapper that started something leaves it behind)
+   was:  kill -KILL -- "-$p" 2>/dev/null
+   now:  :
+   CAUGHT: suite exit 1, 2 failing subtests:
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+     TestCRLSetDeadline/terminated_from_outside_while_openssl_hangs_leaves_nothing_running
+
+== M6e  [rule x]  the handler of SIGUSR1 is not there (the signal would end the script with no line)
+   was:  trap 'deadline' USR1
+   now:  :
+   CAUGHT: suite exit 1, 5 failing subtests:
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check
+     TestCRLSetDeadline/deadline_openssl_hangs_on_the_signature_check_and_has_a_child
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_certificate
+     TestCRLSetDeadline/deadline_openssl_hangs_on_reading_a_crl
+     TestCRLSetDeadline/deadline_every_call_is_late_and_together_they_pass_the_limit
+
+== M6f  [rule x]  the file the watchdog leaves is not looked at (a script that cannot trap SIGUSR1 learns nothing)
+   was:  [ ! -e "$WORK/deadline" ] || deadline
+   now:  :
+   CAUGHT: suite exit 1, 1 failing subtests:
+     TestCRLSetDeadline/deadline_when_the_caller_started_it_with_sigusr1_ignored
+
+== M6g  [rule x]  the watchdog is not stopped when the script ends
+   was:  for p in "$CHILD" "$WD"; do
+   now:  for p in "$CHILD"; do
+   CAUGHT: suite exit 1, 3 failing subtests:
+     TestCRLSetDeadline/control_a_late_signature_check_inside_the_limit_passes
+     TestCRLSetDeadline/control_a_wrapper_that_adds_nothing_passes
+     TestCRLSetDeadline/terminated_from_outside_while_openssl_hangs_leaves_nothing_running
+
+SUMMARY: 34 variants run, 34 caught, 0 not caught (the variants listed in MAPPING.md; not a claim about every possible mistake)
+finished

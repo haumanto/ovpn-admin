@@ -1,0 +1,21 @@
+OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)
+
+$ openssl crl -in good2.crl -noout -verify -CAfile cert2.pem   # the issuing CRL, the issuing certificate: must verify
+verify OK
+exit status: 0
+
+$ openssl crl -in impsame2.crl -noout -verify -CAfile cert2.pem   # same name and key identifier, another RSA key: must not verify
+verify failure
+exit status: 0
+
+$ openssl crl -in impother2.crl -noout -verify -CAfile cert2.pem   # same name and key identifier, an EC key against an RSA key: must not verify
+<id>:error:068000C8:asn1 encoding routines:ASN1_item_verify_ctx:wrong public key type:<src>:
+exit status: 1
+
+$ openssl crl -in good1.crl -noout -verify -CAfile cert2.pem   # the root's CRL against the issuing certificate: other name, no issuer found
+Error getting CRL issuer certificate
+exit status: 1
+
+$ openssl crl -in good2.crl -noout -verify -key issuing.pub   # -key does not verify (it names a signing key)
+Error getting CRL issuer certificate
+exit status: 1

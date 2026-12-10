@@ -1,0 +1,8 @@
+# After the mutation runs (2026-12-09): the script was restored in each of the three scratch roots the runs worked in, and is byte-identical to the
+# script of the repository. `sha256sum setup/crl-set-check.sh` of the repository, and of each scratch root after its run:
+d711205a0970bebccb6904508798730ab5d23267c4a2c06315bc14a6f99ccf90  setup/crl-set-check.sh                (the repository)
+d711205a0970bebccb6904508798730ab5d23267c4a2c06315bc14a6f99ccf90  <scratch root of run-host.txt>/setup/crl-set-check.sh
+d711205a0970bebccb6904508798730ab5d23267c4a2c06315bc14a6f99ccf90  <scratch root of run-go-container.txt>/setup/crl-set-check.sh
+d711205a0970bebccb6904508798730ab5d23267c4a2c06315bc14a6f99ccf90  <scratch root of run-alpine-3.24.txt>/setup/crl-set-check.sh
+# The runs never touched the repository: run-mutations.sh works on a copy of setup/ and testdata/crlset/. The suite on the script as committed is
+# host.txt, go-container.txt, go-container-nonroot.txt, alpine-3.24.txt and alpine-3.24-nonroot.txt, all run on this same script (sha256 above).
