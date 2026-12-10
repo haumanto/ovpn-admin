@@ -246,6 +246,7 @@ var (
 // rootSharedBundle is one bundle for the issuing key of rootV051 (every copy has that key): made from the request of the first install.
 func rootSharedBundle(t *testing.T) string {
 	t.Helper()
+	rootTestTools(t) // a host without easy-rsa skips here, before the Once (a skip inside it would leave the bundle unmade for later rows)
 	rootBundleOnce.Do(func() {
 		e := rootV051(t)
 		if r := rootCLI(t, e, "--root-request"); r.code != 0 {
