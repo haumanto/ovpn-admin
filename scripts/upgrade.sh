@@ -14,6 +14,17 @@
 # BEFORE the backup unless --accept-client-reissue is given (--yes does not stand in for it); with it, the script runs the init command itself
 # (setup/tls-crypt-v2-init.sh) after the backup and the build and before the ordered start.
 #
+# v0.6.0 (the offline root; UPGRADING.md, v0.5.0 to v0.6.0, steps 6 and 8): two more modes, each one command.
+#   --root-request   builds the new images and runs the panel binary's --root-request in the new panel image beside the running stack: it
+#                    writes pki/reqs/ca.req and prints its SHA-256 for the ceremony. Nothing is stopped, recreated or backed up.
+#   --root-bundle DIR --root-fingerprint HEX
+#                    installs the bundle of the ceremony, in this order: the installer's --root-check (nothing changes when it refuses), the
+#                    backup, the panel stopped, the installer's --root-install while the VPN of the old version still runs, then openvpn and
+#                    ovpn-admin recreated together, the management interface and /ping. The installer (rootca.go, SPEC.md 7.3) keeps the
+#                    journal, the backup directory of the server renewal and the step-3 test; this script adds no step of its own between
+#                    them. A stop at any point is finished by running the same command again; the one exception, a stop inside step 3, is
+#                    refused by the installer with the backup directory named, and the restore it names is done by hand (SPEC.md 7.3, D13).
+#
 # Environment (optional): ALPINE_VERSION pins the Alpine base of the openvpn image (Dockerfile.openvpn ARG ALPINE_VERSION, default 3.24).
 # A host with an old libseccomp (CentOS 7, libseccomp 2.3.1) needs ALPINE_VERSION=3.23: see README.md, Configuration. Set, it is passed as
 # --build-arg to the build below and printed in the plan; unset or empty, the build command has no argument and is the same as in every
@@ -44,6 +55,18 @@ EASYRSA_DIR=""
 # optional pin of the Alpine base of the openvpn image, read from the environment the way OVPN_POOL_RANGE is (there is no flag for it);
 # empty = no build argument
 ALPINE_PIN="${ALPINE_VERSION:-}"
+# v0.6.0, the offline root: MODE is "" (the upgrade of every release), root-request (11.1 step 6) or root-install (11.1 step 8)
+MODE=""
+MODE_REQ=0
+ROOT_BUNDLE_ARG=""
+ROOT_FP=""
+# the bundle directory: absolute on the host (ROOT_BUNDLE_DIR) and as the panel container sees it (ROOT_BUNDLE_IN), set by check_root_mode
+ROOT_BUNDLE_DIR=""
+ROOT_BUNDLE_IN=""
+# where the ovpn-admin service mounts the easy-rsa directory; the panel binary's paths are inside it (EASYRSA_PATH of the shipped file)
+PANEL_EASYRSA_TARGET="/mnt/easyrsa"
+PANEL_EASYRSA_RAW=""
+OVPN_EASYRSA_RAW=""
 
 # bind-mount sources (relative to the project dir) that are backed up; detected from the compose file
 SOURCES=()
@@ -94,6 +117,36 @@ Options:
                           new config. Needed only while the data has a PKI and no pki/tls-crypt-v2-server.key. --yes does not stand in for it
   --yes                   do not ask for confirmation
   -h, --help              this text
+
+v0.6.0, the offline root (UPGRADING.md, v0.5.0 to v0.6.0; docs/ROOT-CA.md). Two runs of this script, with the ceremony between them:
+  --root-request          step 6: build the new images and write the request of the issuing key (pki/reqs/ca.req); its SHA-256
+                          is printed for the ceremony. The stack keeps running on the old version: nothing is stopped,
+                          recreated or backed up. Do not run "docker compose up" yourself until --root-bundle has finished.
+  --root-bundle DIR       step 8: install the bundle of the ceremony. DIR is the root-bundle directory, copied inside the
+                          easy-rsa directory first (easyrsa_master/root-in/root-bundle); a relative DIR is taken from the
+                          project dir. Needs --root-fingerprint
+  --root-fingerprint HEX  the SHA-256 of the bundle's root-ca.crt, from your paper (64 hex digits)
+
+  What --root-bundle does, in this order: the installer's --root-check in the image of step 6 (it stops here, with
+  nothing changed, if the bundle or the PKI is wrong); the backup; the panel stopped; the installer, while the VPN of
+  the old version keeps serving; then openvpn and ovpn-admin recreated together on the new images.
+
+  Your users keep their config files. A config file handed out before the upgrade is meant to keep working: the
+  server keeps the old CA certificate as a second anchor. Each connected tunnel drops once, when openvpn is recreated
+  at the end, and a client that retries (the downloaded files do) connects again. On the test lab an old client
+  connected before, during and after the upgrade, and its tunnel was back about 15 seconds after the drop.
+
+  The command is finished when it ends with status 0 and prints "Upgrade to <version> finished". If it stops before
+  that, for any reason, run the same command again: it finishes what was begun. One exception: if that run refuses
+  and names a backup directory (pki/server-backup-<digits>), the stop came while the server certificate was being
+  renewed. Stop the stack, restore that directory as the refusal says, remove the leftover files it lists, and run
+  the same command again. Do not delete or rename that backup directory. To go back instead: UPGRADING.md, step 14.
+
+  The transition: after the upgrade the server still trusts the old self-signed CA certificate, so that the files
+  from before the root keep working. The installer prints how many certificates keep it open. This script does not
+  close it, and this version does not close it by itself either (SPEC.md D22, the close at a start with that count at
+  zero, is not built). The renewal of the server certificate that the installer made is closed by step 10 of the
+  note: Confirm it in the panel once you have seen a client connect.
 
 Environment:
   ALPINE_VERSION          optional; the Alpine base of the openvpn image, passed to the build as
@@ -238,7 +291,11 @@ on_exit() {
   local rc=$?
   if [[ $rc -ne 0 ]]; then
     printf '\nFAILED during stage: %s (exit code %s)\n' "$STAGE" "$rc" >&2
-    if [[ $BACKUP_DONE -eq 1 ]]; then
+    if [[ "$MODE" == root-install && $BACKUP_DONE -eq 1 ]]; then
+      print_root_resume
+    elif [[ -n "$MODE" ]]; then
+      log "No backup was taken, and this script changed no file of the install. Follow the message above." >&2
+    elif [[ $BACKUP_DONE -eq 1 ]]; then
       print_rollback
     else
       log "No backup was taken and nothing was changed, so there is nothing to roll back." >&2
@@ -263,6 +320,9 @@ while [[ $# -gt 0 ]]; do
     --previous-ref)   need_value "$@"; PREVIOUS_REF=$2; shift 2 ;;
     --backup-only)    BACKUP_ONLY=1; shift ;;
     --accept-client-reissue) ACCEPT_REISSUE=1; shift ;;
+    --root-request)   MODE_REQ=1; shift ;;
+    --root-bundle)    need_value "$@"; ROOT_BUNDLE_ARG=$2; shift 2 ;;
+    --root-fingerprint) need_value "$@"; ROOT_FP=$2; shift 2 ;;
     --dry-run)        DRY_RUN=1; shift ;;
     --yes)            ASSUME_YES=1; shift ;;
     -h|--help)        usage; exit 0 ;;
@@ -276,6 +336,26 @@ done
 [[ "$TARGET_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--target-version may only contain letters, digits, . _ and -"
 [[ "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--project-name must be lowercase letters, digits, - or _"
 [[ "$COMPOSE_FILE" != */* ]] || die "--compose-file is a file name inside the project dir, not a path"
+
+# v0.6.0 modes: one of them per run, each with its own arguments; checked before anything is read from docker
+if [[ $MODE_REQ -eq 1 && -n "$ROOT_BUNDLE_ARG" ]]; then
+  die "--root-request and --root-bundle are two separate runs, with the ceremony between them (UPGRADING.md, v0.5.0 to v0.6.0, steps 6 to 8)"
+fi
+if [[ $MODE_REQ -eq 1 ]]; then
+  MODE=root-request
+  [[ -z "$ROOT_FP" ]] || die "--root-fingerprint belongs to --root-bundle, not to --root-request"
+elif [[ -n "$ROOT_BUNDLE_ARG" ]]; then
+  MODE=root-install
+  [[ -n "$ROOT_FP" ]] || die "--root-bundle needs --root-fingerprint=<the SHA-256 of root-ca.crt from your paper>"
+  [[ "$ROOT_FP" =~ ^[0-9A-Fa-f]{64}$ ]] || die "--root-fingerprint must be the SHA-256 of root-ca.crt: 64 hex digits, as written on your paper"
+  ROOT_FP=$(tr 'A-F' 'a-f' <<<"$ROOT_FP")
+elif [[ -n "$ROOT_FP" ]]; then
+  die "--root-fingerprint needs --root-bundle DIR"
+fi
+if [[ -n "$MODE" ]]; then
+  [[ $BACKUP_ONLY -eq 0 ]] || die "--backup-only is not a step of the root upgrade: --root-bundle takes its own backup before its first write"
+  [[ $ACCEPT_REISSUE -eq 0 ]] || die "--accept-client-reissue belongs to the upgrade to v0.5.x; the root upgrade starts from a v0.5.x install that has its tls-crypt-v2 server key"
+fi
 
 [[ -d "$PROJECT_DIR" ]] || die "project dir does not exist: $PROJECT_DIR"
 PROJECT_DIR=$(realpath "$PROJECT_DIR")
@@ -482,7 +562,7 @@ detect_sources() {
     tgt=${BASH_REMATCH[2]}
     [[ "$src" == .* || "$src" == /* ]] || continue # named volume
     case "$tgt" in
-      /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1; EASYRSA_RAW=$src ;;
+      /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1; EASYRSA_RAW=$src; [[ "$tgt" != "$PANEL_EASYRSA_TARGET" ]] || PANEL_EASYRSA_RAW=$src; [[ "$tgt" != /etc/openvpn/easyrsa ]] || OVPN_EASYRSA_RAW=$src ;;
       /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1; CCD_RAW=$src ;;
       /etc/openvpn/audit|/mnt/audit)     audit_raw=$src ;;
       *) continue ;;
@@ -572,6 +652,9 @@ check_client_reissue() {
     return 0
   fi
   KEY_TO_MAKE=1
+  if [[ -n "$MODE" ]]; then
+    die "${pki}/tls-crypt-v2-server.key does not exist: this install is older than v0.5.0. The root upgrade starts from a v0.5.x install. Upgrade it to v0.5.x first (UPGRADING.md, v0.4.4 to v0.5.0), then run this command again. Nothing was changed."
+  fi
   if [[ $ACCEPT_REISSUE -eq 0 ]]; then
     die "this upgrade ends every client config issued before it. It makes the tls-crypt-v2 server key (${pki}/tls-crypt-v2-server.key does not exist yet): from the first start of the new openvpn container a config made by v0.4.4 or older is refused, it does not say why, and every user needs a new config, once. Read step 1 of the v0.4.4 to v0.5.0 section of UPGRADING.md, tell your users, then run this command again with --accept-client-reissue (--yes does not stand in for it). To see the plan first, run it again with --dry-run --accept-client-reissue: that prints the plan and every command and runs nothing, so the key is not made. Nothing was changed: no backup was taken, nothing was built or started."
   fi
@@ -658,6 +741,169 @@ check_address_conflicts() {
   fi
 }
 
+# ---------------------------------------------------------------- v0.6.0: the offline root (UPGRADING.md, v0.5.0 to v0.6.0, steps 6 and 8)
+# The two modes run the panel binary's one-shot modes (rootca.go; SPEC.md 7.3, D13) in the new panel image with "compose run --no-deps",
+# in the network namespace of the running openvpn container: the sequence of probes/rootca-upgrade.sh, which measured it on a v0.5.1
+# install. The installer owns every step of the install (the journal, the backup directory of the server renewal, the step-3 test, the
+# refusal that names that directory); this script orders the commands around it and adds no step of its own between them.
+
+# set when the installer has ended with status 0 in this run
+ROOT_INSTALLED=0
+
+# the arguments of the root modes, read against the compose file: the panel's mount of the easy-rsa directory, the PKI of an existing
+# install, and the bundle directory inside that mount. Only reads; refuses before the plan with nothing changed.
+check_root_mode() {
+  [[ -n "$MODE" ]] || return 0
+  STAGE="root upgrade check"
+  local pki panel_dir ovpn_dir b rel
+  [[ -n "$PANEL_EASYRSA_RAW" ]] || die "$COMPOSE_FILE does not mount the easy-rsa directory into the ovpn-admin service at $PANEL_EASYRSA_TARGET, where the panel binary runs the installer. Use the docker-compose.yaml of ${TARGET_VERSION}. Nothing was changed."
+  panel_dir=$(realpath -m "$PROJECT_DIR/$PANEL_EASYRSA_RAW")
+  if [[ -n "$OVPN_EASYRSA_RAW" ]]; then
+    ovpn_dir=$(realpath -m "$PROJECT_DIR/$OVPN_EASYRSA_RAW")
+    [[ "$ovpn_dir" == "$panel_dir" ]] || die "$COMPOSE_FILE mounts two different easy-rsa directories, $ovpn_dir into openvpn and $panel_dir into ovpn-admin; the installer would write the one the VPN server does not read. Nothing was changed."
+  fi
+  EASYRSA_DIR=$panel_dir
+  pki="$EASYRSA_DIR/pki"
+  if [[ ! -x "$EASYRSA_DIR" || ( -d "$pki" && ! -x "$pki" ) ]]; then
+    die "cannot look into $EASYRSA_DIR (permission denied). Re-run with sudo. Nothing was changed."
+  fi
+  if [[ ! -e "$pki/ca.crt" || ! -e "$pki/issued/server.crt" ]]; then
+    die "$pki has no ca.crt or no issued/server.crt. The root modes of this script upgrade an existing install that serves; a first root on a fresh install is not built in this version. Nothing was changed."
+  fi
+  # both modes run the panel binary in the network namespace of the openvpn container (the S1 line of SPEC.md 7.1; D24 says why that
+  # container waits instead of exiting). Read only: is one running?
+  VPN_RUNNING=$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=openvpn" --format '{{.ID}}') \
+    || die "could not ask docker whether the openvpn container of '$PROJECT_NAME' runs. Nothing was changed."
+  if [[ "$MODE" == root-request && -z "$VPN_RUNNING" ]]; then
+    die "no openvpn container of the compose project '$PROJECT_NAME' is running. The request is made beside the running stack, in its network namespace. Start the stack as it runs today, then run this command again. Nothing was changed."
+  fi
+  [[ "$MODE" == root-install ]] || return 0
+  b=$ROOT_BUNDLE_ARG
+  [[ "$b" == /* ]] || b="$PROJECT_DIR/$b"
+  b=$(realpath -m -- "$b")
+  if [[ "$b" != "$EASYRSA_DIR"/* ]]; then
+    die "the bundle directory $b is not inside the easy-rsa directory $EASYRSA_DIR. The installer runs in the panel container and sees only that directory (at $PANEL_EASYRSA_TARGET): copy root-bundle to $EASYRSA_DIR/root-in/ and name that copy. Nothing was changed."
+  fi
+  rel=${b#"$EASYRSA_DIR"/}
+  [[ "$rel" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the path of the bundle directory inside $EASYRSA_DIR may hold only letters, digits, '.', '_', '-' and '/': '$rel'. Nothing was changed."
+  [[ -d "$b" ]] || die "the bundle directory does not exist: $b. Copy root-bundle from the ceremony there first. Nothing was changed."
+  ROOT_BUNDLE_DIR=$b
+  ROOT_BUNDLE_IN="$PANEL_EASYRSA_TARGET/$rel"
+  if [[ -z "$VPN_RUNNING" ]]; then
+    if [[ -e "$EASYRSA_DIR/root-install.journal" ]]; then
+      VPN_START_FIRST=1
+    else
+      die "no openvpn container of the compose project '$PROJECT_NAME' is running. The installer runs beside the running VPN, in its network namespace, while the VPN of the old version keeps serving. Start the stack as it ran before this upgrade, then run this command again. Nothing was changed."
+    fi
+  fi
+}
+
+# set by check_root_mode: the openvpn container is not running and the journal of an interrupted install is there (the case after "stop the
+# stack" and the restore that a refusal names). Then the openvpn service of the new image is started first: while the journal is there it
+# does not serve and does not touch pki/ (SPEC.md 7.1 row S4, D24: it waits with the VPN port closed), and the installer runs beside it.
+VPN_RUNNING=""
+VPN_START_FIRST=0
+root_vpn_first() {
+  [[ $VPN_START_FIRST -eq 1 ]] || return 0
+  STAGE="start the openvpn container that the installer runs beside"
+  log ""
+  log "== The openvpn container is not running and an install was interrupted: start the new openvpn first (it waits, port closed, while the journal is there)"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --no-deps openvpn
+}
+
+# the panel binary, one-shot, in the panel image of this checkout, beside the running openvpn container (its network namespace: the installer
+# asks the panel's port there). -T: no terminal, so the output is the same whether or not the script runs in one.
+PANEL_RUN=(run -T --rm --no-deps)
+
+root_request() {
+  STAGE="the request (--root-request)"
+  log ""
+  log "== The request of the issuing key"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin --root-request
+}
+
+# 11.1 step 8, first: the installer's own check, which reads the bundle and the PKI and writes nothing. It runs while the panel still runs
+# (the check does not ask the panel's port). A refusal here stops the script before the backup.
+root_check() {
+  STAGE="root check (the installer's --root-check, nothing is written)"
+  log ""
+  log "== Check of the bundle and the PKI"
+  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin \
+    "--root-install=$ROOT_BUNDLE_IN" --root-check "--root-fingerprint=$ROOT_FP"; then
+    die "the installer's check refused (its message is above). This run changed nothing: it took no backup, stopped nothing and did not touch the VPN. If the message says that --root-install is an unknown flag, the panel image is still the old one: run --root-request first, it builds the new images."
+  fi
+}
+
+root_stop_panel() {
+  STAGE="stop the panel"
+  log ""
+  log "== Stop the panel (the installer must be the only process that writes the PKI); the VPN keeps running"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop ovpn-admin
+}
+
+root_install() {
+  STAGE="install the root (the installer, --root-install)"
+  log ""
+  log "== Install the root while the VPN of the old version still runs"
+  # The test seam of SPEC.md P16 (rootca.go, rootInstallPoint): with both variables set in this script's environment, the installer stops at
+  # the named point so that a test can kill it there. Forwarded only when both are set; never set them on a real upgrade.
+  local -a seam=()
+  if [[ -n "${OVPN_ROOT_INSTALL_PAUSE_AT:-}" && -n "${OVPN_ROOT_INSTALL_PAUSE_FILE:-}" ]]; then
+    seam=(-e OVPN_ROOT_INSTALL_PAUSE_AT -e OVPN_ROOT_INSTALL_PAUSE_FILE)
+    log "test seam set: the installer pauses at ${OVPN_ROOT_INSTALL_PAUSE_AT} (a test of a stop; not an upgrade)"
+  fi
+  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ${seam[@]+"${seam[@]}"} ovpn-admin /app/ovpn-admin \
+    "--root-install=$ROOT_BUNDLE_IN" "--root-fingerprint=$ROOT_FP"; then
+    die "the installer did not finish (its message is above). The VPN of the old version was not touched by this script and still runs; the panel stays stopped."
+  fi
+  [[ $DRY_RUN -eq 1 ]] || ROOT_INSTALLED=1
+}
+
+# openvpn and ovpn-admin recreated together on the new images (11.1 step 8; probes/rootca-upgrade.sh): the panel comes up even when the new
+# openvpn waits on a failed start check (D24), and the script then says that the VPN is not serving and ends with an error.
+root_recreate() {
+  STAGE="recreate openvpn and ovpn-admin"
+  log ""
+  log "== Recreate openvpn and ovpn-admin on the new images (every tunnel drops once here and reconnects)"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --force-recreate openvpn ovpn-admin
+  if ! wait_management; then
+    printf 'ERROR: the VPN is NOT serving. The root is installed (the installer ended with status 0) and the panel was started, but the new openvpn container did not open its management interface within %ss. Its log above says why; a container that waits on a start check repeats the reason at most once every 120 seconds.\n' "$MGMT_TIMEOUT" >&2
+    exit 1
+  fi
+}
+
+# what to do after a stop of the root install, printed by on_exit (11.1 step 8 and step 14, in their words)
+print_root_resume() {
+  local cmd
+  cmd="$PROG --project-dir $PROJECT_DIR --project-name $PROJECT_NAME --compose-file $COMPOSE_FILE --target-version $TARGET_VERSION --root-bundle $ROOT_BUNDLE_ARG --root-fingerprint <yours>"
+  if [[ $ROOT_INSTALLED -eq 1 ]]; then
+    cat >&2 <<EOF
+
+================ THE ROOT IS INSTALLED; THE START DID NOT FINISH ================
+The installer ended with status 0. What failed is the start of the new containers (stage above).
+The backup of this run is: ${BACKUP_FILE}
+Read the openvpn log (${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} logs openvpn), fix what it names, then start it:
+  ${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} up -d openvpn ovpn-admin
+To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14.
+=================================================================================
+EOF
+    return 0
+  fi
+  cat >&2 <<EOF
+
+================ THE ROOT INSTALL DID NOT FINISH (nothing was rolled back) ================
+The backup of this run is: ${BACKUP_FILE}
+Run the same command again. It finishes what was begun:
+  ${cmd}
+One exception: if that run refuses and names a backup directory (pki/server-backup-<digits>), the stop came while the
+server certificate was being renewed. Then stop the stack, restore that directory over ${EASYRSA_DIR}/pki/ as the
+refusal says, remove the leftover files it lists, and run the same command again. Do not delete or rename that backup
+directory. Until then, do not restart the old containers.
+To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14.
+===========================================================================================
+EOF
+}
+
 # ---------------------------------------------------------------- plan
 print_plan() {
   log ""
@@ -667,13 +913,52 @@ print_plan() {
   log "compose file:  $COMPOSE_FILE"
   log "project name:  $PROJECT_NAME"
   log "target:        ${TARGET_VERSION}"
-  if [[ $AUDIT_MISSING_DIR -eq 1 ]]; then
+  if [[ $AUDIT_MISSING_DIR -eq 1 && "$MODE" != root-request ]]; then
     log "audit dir:     $AUDIT_SRC does not exist and will be created with mode 0755 before the backup"
   fi
-  log "backup:        $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
-  log "address check: done above, read only (setup/ovpn-pool.sh check); it never stops the upgrade and never rewrites an address"
+  if [[ -z "$MODE" ]]; then
+    log "backup:        $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
+  fi
+  if [[ "$MODE" != root-request ]]; then
+    log "address check: done above, read only (setup/ovpn-pool.sh check); it never stops the upgrade and never rewrites an address"
+  fi
   if [[ $KEY_TO_MAKE -eq 1 ]]; then
     log "client re-issue: ${EASYRSA_DIR}/pki/tls-crypt-v2-server.key is made after the backup and the build (--accept-client-reissue); from the first start of the new openvpn container every client config issued before is refused and every user needs a new one"
+  fi
+  if [[ "$MODE" == root-request ]]; then
+    log "mode:          --root-request (UPGRADING.md, v0.5.0 to v0.6.0, step 6). The stack keeps running; no backup, nothing stopped or recreated"
+    if [[ $HAS_BUILD -eq 1 ]]; then
+      log "1. build:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE build --pull$(pin_text)"
+    else
+      log "1. pull:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE pull"
+    fi
+    log "2. request:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-request"
+    log "               writes ${EASYRSA_DIR}/pki/reqs/ca.req (kept if it is there already for this key) and prints its SHA-256"
+    log "never run:     stop, up, down, down -v, volume removal, rm"
+    return 0
+  fi
+  if [[ "$MODE" == root-install ]]; then
+    log "mode:          --root-bundle (UPGRADING.md, v0.5.0 to v0.6.0, step 8), in this order:"
+    log "bundle:        ${ROOT_BUNDLE_DIR} (in the panel container: ${ROOT_BUNDLE_IN})"
+    log "fingerprint:   ${ROOT_FP}"
+    if [[ $VPN_START_FIRST -eq 1 ]]; then
+      log "0. openvpn:    not running, and the journal of an interrupted install is there: started first from the new image, where it waits"
+      log "               with the VPN port closed while the journal is there (SPEC.md 7.1 S4, D24):"
+      log "               $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --no-deps openvpn"
+    else
+      log "0. openvpn:    running (${VPN_RUNNING}); it keeps serving until step 5"
+    fi
+    log "1. check:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-check --root-fingerprint=${ROOT_FP}"
+    log "               (writes nothing; a refusal stops here, before the backup)"
+    log "2. backup:     $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
+    log "3. stop panel: $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE stop ovpn-admin   (the VPN keeps running)"
+    log "4. install:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-fingerprint=${ROOT_FP}"
+    log "               (the installer keeps its journal at ${EASYRSA_DIR}/root-install.journal; a stop is finished by running this command again)"
+    log "5. recreate:   $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --force-recreate openvpn ovpn-admin   (every tunnel drops once)"
+    log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
+    log "health:        GET $HEALTH_URL for up to ${HEALTH_TIMEOUT}s"
+    log "never run:     down, down -v, volume removal, rm"
+    return 0
   fi
   if [[ $BACKUP_ONLY -eq 1 ]]; then
     log "stop after the backup (--backup-only)"
@@ -698,8 +983,10 @@ print_plan() {
 confirm() {
   [[ $DRY_RUN -eq 0 && $ASSUME_YES -eq 0 ]] || return 0
   [[ -t 0 ]] || die "stdin is not a terminal; pass --yes to run without the confirmation prompt"
-  local answer
-  read -r -p "Back up and upgrade now? [y/N] " answer
+  local answer question="Back up and upgrade now? [y/N] "
+  [[ "$MODE" != root-request ]] || question="Build the new images and write the request now? [y/N] "
+  [[ "$MODE" != root-install ]] || question="Check the bundle, back up, stop the panel, install the root and recreate the stack now? [y/N] "
+  read -r -p "$question" answer
   [[ "$answer" == "y" || "$answer" == "Y" || "$answer" == "yes" ]] || { log "Aborted, nothing was changed."; exit 0; }
 }
 
@@ -748,14 +1035,7 @@ upgrade() {
   STAGE="upgrade"
   log ""
   log "== Upgrade"
-  if [[ $HAS_BUILD -eq 1 ]]; then
-    local -a pin=()
-    [[ -z "$ALPINE_PIN" ]] || pin=(--build-arg "ALPINE_VERSION=${ALPINE_PIN}")
-    # the +"${arr[@]}" form keeps an empty array safe under set -u on Bash < 4.4: no pin = the same command as before
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build --pull ${pin[@]+"${pin[@]}"}
-  else
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull
-  fi
+  fetch_images
   # v0.5.0: the tls-crypt-v2 server key, made by the init command of the new image, before the new openvpn container starts: without it that
   # container stops at its first check (setup/configure.sh) and serves nobody
   make_server_key
@@ -768,6 +1048,19 @@ upgrade() {
   run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-deps ovpn-admin
 }
 
+# the new images: built with --pull from this checkout, or pulled when the compose file names registry images
+fetch_images() {
+  STAGE="upgrade"
+  if [[ $HAS_BUILD -eq 1 ]]; then
+    local -a pin=()
+    [[ -z "$ALPINE_PIN" ]] || pin=(--build-arg "ALPINE_VERSION=${ALPINE_PIN}")
+    # the +"${arr[@]}" form keeps an empty array safe under set -u on Bash < 4.4: no pin = the same command as before
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build --pull ${pin[@]+"${pin[@]}"}
+  else
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull
+  fi
+}
+
 # the management interface listens on 127.0.0.1:8989 inside the openvpn container (setup/configure.sh).
 # The sleep matters: BusyBox nc exits as soon as its stdin hits EOF, so "printf 'version\nquit\n' | nc"
 # only ever shows the banner (">INFO:OpenVPN Management Interface Version 6") and loses the reply.
@@ -776,8 +1069,10 @@ MGMT_PROBE="(printf 'version\\n'; sleep 1; printf 'quit\\n') | nc -w 2 127.0.0.1
 wait_management() {
   STAGE="wait for management interface"
   if [[ $DRY_RUN -eq 1 ]]; then
-    printf '+ %s -p %s -f %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; ovpn-admin is started only after it passes)\n' \
-      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT"
+    local after="ovpn-admin is started only after it passes"
+    [[ "$MODE" != root-install ]] || after="ovpn-admin was started with openvpn; this only tells whether the VPN serves"
+    printf '+ %s -p %s -f %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; %s)\n' \
+      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT" "$after"
     return 0
   fi
   log "waiting up to ${MGMT_TIMEOUT}s for the OpenVPN management interface (127.0.0.1:8989 in the openvpn container)"
@@ -811,7 +1106,11 @@ wait_management() {
   {
     log "NOT ready: the management interface did not answer within ${MGMT_TIMEOUT}s (${attempt} attempts)"
     log "last probe output (passwords and tokens redacted): ${out:-<none>}" | redact
-    log "ovpn-admin was NOT started or recreated."
+    if [[ "$MODE" == root-install ]]; then
+      log "ovpn-admin was started together with openvpn (the root upgrade recreates both at once)."
+    else
+      log "ovpn-admin was NOT started or recreated."
+    fi
     log "-- container status"
     compose_ps_all || true
     log "-- last 40 openvpn log lines (passwords and tokens redacted)"
@@ -852,11 +1151,57 @@ health() {
 
 main() {
   preflight
+  check_root_mode
   check_client_reissue
+  if [[ "$MODE" == root-request ]]; then
+    print_plan
+    STAGE="confirm"
+    confirm
+    log ""
+    log "== Build the new images (the stack keeps running on the old ones)"
+    fetch_images
+    root_request
+    STAGE="done"
+    log ""
+    if [[ $DRY_RUN -eq 1 ]]; then
+      log "Dry run finished: nothing was changed or started."
+      return 0
+    fi
+    log "The request is written; the stack still runs the old version and was not touched. Next (UPGRADING.md, v0.5.0 to v0.6.0):"
+    log "  step 7: hold the ceremony with ${EASYRSA_DIR}/pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md)."
+    log "  step 8: copy root-bundle to ${EASYRSA_DIR}/root-in/, then run this script again with"
+    log "          --root-bundle ${EASYRSA_DIR}/root-in/root-bundle --root-fingerprint <the fingerprint on your paper>"
+    log "Until then do not run \"docker compose up\" yourself: it would start the new openvpn without a root."
+    return 0
+  fi
   check_address_conflicts
   print_plan
   STAGE="confirm"
   confirm
+  if [[ "$MODE" == root-install ]]; then
+    root_vpn_first
+    root_check
+    backup
+    root_stop_panel
+    root_install
+    root_recreate
+    health
+    STAGE="done"
+    log ""
+    if [[ $DRY_RUN -eq 1 ]]; then
+      log "Dry run finished: nothing was changed or started."
+      return 0
+    fi
+    log "Upgrade to ${TARGET_VERSION} finished: the root is installed and the stack runs on the new images. Backup kept at: $BACKUP_FILE"
+    log "Next (UPGRADING.md, v0.5.0 to v0.6.0): step 10, Confirm the server certificate in the panel once you have seen a client"
+    log "connect (the installer renewed it); step 11, upgrade every slave the same day, after this master."
+    if [[ $ADDR_CONFLICTS -gt 0 ]]; then
+      log "Reminder (D4): ${ADDR_CONFLICTS} fixed address(es) inside the automatic range were named above. No address was changed; each user keeps it."
+    elif [[ $ADDR_CONFLICTS -lt 0 ]]; then
+      log "Reminder (D4): fixed addresses were NOT fully checked against the automatic range, see the address check above."
+    fi
+    return 0
+  fi
   backup
   if [[ $BACKUP_ONLY -eq 1 ]]; then
     log ""
