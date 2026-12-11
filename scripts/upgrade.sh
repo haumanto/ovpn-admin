@@ -743,6 +743,42 @@ check_address_conflicts() {
   fi
 }
 
+# ---------------------------------------------------------------- v0.6.0: no root, no v0.6.0 master
+# SPEC.md D12 (owner question O2: a v0.6.0 master does not run without a root) and its consequence for this script (SPEC.md 2, point 6: "The
+# upgrade script refuses before it changes anything, so the stack keeps running v0.5.0 while the operator does the ceremony"). The upgrade of
+# every release (no root flag) on a master whose PKI exists and holds none of the three root files would recreate the master on this version
+# with one self-signed CA, as v0.5.x, and say nothing about it: it stops here, after the preflight's reads and before the plan, the backup, the
+# build or any compose command that changes something. The decision is the start script's own (setup/configure.sh): the role is OVPN_ROLE of
+# the openvpn service as the compose file renders it (empty is a master), and "has a root" is any of root-ca.crt, root-crl.pem, root-ca.id in
+# pki/ (one or two of them is a half-written root, which the start itself refuses and names). Not refused: a slave (it gets its root with the
+# sync from its master and never makes one), a data directory without a PKI (no CA to upgrade: the fresh start that preflight warns about),
+# and --backup-only (it upgrades nothing). The root modes never come here.
+check_master_root() {
+  [[ -z "$MODE" && $BACKUP_ONLY -eq 0 ]] || return 0
+  STAGE="root check of the master"
+  local role pki f
+  RENDERED=$(compose config 2>/dev/null) || die "$COMPOSE_STR config failed for $COMPOSE_FILE, so the script cannot tell whether this stack is a master or a slave. Nothing was changed."
+  role=$(rendered_env OVPN_ROLE)
+  RENDERED=""
+  if [[ "$role" == slave ]]; then
+    log "role: slave (OVPN_ROLE of the openvpn service): a slave gets its root with the sync from its master, so this upgrade does not ask for one"
+    return 0
+  fi
+  pki="$EASYRSA_DIR/pki"
+  [[ -d "$EASYRSA_DIR" ]] || return 0
+  if [[ ! -x "$EASYRSA_DIR" || ( -d "$pki" && ! -x "$pki" ) ]]; then
+    die "cannot look into $EASYRSA_DIR (permission denied): the script must know whether this master has a root, and it does not guess. Re-run with sudo. Nothing was changed."
+  fi
+  [[ -e "$pki/ca.crt" || -L "$pki/ca.crt" ]] || return 0
+  for f in root-ca.crt root-crl.pem root-ca.id; do
+    if [[ -e "$pki/$f" || -L "$pki/$f" ]]; then
+      log "root: $pki/$f is there; this master was given its root, and the upgrade goes on"
+      return 0
+    fi
+  done
+  die "this master has no root (none of root-ca.crt, root-crl.pem and root-ca.id is in $pki), and this script does not upgrade a master to v0.6.0 without one, so it changed nothing: make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX."
+}
+
 # ---------------------------------------------------------------- v0.6.0: the offline root (UPGRADING.md, v0.5.0 to v0.6.0, steps 6 and 8)
 # The two modes run the panel binary's one-shot modes (rootca.go; SPEC.md 7.3, D13) in the new panel image with "compose run --no-deps",
 # in the network namespace of the running openvpn container: the sequence of probes/rootca-upgrade.sh, which measured it on a v0.5.1
@@ -869,21 +905,26 @@ root_install() {
 # start of the recreated container ended with "ERROR: lock-file exists!"). Only the panel is started then.
 root_recreate() {
   STAGE="recreate openvpn and ovpn-admin"
-  local served=0
+  local served=0 wm=0
   log ""
   if [[ $VPN_START_FIRST -eq 1 ]]; then
     # the openvpn of step 0 finishes its start first (its own gen-crl among it), then the panel, as the ordered start of every release does
     log "== The new openvpn, started first by this run, goes on by itself now that the journal is gone; then ovpn-admin on the new image"
-    if wait_management; then served=1; fi
+    wait_management || wm=$?
     STAGE="start ovpn-admin"
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --no-deps ovpn-admin
   else
     log "== Recreate openvpn and ovpn-admin on the new images (every tunnel drops once here and reconnects)"
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --force-recreate openvpn ovpn-admin
-    if wait_management; then served=1; fi
+    wait_management || wm=$?
   fi
+  [[ $wm -ne 0 ]] || served=1
   if [[ $served -eq 0 ]]; then
     STAGE="wait for management interface"
+    if [[ $wm -eq 2 ]]; then
+      printf 'ERROR: the VPN is NOT serving. The root is installed (the installer ended with status 0) and the panel was started, but the start of the new openvpn container failed: %s\n' "$START_FAILED" | redact >&2
+      exit 1
+    fi
     printf 'ERROR: the VPN is NOT serving. The root is installed (the installer ended with status 0) and the panel was started, but the new openvpn container did not open its management interface within %ss. Its log above says why; a container that waits on a start check repeats the reason at most once every 120 seconds.\n' "$MGMT_TIMEOUT" >&2
     exit 1
   fi
@@ -1087,6 +1128,56 @@ fetch_images() {
 # only ever shows the banner (">INFO:OpenVPN Management Interface Version 6") and loses the reply.
 MGMT_PROBE="(printf 'version\\n'; sleep 1; printf 'quit\\n') | nc -w 2 127.0.0.1 8989"
 
+# SPEC.md 7.2 (D24): while a failed start check makes the openvpn container wait, setup/configure.sh keeps the record start-wait in its state
+# tree, one line: the state and the sentence of the wait. It is read here through the same "compose exec" as the probe (E33). The first word
+# "start-wait:" is printed by the read itself, so an empty answer or an error of compose is never taken for a record.
+START_WAIT_READ='f="${OVPN_STATE_DIR:-/var/lib/ovpn-admin}/control/start-wait"; if [ -f "$f" ]; then printf "start-wait: "; head -n 1 "$f"; fi'
+# A record is believed when it is still there START_WAIT_CONFIRM seconds after it was first seen. The container reads its checks again every 5
+# seconds (the wait procedure of 7.2) and removes the record when a wait passes, so a record that is that old is a check that failed again; one
+# seen only once may be the last word of an earlier start (the state tree outlives the container) or of a wait that has just ended (the
+# journal of an interrupted install, removed by the installer a moment before this wait began).
+START_WAIT_CONFIRM=8
+# the reason, set by start_failed when the start of the openvpn container has failed
+START_FAILED=""
+
+# start_failed: 0 (and START_FAILED set) when the start of the openvpn container has failed: the container has ended (exited, dead, or
+# restarting after an exit), or it waits on a failed start check (the record start-wait, seen twice). 1 otherwise, also when it cannot be told:
+# then the wait goes on to its timeout as before. Reads only. sw_seen is the caller's: when the record was first seen.
+start_failed() {
+  local cid="" st="" line="" rec=""
+  if [[ $COMPOSE_V1 -eq 1 ]]; then
+    cid=$(compose ps -q openvpn 2>/dev/null | head -n 1) || cid=""
+  else
+    cid=$(compose ps -a -q openvpn 2>/dev/null | head -n 1) || cid=""
+  fi
+  if [[ -n "$cid" ]]; then
+    st=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null) || st=""
+    case "${st%% *}" in
+      exited | dead | restarting)
+        line=$(docker logs --tail 200 "$cid" 2>&1 | grep -E '^ERROR' | tail -n 1) || line=""
+        [[ -n "$line" ]] || { line=$(docker logs --tail 1 "$cid" 2>&1 | tail -n 1) || line=""; }
+        START_FAILED="the openvpn container has ended (${st%% *}, exit status ${st#* }); its last ERROR line: ${line:-<none>}"
+        return 0
+        ;;
+    esac
+  fi
+  rec=$(compose exec -T openvpn sh -c "$START_WAIT_READ" 2>/dev/null) || rec=""
+  rec=$(grep -m 1 '^start-wait: ' <<<"$rec") || rec=""
+  rec=${rec#start-wait: }
+  if [[ -z "$rec" ]]; then
+    sw_seen=""
+    return 1
+  fi
+  if [[ -z "$sw_seen" ]]; then
+    sw_seen=$SECONDS
+    return 1
+  fi
+  [[ $((SECONDS - sw_seen)) -ge $START_WAIT_CONFIRM ]] || return 1
+  START_FAILED="it waits on a failed start check with the VPN port closed (record start-wait, state ${rec%% *}): ${rec#* }"
+  return 0
+}
+
+# 0: the management interface answered. 1: it did not answer within MGMT_TIMEOUT. 2: the start failed (start_failed), said at once.
 wait_management() {
   STAGE="wait for management interface"
   if [[ $DRY_RUN -eq 1 ]]; then
@@ -1094,10 +1185,12 @@ wait_management() {
     [[ "$MODE" != root-install ]] || after="in the root upgrade ovpn-admin is started whether or not this passes; it tells whether the VPN serves"
     printf '+ %s -p %s -f %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; %s)\n' \
       "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT" "$after"
+    printf '  and on every attempt that does not answer: the state of the openvpn container and its record start-wait (SPEC.md 7.2); a start that has failed ends the wait at once\n'
     return 0
   fi
   log "waiting up to ${MGMT_TIMEOUT}s for the OpenVPN management interface (127.0.0.1:8989 in the openvpn container)"
-  local start=$SECONDS deadline=$((SECONDS + MGMT_TIMEOUT)) attempt=0 out="" nc_ok=0 rc
+  local start=$SECONDS deadline=$((SECONDS + MGMT_TIMEOUT)) attempt=0 out="" nc_ok=0 nc_missing=0 rc sw_seen="" failed=0
+  START_FAILED=""
   while :; do
     attempt=$((attempt + 1))
     # a missing nc must be a clear error, not a silent timeout: "command -v" prints nothing and exits 1
@@ -1108,7 +1201,15 @@ wait_management() {
       if [[ $rc -eq 0 ]]; then
         nc_ok=1
       elif [[ -z "$out" ]]; then
-        die "the 'nc' tool is missing in the openvpn container, so the management interface cannot be probed. The v0.1.1 openvpn image provides BusyBox nc: rebuild it (build --pull) and re-run. ovpn-admin was NOT started."
+        # a container that ends while the exec runs answers like a missing nc (no output, a non-zero status; measured on a start that
+        # ended with easy-rsa's lock-file error): its start state is asked first, and nc is called missing only when the same answer comes
+        # twice from a container that has not failed
+        if start_failed; then
+          failed=1
+          break
+        fi
+        nc_missing=$((nc_missing + 1))
+        [[ $nc_missing -lt 2 ]] || die "the 'nc' tool is missing in the openvpn container, so the management interface cannot be probed. The v0.1.1 openvpn image provides BusyBox nc: rebuild it (build --pull) and re-run. ovpn-admin was NOT started."
       fi
     fi
     if [[ $nc_ok -eq 1 ]]; then
@@ -1118,6 +1219,11 @@ wait_management() {
         return 0
       fi
     fi
+    # SPEC.md 7.2, D24: a start that has failed is said now, with its reason, and not after the timeout; a slow start is waited for
+    if start_failed; then
+      failed=1
+      break
+    fi
     if [[ $attempt -eq 1 || $((attempt % 5)) -eq 0 ]]; then
       log "  attempt ${attempt} ($((SECONDS - start))s): management interface not answering yet"
     fi
@@ -1125,8 +1231,12 @@ wait_management() {
     sleep 2
   done
   {
-    log "NOT ready: the management interface did not answer within ${MGMT_TIMEOUT}s (${attempt} attempts)"
-    log "last probe output (passwords and tokens redacted): ${out:-<none>}" | redact
+    if [[ $failed -eq 1 ]]; then
+      log "ERROR: the start of the openvpn container FAILED, so the VPN is NOT serving (seen on attempt ${attempt}, about $((SECONDS - start))s after the wait began; not waiting out the ${MGMT_TIMEOUT}s): ${START_FAILED}" | redact
+    else
+      log "NOT ready: the management interface did not answer within ${MGMT_TIMEOUT}s (${attempt} attempts)"
+      log "last probe output (passwords and tokens redacted): ${out:-<none>}" | redact
+    fi
     if [[ "$MODE" == root-install ]]; then
       log "ovpn-admin is started all the same: the root upgrade starts the panel also when the VPN does not serve."
     else
@@ -1137,6 +1247,7 @@ wait_management() {
     log "-- last 40 openvpn log lines (passwords and tokens redacted)"
     compose logs --no-color --tail=40 openvpn 2>&1 | redact || true
   } >&2
+  [[ $failed -eq 0 ]] || return 2
   return 1
 }
 
@@ -1173,6 +1284,7 @@ health() {
 main() {
   preflight
   check_root_mode
+  check_master_root
   check_client_reissue
   if [[ "$MODE" == root-request ]]; then
     print_plan

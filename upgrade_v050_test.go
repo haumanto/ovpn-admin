@@ -70,7 +70,9 @@ func newUpRig(t *testing.T, key string, pki bool) *upRig {
 		t.Fatal(err)
 	}
 	if pki {
-		for f, c := range map[string]string{"issued/server.crt": "CRT", "ca.crt": "CA"} {
+		// v0.6.0: the upgrade of every release (no root flag) is refused on a master without a root (check_master_root), so a PKI of this
+		// rig is one that was given its root (pki/root-ca.crt). newRootRig takes it away again: the root modes start from a v0.5.x install.
+		for f, c := range map[string]string{"issued/server.crt": "CRT", "ca.crt": "CA", "root-ca.crt": "ROOT"} {
 			p := filepath.Join(r.easy, "pki", f)
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				t.Fatal(err)

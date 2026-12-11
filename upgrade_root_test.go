@@ -60,6 +60,10 @@ const upRootFP = "0756b339aa11bb22cc33dd44ee55ff660756b339aa11bb22cc33dd44ee55ff
 func newRootRig(t *testing.T) *upRig {
 	t.Helper()
 	r := newUpRig(t, "KEY\n", true)
+	// a v0.5.x install has no root yet (newUpRig's PKI has one, for the upgrade of every release)
+	if err := os.Remove(filepath.Join(r.easy, "pki", "root-ca.crt")); err != nil {
+		t.Fatal(err)
+	}
 	compose := "services:\n  openvpn:\n    build:\n      context: .\n    volumes:\n      - ./easyrsa_master:/etc/openvpn/easyrsa\n      - ./ccd_master:/etc/openvpn/ccd\n" +
 		"  ovpn-admin:\n    image: y\n    volumes:\n      - ./easyrsa_master:/mnt/easyrsa\n      - ./ccd_master:/mnt/ccd\n"
 	for p, c := range map[string]string{

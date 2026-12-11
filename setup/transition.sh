@@ -381,8 +381,12 @@ transition_wait() {
       if [ -n "${transition_note}" ] && { [ "${said}" = 0 ] || [ "$((SECONDS - last))" -ge "${transition_period:-120}" ]; }; then
         printf '%s\n' "${transition_note}" >&2
       fi
+      # the record start-wait of configure.sh (SPEC.md 7.2), when the caller keeps one: removed when this wait passes
+      if declare -F start_wait_clear >/dev/null; then start_wait_clear || true; fi
       return 0
     fi
+    # and written while it waits: the state and the refusal
+    if declare -F start_wait_set >/dev/null; then start_wait_set transition "${transition_line}"; fi
     if [ "${said}" = 0 ] || [ "$((SECONDS - last))" -ge "${transition_period:-120}" ]; then
       [ -z "${transition_note}" ] || printf '%s\n' "${transition_note}" >&2
       printf '%s\n' "${transition_line}" >&2

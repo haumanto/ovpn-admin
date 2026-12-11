@@ -332,6 +332,42 @@ cd "${EASY_RSA_LOC}"
 . "$(dirname "${BASH_SOURCE[0]}")/tls-crypt-v2.sh"
 tcv2_remove_record || exit 1
 
+# --- the record start-wait (SPEC.md 7.2, D24) ---
+# While a failed start check makes this start wait (the root state, the transition and the CA file, the CRL set check: the three waits
+# below), the record start-wait beside handshake-wrap holds one line: the state and the sentence of the wait. scripts/upgrade.sh reads it
+# through "docker compose exec" while it waits for the management interface, and says at once that the start failed and why, instead of
+# waiting out its timeout. It is removed here, at the beginning of every start (a record that cannot be removed stops the container, as for
+# handshake-wrap: it would report a wait that this start is not in), removed when a wait passes, and gone before exec openvpn. It is written
+# only where the state tree already exists and is no link (layout.sh makes it further down); without it there is no record, and the script
+# waits out its timeout as before. Only a failed check writes it: the silent wait of an install at work (S4) removes it.
+start_wait_file="$(tcv2_record_dir)/start-wait"
+start_wait_last=""
+start_wait_clear() { # removes the record; non-zero when it cannot be removed
+  start_wait_last=""
+  rm -f -- "${start_wait_file}"
+}
+start_wait_set() { # start_wait_set STATE SENTENCE: the record, written when it changes; a write that fails is said once, and the wait goes on
+  local dir=${start_wait_file%/*} text tmp
+  text="$1 $2"
+  text=${text//[[:cntrl:]]/ }
+  [ -d "${dir}" ] && [ ! -L "${dir}" ] && [ ! -L "${dir%/*}" ] || return 0
+  if [ "${text}" = "${start_wait_last}" ] && [ -f "${start_wait_file}" ]; then
+    return 0
+  fi
+  tmp="${start_wait_file}.new.$$"
+  if { printf '%s\n' "${text}" >"${tmp}" && chmod 0644 "${tmp}" && mv -f "${tmp}" "${start_wait_file}"; } 2>/dev/null; then
+    start_wait_last=${text}
+  else
+    rm -f -- "${tmp}"
+    [ "${start_wait_last}" = "-" ] || echo "ERROR: cannot write the record ${start_wait_file}: scripts/upgrade.sh then waits out its timeout before it says that this start waits" >&2
+    start_wait_last="-"
+  fi
+}
+if ! start_wait_clear; then
+  echo "ERROR: the record ${start_wait_file} of an earlier start cannot be removed: it would say a wait this start is not in. Stopping the container." >&2
+  exit 1
+fi
+
 # --- root state: begin ---
 # v0.6.0, the offline root (SPEC.md 7.1, the rows S4 and "root files incomplete"; 7.2 item 2; D24 for the wait). Read before anything below
 # writes into pki/ (gen-crl, the generated files, a first start), so that a state this block refuses is left as it was found.
@@ -418,6 +454,12 @@ root_state_wait() { # reads the table until it says go on; prints its line at th
   while :; do
     rc=0
     root_state_eval || rc=$?
+    # the record start-wait (above; guarded, because the Go rows run this block without it): the state while a check fails, gone otherwise
+    if [ "${rc}" = 1 ]; then
+      if declare -F start_wait_set >/dev/null; then start_wait_set root-state "${root_state_line}"; fi
+    elif declare -F start_wait_clear >/dev/null; then
+      start_wait_clear || true
+    fi
     if [ "${rc}" = 0 ]; then
       return 0
     fi
@@ -622,6 +664,8 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
 crl_set_wait() { # runs the check until it passes; prints its line at the first failure and then at most once every crl_set_period seconds
   local said=0 last=0
   while ! crl_set_run; do
+    # the record start-wait (guarded, because the Go rows run this block without it)
+    if declare -F start_wait_set >/dev/null; then start_wait_set crl-set "${crl_set_line}"; fi
     if [ "${said}" = 0 ] || [ "$((SECONDS - last))" -ge "${crl_set_period}" ]; then
       printf '%s\n' "${crl_set_line}" >&2
       said=1
@@ -629,6 +673,7 @@ crl_set_wait() { # runs the check until it passes; prints its line at the first 
     fi
     sleep "${crl_set_retry}"
   done
+  if declare -F start_wait_clear >/dev/null; then start_wait_clear || true; fi
 }
 crl_set_wait
 set -x
@@ -1273,6 +1318,11 @@ fi
 { set +x; } 2>/dev/null
 tcv2_gate /etc/openvpn/openvpn.conf || exit 1
 tcv2_write_record "${TCV2_GATE_KEY}" "${TCV2_GATE_AUTH}" || exit 1
+# the record start-wait is gone before exec openvpn (SPEC.md 7.2): every wait above removed it when it passed; this is the last word on it
+if ! start_wait_clear; then
+  echo "ERROR: the record ${start_wait_file} cannot be removed: it would say that this start waits. Stopping the container." >&2
+  exit 1
+fi
 set -x
 echo "start gate: tls-crypt-v2 only, auth ${TCV2_GATE_AUTH}; record handshake-wrap written"
 
