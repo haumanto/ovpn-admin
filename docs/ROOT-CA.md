@@ -1,6 +1,6 @@
 # The offline root: ceremony runbook
 
-**Status: DRAFT for v0.6.0. Not reviewed. Written for branch `wt/v060gate` at `b80f216`.** The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
+**Status: final text for v0.6.0, not tagged. Not reviewed by anyone other than its author** (Editor, card `t_e32384e5`). Written at `b80f216`; its line references were moved to `wt/v060gate` at `6f6ad3a` on card `t_ae4f2519` (the product files of `6f6ad3a` are those of `d432d38`). The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
 
 Each claim carries one of three marks, the ones the design uses:
 
@@ -10,7 +10,7 @@ Each claim carries one of three marks, the ones the design uses:
 
 **Read this first: what this build can and cannot do.**
 
-- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8).
+- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8). Not on a master that runs the sync proxy, which every master with slaves does: the script refuses that master (read: `scripts/upgrade.sh:485-494`), and UPGRADING.md has no by-hand procedure for v0.6.0.
 - It cannot make a root for a **fresh** install. That path is not built.
 - **Renewal has not been run in this build.** The installer has a renewal kind (read: `rootca.go:616`); nobody has run it.
 - **No recovery is built.** `--replace-root`, `--root-stage`, `--root-unstage` and `--new-issuing-key` refuse and change nothing. So a lost root, or a lost or stolen issuing key, cannot be repaired with this build (section 6).
@@ -290,7 +290,7 @@ Every line starts with `root-ceremony:` (read: `setup/root-ceremony.sh:31`).
 
 ### 3.1 Copy the bundle
 
-Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:787`).
+Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:823`).
 
 ### 3.2 Check the fingerprint by hand
 
@@ -321,7 +321,7 @@ The first thing the real run does is the installer's check, which writes nothing
 ERROR: the SHA-256 of the bundle's root-ca.crt is <what the bundle has>, not the fingerprint you gave (<what you typed>). The bundle may have been swapped. Nothing was changed.
 ```
 
-and the upgrade script then adds (read: `scripts/upgrade.sh:835` and `scripts/upgrade.sh:292-299`):
+and the upgrade script then adds (read: `scripts/upgrade.sh:871` and `scripts/upgrade.sh:292-299`):
 
 ```
 ERROR: the installer's check refused (its message is above). This run changed nothing: it took no backup, stopped nothing and did not touch the VPN. If the message says that --root-install is an unknown flag, the panel image is still the old one: run --root-request first, it builds the new images.
@@ -364,7 +364,7 @@ The root is installed.
 Restart the openvpn container in a window: OpenVPN reads the CA file only when it starts.
 ```
 
-and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1216`). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
+and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1328`). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
 
 **Check the signed-until date the installer prints against the one on your paper.** They should be the same day. The installer's date is the earlier of the issuing certificate's end and the root revocation list's end (read: `rootca.go:691-697`), and the ceremony makes both with the same number of days.
 
@@ -461,7 +461,7 @@ In this build (read: `setup/transition.sh`, commit `b80f216`):
 - While the transition is open, a start **refuses** when `legacy-ca.crt` ends in less than 30 days or has ended. The VPN does not serve. The log line points here and ends with the way out:
 
   ```
-  ERROR: pki/legacy-ca.crt ends on <date> (<N> days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: renew in the panel (Users, Renew) each of the <N> certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md).
+  ERROR: pki/legacy-ca.crt ends on <date> (<N> days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: renew in the panel (Users, Renew) each of the <K> certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md).
   ```
 
   (read: `setup/transition.sh:320,331`). After the date it says `ended on` and `every client would be refused` (`setup/transition.sh:327`). On a slave it says to close the transition on the master first (`setup/transition.sh:318`).
@@ -524,9 +524,10 @@ A new root and a new issuing key: 6.3 with a new root (SPEC 9.5). The old root i
 
 | Message (where it is printed) | Read |
 |---|---|
-| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1192`) | sections 1 and 2 |
-| `ERROR: the root files in pki/ are incomplete: ... Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:397`) | section 3: run the step 8 command again with the same bundle and your fingerprint |
-| `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:410`) | section 3, as above |
+| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1304`) | sections 1 and 2 |
+| `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:779`) | sections 1 to 3, from the checklist |
+| `ERROR: the root files in pki/ are incomplete: ... Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:433`) | section 3: run the step 8 command again with the same bundle and your fingerprint |
+| `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:446`) | section 3, as above |
 | `ERROR: pki/legacy-ca.crt ends on ...` or `ended on ...`, ending `(docs/ROOT-CA.md)` (`setup/transition.sh:318-331`) | section 5.3 |
 | `root-ceremony: this root has signed a different issuing key before ...` (`setup/root-ceremony.sh:122`) | sections 2.6 and 6 |
 
