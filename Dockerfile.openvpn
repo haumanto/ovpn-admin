@@ -10,10 +10,18 @@ ARG ALPINE_VERSION=3.24
 # PINNED to Alpine 3.23 (musl 1.2.5): do not let this float back to "golang:1.26-alpine". musl 1.2.6 (Alpine 3.24) makes the
 # static binary call pwritev2(RWF_NOAPPEND), which old libseccomp allowlists (e.g. CentOS 7, libseccomp 2.3.1) reject with EPERM,
 # so password rehash fails with "disk I/O error: operation not permitted". The native amd64 link takes its libc from this image.
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.23 AS openvpn-user-builder
+# Go 1.26.12 or later is not published as golang:*-alpine3.23 (the last one is 1.26.11, whose standard library is vulnerable), so
+# the stage is what that image was: alpine:3.23 (gcc, musl-dev and musl from 3.23) plus /usr/local/go copied from the pinned Go
+# image. The Go tools there are static binaries (upstream release tarball) and run on any musl. Both stages on $BUILDPLATFORM.
+# Go PINNED to an exact patch release, never lower than 1.26.12; bump it together with Dockerfile.ovpn-admin (see its backend-builder).
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS go-toolchain
+
+FROM --platform=$BUILDPLATFORM alpine:3.23 AS openvpn-user-builder
 ARG BUILDARCH
 ARG TARGETARCH
-RUN apk add --no-cache gcc musl-dev
+ENV GOTOOLCHAIN=local GOPATH=/go PATH=/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+RUN apk add --no-cache ca-certificates gcc musl-dev && go version
 WORKDIR /src
 COPY third_party/openvpn-user/go.mod third_party/openvpn-user/go.sum ./
 RUN go mod download

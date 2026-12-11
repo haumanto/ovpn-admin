@@ -165,12 +165,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      # Run in the same Go toolchain image the Dockerfile builds with (golang:1.26-alpine).
+      # Run in the same Go toolchain image the Dockerfile builds with (golang:1.26.12-alpine, the backend-builder stage of
+      # Dockerfile.ovpn-admin): a pinned patch release, never lower than 1.26.12, bumped together with that stage and "go" in go.mod.
       # govulncheck exits 3 when it finds a reachable vulnerability; pull requests report only.
       - name: govulncheck ./...
         run: |
           set +e
-          docker run --rm -v "$PWD:/src" -w /src -e GOVULNCHECK_VERSION golang:1.26-alpine \
+          docker run --rm -v "$PWD:/src" -w /src -e GOVULNCHECK_VERSION golang:1.26.12-alpine \
             sh -c 'go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}" && /go/bin/govulncheck ./...'
           rc=$?
           if [ "$rc" -ne 0 ] && [ "$REPORT_ONLY" = "true" ]; then

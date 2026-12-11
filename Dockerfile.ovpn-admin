@@ -14,7 +14,11 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM golang:1.26-alpine AS backend-builder
+# Go toolchain: PINNED to an exact patch release, never lower than 1.26.12 (go1.26.11's standard library has GO-2026-7052, -7051,
+# -7049, -7039 and -7037; the floating "golang:1.26-alpine" builds with whatever a cached image holds). "go" in go.mod is the same
+# floor and the image refuses an older Go (GOTOOLCHAIN=local). To bump: this tag, the go-toolchain stage below, Dockerfile.openvpn,
+# the go-vuln job of .github/workflows/security-scan.yaml, and "go" in go.mod and third_party/openvpn-user/go.mod, never lower.
+FROM golang:1.26.12-alpine AS backend-builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -33,10 +37,17 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -buildvcs=f
 # PINNED to Alpine 3.23 (musl 1.2.5): do not let this float back to "golang:1.26-alpine". musl 1.2.6 (Alpine 3.24) makes the
 # static binary call pwritev2(RWF_NOAPPEND), which old libseccomp allowlists (e.g. CentOS 7, libseccomp 2.3.1) reject with EPERM,
 # so password rehash fails with "disk I/O error: operation not permitted". The native amd64 link takes its libc from this image.
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.23 AS openvpn-user-builder
+# Go 1.26.12 or later is not published as golang:*-alpine3.23 (the last one is 1.26.11, whose standard library is vulnerable), so
+# the stage is what that image was: alpine:3.23 (gcc, musl-dev and musl from 3.23) plus /usr/local/go copied from the pinned Go
+# image. The Go tools there are static binaries (upstream release tarball) and run on any musl. Both stages on $BUILDPLATFORM.
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS go-toolchain
+
+FROM --platform=$BUILDPLATFORM alpine:3.23 AS openvpn-user-builder
 ARG BUILDARCH
 ARG TARGETARCH
-RUN apk add --no-cache gcc musl-dev
+ENV GOTOOLCHAIN=local GOPATH=/go PATH=/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+RUN apk add --no-cache ca-certificates gcc musl-dev && go version
 WORKDIR /src
 COPY third_party/openvpn-user/go.mod third_party/openvpn-user/go.sum ./
 RUN go mod download

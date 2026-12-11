@@ -1,6 +1,6 @@
 module github.com/pashcovich/openvpn-user
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/dgryski/dgoogauth v0.0.0-20190221195224-5a805980a5f3
