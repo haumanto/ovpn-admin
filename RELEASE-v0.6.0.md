@@ -1,6 +1,6 @@
 # Release note: v0.6.0, the offline root
 
-**Status: final text for v0.6.0. Not tagged, not released.** Whether and when to tag is the owner's call. This note describes branch `wt/v060gate` at `6f6ad3a`. If the owner tags, the tag goes on the commit that adds this text, whose parent is `6f6ad3a` and which changes documents only. No product file changed after `d432d38`: `6f6ad3a` adds a probe. **Read by someone other than its author: not as a whole.** Editor wrote it (cards `t_0fa9c1d2` and `t_ae4f2519`). Backend read the lines its three later builds made wrong and named them (cards `t_1b6bba2f`, `t_bd048786` and `t_56cbbe15`). Nobody has reviewed the whole note. What is still open is listed under "Before a tag" at the end.
+**Status: final text for v0.6.0. Not tagged, not released.** Whether and when to tag is the owner's call. This note describes branch `wt/v060gate` at `6f6ad3a`. If the owner tags, the tag goes on the newest of the commits on top of `6f6ad3a`; each of them changes documents only. No product file changed after `d432d38`: `6f6ad3a` adds a probe. **Read by someone other than its author: not as a whole.** Editor wrote it (cards `t_0fa9c1d2`, `t_ae4f2519` and `t_95ac9d65`). Backend read the lines its three later builds made wrong and named them (cards `t_1b6bba2f`, `t_bd048786` and `t_56cbbe15`). Nobody has reviewed the whole note. What is still open is listed under "Before a tag" at the end.
 
 ## Read these three things first
 
@@ -49,7 +49,7 @@ The full steps, with every command, are in UPGRADING.md, section "v0.5.x → v0.
 5. **Confirm the server certificate in the panel** once you have seen a client connect. The installer renewed it.
 6. **Write down two dates:** the signed-until date the installer prints at its end, and the end date of `legacy-ca.crt`. Renew or revoke every user from before the root well before the second date. The transition then closes at the next start (point 3 above).
 
-**If your master runs the sync proxy, steps 1 and 3 do not work for you.** Every master with slaves runs it. `scripts/upgrade.sh` refuses such a master, in these modes too (read: `scripts/upgrade.sh:485-494`; not run in these modes), and this note has no by-hand procedure for v0.6.0. See "Before a tag".
+**If your master runs the sync proxy, steps 1 and 3 do not work for you.** Every master with slaves runs it. `scripts/upgrade.sh` refuses such a master in these modes too, and changes nothing `[B9]`. Do the same steps by hand: UPGRADING.md, v0.6.0 section, "A master that runs the sync proxy". Its request, install and recreate are the commands the slave run used on its master `[B7]`. Its build, check, backup and rollback are the script's steps, read from its source, and were not run on such a master.
 
 ## What was measured
 
@@ -97,6 +97,7 @@ Each figure is quoted from the board card in its tag. "Old client" is a client m
 - **The close and the end-date refusal on a live server with clients.** They ran as rows of the start script, in the Go container and inside the shipped images. No client connected through a server that had just closed its transition. The CA file after the close, root then issuing certificate, ran with a new client in the shape rows `[B1]`, not after a real close. `[B5]`
 - **A failed start on the `--root-bundle` path.** The script's report of a failed start ran on real containers on the plain path of a master that had its root. On the root path it ran as a Go row only. The kill table was not run again after `d432d38`. `[B6]`
 - **A finished upgrade rolled back.** UPGRADING.md step 14 ran once, after an install stopped inside step 3 (row K2, on v0.5.1). The rollback of a finished install is reasoned, not run (P13). `[B3]` `[B4]` `[S 11.1]`
+- **The by-hand path of a master that runs the sync proxy, in full.** Its build, the installer's check, the backup, a stop in the middle of the install and the rollback did not run on such a master. Its request, install and recreate did `[B7]`. `[B9]`
 - **Other ways to run the script:** the older `docker-compose` V1, registry images (the pull path), and an upgrade straight from v0.5.0. Every row started from v0.5.1. `[B4]`
 - **A running server reaching the end date of `legacy-ca.crt`** with the transition open. Reasoned, not run. (A start with that certificate already expired ran as a row of the start script: it closes the transition. `[B5]`) `[S N11, N12]`
 - **A theft of the issuing key.** Every sentence below about a stolen key is the design's reasoning. `[S 1.3]`
@@ -161,7 +162,7 @@ One more, found by the build and not in the design's list: **a stale easy-rsa lo
 
 These are open. Each one makes a sentence of this note, of UPGRADING.md or of `docs/ROOT-CA.md` weaker than the design's, or is a question the design does not answer. Each was found by the card in its tag. Where a card proposed a follow-up, it is named; this note does not say whether that follow-up exists.
 
-1. **A master that runs the sync proxy has no scripted way to v0.6.0.** Every master with slaves runs it. `scripts/upgrade.sh` refuses such a master in every mode, the root modes included (read: `scripts/upgrade.sh:485-494`; not run in the root modes), and UPGRADING.md has no by-hand procedure for v0.6.0. The slave run gave its master the root by hand. `[B7]`
+1. **A master that runs the sync proxy has no scripted way to v0.6.0; it has a by-hand one.** `scripts/upgrade.sh` refuses such a master in every mode, the root modes included (ran against a stand-in container, not a real master `[B9]`). The by-hand path is in UPGRADING.md, v0.6.0 section, "A master that runs the sync proxy". Its request, install and recreate were proved on a real master in the slave run, `probes/slave-v060.sh` `[B7]`. Its build, the installer's check, the backup and the rollback are the script's steps, read from its source, and were not run on such a master. Every master with slaves takes this path.
 2. **The slave's import of 6.4 is not built.** A slave writes the files of the master's archive in place, as v0.5.1 does, and checks nothing new. A bad pair from the master is caught only at the slave's next start. Follow-up proposed in `[B7]`.
 3. **A slave without `pki/crl.pem` exits instead of waiting.** Its panel then cannot sync, so the sync cannot repair it (measured: `crl.pem` did not come back). It never serves, but it needs a hand. A decision for Conductor, proposed in `[B7]`.
 4. **A v0.6.0 slave of a v0.5.x master** waits with `the CA file pki/ca-chain.crt cannot be read`, where the design's 6.4 has a line that names the missing root, and on a fresh slave that wait writes no `start-wait` record, so the script cannot see it. `[B7]`
@@ -186,3 +187,4 @@ These are open. Each one makes a sentence of this note, of UPGRADING.md or of `d
 | `[B6]` | card `t_bd048786`: the refusal of a master without a root and the `start-wait` record, commit `d432d38` | board, comment 406, and `HANDOFF-t_bd048786.md` |
 | `[B7]` | card `t_56cbbe15`: one real slave on v0.6.0, probe `6f6ad3a` | board, comment 407, and `HANDOFF-t_56cbbe15.md` |
 | `[B8]` | card `t_e32384e5`: `docs/ROOT-CA.md` and its ceremony run, commit `13e4eb0` | board, comment 405 |
+| `[B9]` | card `t_95ac9d65`: the by-hand path of a master that runs the sync proxy (UPGRADING.md), and the script's refusal of such a master, run in every mode against a running container labelled as the `sync-proxy` service of a throwaway project (exit status 1, no backup) | board |
