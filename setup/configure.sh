@@ -604,9 +604,14 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # block has passed, and the two halves do not see everything it refuses. They are asked after a run that passed, and after a refusal that names
 # pki/legacy-ca.crt, where their line says what is wrong; every other refusal of the set check keeps its own line. The start goes on only when
 # both passed on the same files: crl_set_files takes the SHA-256 of each file they read, before the set check and after the transition checks, and
-# every read of pki/ca-chain.crt that decides about the transition must be a read of the bytes of the first of the two (the panel's import empties
-# a file and copies into it, so a read can find it empty or cut). A SHA-256 that cannot be told, and files that changed in between, are a wait like
-# every other: the state "files" and a line of its own, in the record too, and the next look after crl_set_retry seconds.
+# every read of pki/ca-chain.crt, the one the set check splits among them, must be a read of the bytes of the first of the two (the panel's import
+# empties a file and copies into it, so a read can find it empty or cut). A SHA-256 that cannot be told, and files that changed in between, are a wait
+# like every other: the state "files" and a line of its own, in the record too, and the next look after crl_set_retry seconds.
+# Whether the transition is open is asked in the run of the set check first (crl_set_open). "Cannot tell" is a wait of its own on a slave, also when
+# both halves pass: the state "transition" and the line of that question. So is an answer that the transition checks after it do not repeat.
+# pki/legacy-ca.crt is one of the files only while the answer is "open": a slave whose master has closed keeps a copy that nothing asks and nothing
+# sends again, and it is not even read here. "Not open" is never a guess: it is the answer of a whole read of the pki/ca-chain.crt of this look, or of
+# a pki/ with no root file.
 # There is no date exception at a start (5.5). A pass prints nothing.
 # A failure is a WAIT, never an exit (D24): nothing below this block runs (no iptables rule, no openvpn), so the VPN port stays closed; the
 # cause is printed on stderr at most once every crl_set_period seconds; the check is run again every crl_set_retry seconds; and the start
@@ -633,8 +638,13 @@ case ${crl_set_tool} in /*) ;; *) crl_set_tool=${PWD}/${crl_set_tool} ;; esac
 crl_set_tool=${crl_set_tool}/crl-set-check.sh
 crl_set_ca="" # the SHA-256 of pki/ca-chain.crt that this look goes by (a slave only, crl_set_files)
 crl_set_hint=' On a master: docker compose -p <project> exec ovpn-admin /app/ovpn-admin --selftest says what is wrong with the bundle. On a slave: wait for the next sync, then look at the master.'
-crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); returns 0 on a pass only
+# crl_set_run: one run of both halves. 0 on a pass only; else crl_set_state and crl_set_line. Also sets crl_set_open, the answer of transition_open
+# (0 open, 1 not open, 2 cannot tell and crl_set_open_why, empty when the run ended before it), and, on a slave with 0, crl_set_copy: the value of
+# pki/legacy-ca.crt (crl_set_sum) from before the halves, empty when it cannot be told (crl_set_open_why).
+crl_set_run() {
   local args=(--ca pki/ca-chain.crt --crl pki/crl-bundle.pem --leaf pki/issued/server.crt) out rc text f rooted=0
+  local answer='^open=([012]) copy=([0-9a-f]{64}|none|no-file|) why=(.*)$'
+  [ -z "${crl_set_ca}" ] || args+=(--ca-sha256 "${crl_set_ca}")
   # The chain of the issuing certificate (5.3 point 2): pki/root-ca.crt + pki/ca.crt as soon as any root file is in pki/ (7.1: root-ca.crt,
   # root-crl.pem, root-ca.id), so that a rooted PKI that lost pki/root-ca.crt is refused as before. An install with none of them has one
   # authority, the self-signed pki/ca.crt, and that is its one chain; it is what pki/ca-chain.crt holds there (setup/pki-generated.sh).
@@ -649,7 +659,8 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
     args+=(--chain pki/ca.crt)
   fi
   # The chain of the old certificate is added inside the run below, so that the openssl calls of that test are inside its bound too.
-  # The run writes its one line on stderr, which is the only thing that reaches this substitution; its status follows as a last line.
+  # The run writes on stderr, which is the only thing that reaches this substitution: a first line with the answer of that test, then the one line
+  # of the check; its status follows as a last line.
   # Everything else of the substitution (job notices of the shell, the timer) goes to /dev/null.
   out=$(
     {
@@ -660,6 +671,11 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
         open=0 transition_call_limit=${crl_set_ask}
         transition_open "${EASY_RSA_LOC}/pki" "${crl_set_ca}" 2>/dev/null || open=$?
         [ "${open}" = 1 ] || args+=(--chain pki/legacy-ca.crt)
+        crl_set_value="" crl_set_why=${transition_why}
+        if [ "${open}" = 0 ] && [ "${OVPN_ROLE:-master}" = "slave" ]; then
+          crl_set_sum legacy-ca.crt || true
+        fi
+        printf 'open=%s copy=%s why=%s\n' "${open}" "${crl_set_value}" "${crl_set_why//$'\n'/ }" >&2
         exec "${BASH}" "${crl_set_tool}" "${args[@]}"
       ) 2>&1 >/dev/null </dev/null &
       pid=$!
@@ -677,70 +693,86 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
   )
   rc=${out##*$'\n'}
   text=${out%$'\n'*}
+  crl_set_open="" crl_set_copy="" crl_set_open_why=""
+  if [[ "${text%%$'\n'*}" =~ ${answer} ]]; then
+    crl_set_open=${BASH_REMATCH[1]} crl_set_copy=${BASH_REMATCH[2]} crl_set_open_why=${BASH_REMATCH[3]//[[:cntrl:]]/}
+    text=${text#*$'\n'}
+  fi
   text=${text%%$'\n'*}
   text=${text//[[:cntrl:]]/}
-  crl_set_line=""
+  crl_set_line="" crl_set_state=crl-set
   if [ "${rc}" = fired ]; then
     crl_set_line="ERROR: the CRL-to-CA check could not decide: the check did not finish within ${crl_set_period} seconds"
-  elif [ "${rc}" = 0 ] && [ -z "${text}" ]; then
+  elif [ "${rc}" = 0 ] && [ -z "${text}" ] && [ -n "${crl_set_open}" ]; then
     return 0
   elif [ "${rc}" = 1 ] && [[ "${text}" == "ERROR: the CRL file does not match the CA file: "* ]]; then
     crl_set_line="${text}${crl_set_hint}"
   elif { [ "${rc}" = 1 ] && [[ "${text}" == "ERROR: openssl verify -crl_check_all does not say OK for "* ]]; } ||
     { [ "${rc}" = 2 ] && [[ "${text}" == "ERROR: the CRL-to-CA check could not decide: "* ]]; }; then
     crl_set_line="${text}"
+  elif [ "${rc}" = 3 ] && [[ "${text}" == "ERROR: the CRL-to-CA check could not decide: "* ]]; then
+    crl_set_state=files crl_set_line="${text}" # not the pki/ca-chain.crt of this look
   else
     # killed, ended in a way it does not end, or printed what it does not print: no verdict, and never a pass
     crl_set_line="ERROR: the CRL-to-CA check could not decide: setup/crl-set-check.sh ended with status ${rc} and gave no verdict"
   fi
   return 1
 }
-# crl_set_files: the public files that the set check and the transition checks of a slave read, the three that say whether there is a root among
-# them, into crl_set_sums: one line per file, its name and its SHA-256. Four must be there and hold something. The others may be missing (no root,
-# no copy of the old certificate): "none" is then their value, and "no-file" when what is there is no file (a stale copy may be a link that points
-# nowhere). 0, or 1 when one of them cannot be told (crl_set_why): a sample that failed is no value and equals nothing.
-crl_set_files() {
-  local f p sum rc
-  crl_set_sums="" crl_set_ca="" crl_set_why=""
-  for f in ca-chain.crt crl-bundle.pem ca.crt issued/server.crt legacy-ca.crt root-ca.crt root-crl.pem root-ca.id; do
-    p="${EASY_RSA_LOC}/pki/${f}"
-    if [ -f "${p}" ]; then
-      rc=0
-      sum=$(sha256sum "${p}" 2>/dev/null) || rc=$?
-      if [ "${rc}" != 0 ] || ! [[ "${sum%% *}" =~ ^[0-9a-f]{64}$ ]] || [ "${sum#* }" != " ${p}" ]; then
-        crl_set_why="the SHA-256 of pki/${f} cannot be told (sha256sum status ${rc})"
-        return 1
-      fi
-      sum=${sum%% *}
-    elif [ -e "${p}" ] || [ -L "${p}" ]; then
-      sum=no-file
-    else
-      sum=none
+# crl_set_sum FILE: the value of pki/FILE into crl_set_value: its SHA-256, "none" when nothing is there, "no-file" when what is there is no file (a link
+# that points nowhere). 0, or 1 when it cannot be told (crl_set_why), and then the value is empty: a sample that failed equals nothing.
+crl_set_sum() {
+  local p="${EASY_RSA_LOC}/pki/$1" rc=0
+  crl_set_value=none crl_set_why=""
+  if [ -f "${p}" ]; then
+    crl_set_value=$(sha256sum "${p}" 2>/dev/null) || rc=$?
+    if [ "${rc}" != 0 ] || ! [[ "${crl_set_value%% *}" =~ ^[0-9a-f]{64}$ ]] || [ "${crl_set_value#* }" != " ${p}" ]; then
+      crl_set_value="" crl_set_why="the SHA-256 of pki/$1 cannot be told (sha256sum status ${rc})"
+      return 1
     fi
+    crl_set_value=${crl_set_value%% *}
+  elif [ -e "${p}" ] || [ -L "${p}" ]; then
+    crl_set_value=no-file
+  fi
+  return 0
+}
+# crl_set_files: the public files that the set check and the transition checks of a slave read whatever the state of the transition, the three that
+# say whether there is a root among them, into crl_set_sums: one line per file, its name and its value. Four must be there and hold something. The
+# others may be missing (no root). 0, or 1 when one of them cannot be told (crl_set_why). The copy of the old certificate is not among them: it is a
+# file of an open transition only (crl_set_run, crl_set_same).
+crl_set_files() {
+  local f
+  crl_set_sums="" crl_set_ca=""
+  for f in ca-chain.crt crl-bundle.pem ca.crt issued/server.crt root-ca.crt root-crl.pem root-ca.id; do
+    crl_set_sum "${f}" || return 1
     case ${f} in
       ca-chain.crt | crl-bundle.pem | ca.crt | issued/server.crt)
-        case ${sum} in
+        case ${crl_set_value} in
           none | no-file) crl_set_why="pki/${f} is not there" ;;
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) crl_set_why="pki/${f} is empty" ;; # the SHA-256 of no bytes
         esac
         [ -z "${crl_set_why}" ] || return 1
         ;;
     esac
-    [ "${f}" != ca-chain.crt ] || crl_set_ca=${sum}
-    crl_set_sums+="${f} ${sum}"$'\n'
+    [ "${f}" != ca-chain.crt ] || crl_set_ca=${crl_set_value}
+    crl_set_sums+="${f} ${crl_set_value}"$'\n'
   done
   return 0
 }
-crl_set_same() { # crl_set_same SUMS: takes the SHA-256 of the files again; 0 when they are SUMS, 1 when not (crl_set_line)
+# crl_set_same SUMS: takes the value of the files again, and of the copy of the old certificate unless the transition is not open; 0 when they are SUMS
+# and crl_set_copy, 1 when not (crl_set_line)
+crl_set_same() {
   local before=$'\n'$1 row names=""
-  if ! crl_set_files; then
+  if ! crl_set_files || { [ "${crl_set_open}" != 1 ] && ! crl_set_sum legacy-ca.crt; }; then
     crl_set_line="ERROR: the check of the files in pki/ could not decide: ${crl_set_why}. It is not started."
     return 1
   fi
-  [ "${crl_set_sums}" != "$1" ] || return 0
   while IFS= read -r row; do
     [ -z "${row}" ] || [[ "${before}" == *$'\n'"${row}"$'\n'* ]] || names+="${names:+, }pki/${row%% *}"
   done <<<"${crl_set_sums}"
+  if [ "${crl_set_open}" != 1 ] && [ "${crl_set_value}" != "${crl_set_copy}" ]; then
+    names+="${names:+, }pki/legacy-ca.crt"
+  fi
+  [ -n "${names}" ] || return 0
   crl_set_line="ERROR: ${names} changed while this start checked the files in pki/, so the checks did not all see the same files. It is not started. They run again every ${crl_set_retry} seconds, and this start goes on by itself once the files stay as they are."
   return 1
 }
@@ -753,15 +785,20 @@ crl_set_wait() { # runs the check, and the transition checks on a slave, until b
       if crl_set_files; then files=${crl_set_sums}; else why=${crl_set_why}; fi
     fi
     if ! crl_set_run; then
-      state=crl-set line=${crl_set_line}
+      state=${crl_set_state} line=${crl_set_line}
     fi
     if [ "${OVPN_ROLE:-master}" = "slave" ]; then
-      if [ -n "${why}" ]; then # no sample to go by: the line of the set check first, when it has one
-        [ -n "${state}" ] || state=files line="ERROR: the check of the files in pki/ could not decide: ${why}. It is not started."
+      if [ -z "${state}" ] && [ "${crl_set_open}" = 2 ]; then # both halves pass, but their first question has no answer
+        state=transition line="ERROR: the check of pki/ca-chain.crt could not decide: ${crl_set_open_why}. It is not started."
+      elif [ -n "${why}" ] || { [ -z "${state}" ] && [ "${crl_set_open}" = 0 ] && [ -z "${crl_set_copy}" ]; }; then
+        # no sample to go by: the line of the set check first, when it has one
+        [ -n "${state}" ] || state=files line="ERROR: the check of the files in pki/ could not decide: ${why:-${crl_set_open_why}}. It is not started."
       elif { [ -z "${state}" ] || [[ "${line}" == *pki/legacy-ca.crt* ]]; } && ! transition_eval "${EASY_RSA_LOC}/pki" slave "${crl_set_ca}"; then
         state=transition line=${transition_line}
       elif [ -z "${state}" ] && ! crl_set_same "${files}"; then
         state=files line=${crl_set_line}
+      elif [ -z "${state}" ] && [ -n "${transition_decided//${crl_set_open}/}" ]; then
+        state=transition line="ERROR: the check of pki/ca-chain.crt could not decide: two reads of one look did not agree whether the transition is open, so a file in pki/ was written meanwhile. It is not started."
       fi
     fi
     [ -n "${state}" ] || break

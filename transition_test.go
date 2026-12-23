@@ -1530,9 +1530,7 @@ func TestTransition_ASyncBetweenTheTwoChecksOfTheSetWaitIsCheckedAgain(t *testin
 	}
 	changed := trChangedLine("crl-bundle.pem")
 	refused := gateRule + "no CRL in pki/crl-bundle.pem is signed by the key of certificate 2 of pki/ca-chain.crt. OpenVPN would accept a revoked certificate of that CA, so it is not started." + gateHint
-	if errs := r.errors(); r.reached() || r.exited && r.code != -1 && r.code != 137 || len(errs) != 2 || errs[0].text != changed || errs[1].text != refused {
-		t.Fatalf("reached=%v exited=%v code=%d, lines %v\nwant the start to wait with\n  %q\n  %q\nstderr:\n%s", r.reached(), r.exited, r.code, errs, changed, refused, r.stderrText())
-	}
+	wantWaits(t, r, changed, refused)
 }
 
 // ---- v0.7.0: the set wait of a slave goes on only over files it read whole (finding R1 of the second audit). The panel's import writes a file by
@@ -1834,7 +1832,8 @@ func TestTransition_FilesThatKeepChangingAreARecordedAndThrottledWait(t *testing
 		{"crl-bundle.pem", "files", trChangedLine("crl-bundle.pem")},
 		{"root-crl.pem", "files", trChangedLine("root-crl.pem")},
 		{"root-ca.id", "files", trChangedLine("root-ca.id")},
-		{"ca-chain.crt", "transition", trChainCannot(trOtherSum)}, // the transition checks see it first
+		{"legacy-ca.crt", "files", trChangedLine("legacy-ca.crt")}, // the transition is open: the copy is one of the files
+		{"ca-chain.crt", "transition", trChainCannot(trOtherSum)},  // the transition checks see it first
 	} {
 		t.Run(c.file, func(t *testing.T) {
 			t.Parallel()
@@ -1920,6 +1919,392 @@ func trMove(t *testing.T, from, to string) {
 	if err := os.Rename(from, to); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// ---- v0.7.0: what the set check itself reads (the rest of finding R1 in the third audit), and the copy that a closed transition does not need
+// (finding R2)
+
+// trPrepare is a slave with the files of p in pki/, chain as its CA file, and <e>/hurt, which a hook of the rows below asks for.
+func trPrepare(t *testing.T, p *trPKI, o trOpts, chain []byte) (e, hurt string) {
+	t.Helper()
+	e = t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, chain, p)
+	hurt = filepath.Join(e, "hurt")
+	trWriteFile(t, hurt, nil)
+	return e, hurt
+}
+
+// trWantOneWait runs a slave whose first look must wait with the line want in the state of the record start-wait. The cause is <e>/hurt: it goes away
+// while the wait sleeps, and the same start goes on.
+func trWantOneWait(t *testing.T, e, state, want string, gate map[string]string) {
+	t.Helper()
+	var early bool
+	var record string
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, gate: gate, hold: 30 * time.Second, onLine: func(r *gateRun) {
+		time.Sleep(time.Second)
+		record = trWaitRecord(e, want)
+		early = r.reached()
+		trRemove(t, filepath.Join(e, "hurt"))
+	}})
+	if errs := r.errors(); early || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached before the cause was gone=%v, lines %v\nwant the start to wait with\n  %q\nstderr:\n%s", early || len(errs) == 0 && r.reached(), errs, want, r.stderrText())
+	}
+	if record != state+" "+want+"\n" {
+		t.Errorf("the record start-wait is %q\nwant the state %s and\n  %q", record, state, want)
+	}
+	trWantWentOn(t, e, r)
+}
+
+const trInTheSetCheck = `[ "${BASH_SUBSHELL}" -gt 0 ]` // the open test of the set check is asked in a process of its own
+
+// The first question of the set check, whether the transition is open, finds pki/ca-chain.crt empty, cut or not there, and the file is whole again
+// for all that comes after it: the set check passes on both chains, and so do the transition checks. The start waits all the same, with the line of
+// that question. Before, its answer was lost and the start went on.
+func TestTransition_AnOpenTestThatCannotTellWaitsThoughTheSetCheckPasses(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	root, old := p.root.pem(), p.legacy.pem()
+	for _, c := range []struct {
+		name, change string
+		part         []byte
+		want         string
+	}{
+		{"empty", trPart, []byte{}, "holds no certificate"},
+		{"cut in the second certificate", trPart, trCat(root, old[:len(old)/2]), "is cut off: certificate 2 has no end line"},
+		{"cut between the two certificates", trPart, root, trOtherSum},
+		{"not there", ":", nil, "cannot be read"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e, _ := trPrepare(t, p, o, trCat(root, old))
+			trWriteFile(t, filepath.Join(e, "part"), c.part)
+			trWantOneWait(t, e, "transition", trChainCannot(c.want), trDuring("transition_open", trInTheSetCheck, c.change))
+		})
+	}
+}
+
+// trHookedOpen makes the open test of the set check find something else in pki/ (shell, before and after it) while <e>/hurt exists.
+func trHookedOpen(before, after string) map[string]string {
+	const call = "crl_set_wait\nset -x"
+	return map[string]string{call: `eval "whole_$(declare -f transition_open)"
+transition_open() {
+  local rc=0 pki="${EASY_RSA_LOC}/pki"
+  if ! { ` + trInTheSetCheck + ` && [ -e "${EASY_RSA_LOC}/hurt" ]; }; then
+    whole_transition_open "$@"
+    return
+  fi
+  ` + before + `
+  whole_transition_open "$@" || rc=$?
+  ` + after + `
+  return "${rc}"
+}
+` + call}
+}
+
+// The same question finds another pki/ca.crt than every other look and says "closed" of an open transition, so the chain of the old certificate is
+// not asked. The transition checks after it say "open": two answers in one look are no answer, and the start waits.
+func TestTransition_TwoAnswersWhetherTheTransitionIsOpenAreAWait(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e, _ := trPrepare(t, p, o, trCat(p.root.pem(), p.legacy.pem()))
+	trWriteFile(t, filepath.Join(e, "other.crt"), trAnotherKey(t).pem())
+	trWantOneWait(t, e, "transition", "ERROR: the check of pki/ca-chain.crt could not decide: two reads of one look did not agree whether the transition is open, so a file in pki/ was written meanwhile. It is not started.",
+		trHookedOpen(`mv "${pki}/ca.crt" "${EASY_RSA_LOC}/ca.kept"; cp "${EASY_RSA_LOC}/other.crt" "${pki}/ca.crt"`, `mv "${EASY_RSA_LOC}/ca.kept" "${pki}/ca.crt"`))
+}
+
+const (
+	trSetCheckOtherSum = gateCannot + "the CA file pki/ca-chain.crt was read with another SHA-256 than at the start of this look: it was written meanwhile, or read in part"
+	trSetCheckNoSum    = gateCannot + "the SHA-256 of the CA file pki/ca-chain.crt cannot be told (sha256sum status %d)"
+)
+
+// The set check splits the bytes that the look goes by, or the start waits: while the check runs, and only then, pki/ca-chain.crt is another file.
+// Before, the first two went on: the check has nothing against either of them.
+func TestTransition_TheSetCheckReadsTheCAFileOfTheLook(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	root, ca, old := p.root.pem(), p.ca.pem(), p.legacy.pem()
+	for _, c := range []struct {
+		name string
+		part []byte
+	}{
+		{"the file of a closed transition", trCat(root, ca)},
+		{"without its last line", trCat(root, old)},
+		{"cut between the two certificates", root},
+		{"cut in the second certificate", trCat(root, old[:len(old)/2])},
+		{"empty", []byte{}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e, _ := trPrepare(t, p, o, trCat(root, old, []byte("\n")))
+			trWriteFile(t, filepath.Join(e, "part"), c.part)
+			trWriteFile(t, filepath.Join(e, "tool.sh"), []byte(`if [ -e hurt ]; then
+  mv pki/ca-chain.crt kept
+  cp part pki/ca-chain.crt
+fi
+rc=0
+bash "${real_tool}" "$@" || rc=$?
+if [ -e kept ]; then
+  mv kept pki/ca-chain.crt
+fi
+exit "${rc}"
+`))
+			trWantOneWait(t, e, "files", trSetCheckOtherSum, map[string]string{
+				"crl_set_wait\nset -x": "export real_tool=${crl_set_tool}\ncrl_set_tool=${EASY_RSA_LOC}/tool.sh\ncrl_set_wait\nset -x"})
+		})
+	}
+}
+
+// A sha256sum that does not answer the set check (its input is a file; the transition checks give it a pipe, and the look a name) is a wait too.
+func TestTransition_ASetCheckThatCannotTellTheBytesItReadsWaits(t *testing.T) {
+	real, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	for _, c := range []struct {
+		name, how string
+		status    int
+	}{
+		{"fails", "exit 1", 1},
+		{"no answer, status 0", "exit 0", 0},
+		{"a part of the answer, status 0", "printf 0123456789abcdef; exit 0", 0},
+		{"the whole answer, status 1", "'" + real + "'; exit 1", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			e, hurt := trPrepare(t, p, o, trCat(p.root.pem(), p.legacy.pem()))
+			trStub(t, e, "sha256sum", "if [ $# = 0 ] && [ -f /dev/stdin ] && [ -e '"+hurt+"' ]; then "+c.how+"; fi\nexec '"+real+"' \"$@\"")
+			trWantOneWait(t, e, "files", fmt.Sprintf(trSetCheckNoSum, c.status), trStubPath)
+		})
+	}
+}
+
+// trStub writes a command that stands in for the tool name into <e>/bin; trStubPath puts that directory in front of PATH for the set wait.
+func trStub(t *testing.T, e, name, body string) {
+	t.Helper()
+	trWriteFile(t, filepath.Join(e, "bin", name), []byte("#!/bin/sh\n"+body+"\n"))
+	if err := os.Chmod(filepath.Join(e, "bin", name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var trStubPath = map[string]string{"crl_set_wait\nset -x": "PATH=${EASY_RSA_LOC}/bin:${PATH}\ncrl_set_wait\nset -x"}
+
+// The argument of setup/crl-set-check.sh by itself: with the SHA-256 of the file the check says what it says without it; with another it ends 3; what
+// is no SHA-256 is a wrong argument.
+func TestTransition_TheSetCheckTakesTheSHA256OfTheCAFile(t *testing.T) {
+	ca, crl := filepath.Join(gatePKI(t), "root.crt"), filepath.Join(gatePKI(t), "root-crl.pem")
+	sum := sha256.Sum256(gateRead(t, "root.crt"))
+	good := hex.EncodeToString(sum[:])
+	for _, c := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"its own", []string{"--ca-sha256", good}, 0, ""},
+		{"another", []string{"--ca-sha256", strings.Repeat("0", 64)}, 3, gateCannot + "the CA file " + ca + " was read with another SHA-256 than at the start of this look: it was written meanwhile, or read in part\n"},
+		{"a part of it", []string{"--ca-sha256", good[:63]}, 2, gateCannot + "--ca-sha256 needs a SHA-256 of 64 hexadecimal digits"},
+		{"empty", []string{"--ca-sha256", ""}, 2, gateCannot + "--ca-sha256 needs a SHA-256 of 64 hexadecimal digits"},
+		{"no value", []string{"--ca-sha256"}, 2, gateCannot + "--ca-sha256 needs a SHA-256 of 64 hexadecimal digits"},
+		{"twice", []string{"--ca-sha256", good, "--ca-sha256", good}, 2, gateCannot + "--ca-sha256 was given twice"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := runCRLSetWith(t, crlSetRun{script: filepath.Join(gateSrc(t), "setup", "crl-set-check.sh")}, crlSetEnv(), append([]string{"--ca", ca, "--crl", crl}, c.args...)...)
+			if r.code != c.code || r.stdout != "" || !strings.HasPrefix(r.stderr, c.want) || (c.want == "") != (r.stderr == "") || strings.Count(r.stderr, "\n") > 1 {
+				t.Errorf("status %d, stdout %q, stderr %q\nwant status %d and %q", r.code, r.stdout, r.stderr, c.code, c.want)
+			}
+		})
+	}
+	// what has that SHA-256 is what is judged: the file is another one as soon as the SHA-256 has been taken
+	t.Run("written after the read", func(t *testing.T) {
+		real, err := exec.LookPath("sha256sum")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := t.TempDir()
+		live := filepath.Join(e, "ca-chain.crt")
+		trWriteFile(t, live, gateRead(t, "root.crt"))
+		trStub(t, e, "sha256sum", "'"+real+"' \"$@\"\necho 'not a certificate' >'"+live+"'")
+		r := runCRLSetWith(t, crlSetRun{script: filepath.Join(gateSrc(t), "setup", "crl-set-check.sh")}, []string{"PATH=" + filepath.Join(e, "bin") + ":" + os.Getenv("PATH")},
+			"--ca", live, "--ca-sha256", good, "--crl", crl)
+		if b := rtRead(t, live); string(b) != "not a certificate\n" || r.code != 0 || r.stderr != "" {
+			t.Errorf("status %d, stderr %q, the file is now %q; want a pass over the bytes that were read", r.code, r.stderr, b)
+		}
+	})
+}
+
+// trUnreadable puts a regular file whose contents cannot be read, for root neither, in the place of path: its modes and its type say nothing of it.
+func trUnreadable(t *testing.T, path string) {
+	t.Helper()
+	_ = os.Remove(path)
+	if err := os.Symlink("/proc/self/mem", path); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("%s is no regular file (%v)", path, err)
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		t.Fatalf("%s can be read (%d bytes)", path, len(b))
+	}
+}
+
+// A slave whose master has closed the transition, or that has no root, does not need its copy of the old certificate, and nothing sends that file again:
+// a copy whose contents cannot be read, or whose SHA-256 cannot be told, does not end, or is another at every look, does not hold the start. Before, it
+// waited for ever.
+func TestTransition_AStaleCopyThatCannotBeReadDoesNotHoldTheStart(t *testing.T) {
+	real, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := func(then string) func(t *testing.T, e, legacy string) {
+		return func(t *testing.T, e, legacy string) {
+			trStub(t, e, "sha256sum", "case \" $* \" in *legacy-ca.crt\\ *) "+then+" ;; esac\nexec '"+real+"' \"$@\"")
+		}
+	}
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, e, legacy string)
+	}{
+		{"its contents cannot be read", func(t *testing.T, e, legacy string) { trUnreadable(t, legacy) }},
+		{"sha256sum fails", asked("exit 1")},
+		{"sha256sum fails at the last look only", asked(`[ ! -e "${0%/bin/*}/once" ] || exit 1; : >"${0%/bin/*}/once"`)},
+		{"sha256sum does not end", asked("exec sleep 300")},
+		{"another at every look", asked(`echo x >>"${0%/bin/*}/pki/legacy-ca.crt"`)},
+	} {
+		for _, noRoot := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, no root=%v", c.name, noRoot), func(t *testing.T) {
+				t.Parallel()
+				o := trOpts{noRoot: noRoot, post: []time.Duration{300 * 24 * time.Hour}}
+				p := trMake(t, o)
+				chain := trCat(p.root.pem(), p.ca.pem())
+				if noRoot {
+					chain = p.legacy.pem()
+				}
+				e, _ := trPrepare(t, p, o, chain)
+				legacy := filepath.Join(e, "pki", "legacy-ca.crt")
+				trWriteFile(t, legacy, p.legacy.pem())
+				if noRoot {
+					trWriteFile(t, filepath.Join(e, "pki", "crl-bundle.pem"), p.crl)
+				}
+				c.make(t, e, legacy)
+				trWantReachedSilently(t, trStart(t, e, trStartOpts{role: "slave", whole: true, gate: trStubPath, limit: 40 * time.Second, hold: 2 * time.Second}))
+			})
+		}
+	}
+}
+
+// The other files of a closed slave are needed as before: one whose SHA-256 cannot be told is a wait, beside a copy that cannot be read too.
+func TestTransition_AClosedSlaveStillNeedsEveryOtherFile(t *testing.T) {
+	real, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := trOpts{post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	for _, f := range []string{"ca-chain.crt", "crl-bundle.pem", "ca.crt", "issued/server.crt", "root-ca.crt", "root-crl.pem", "root-ca.id"} {
+		t.Run(f, func(t *testing.T) {
+			t.Parallel()
+			e, hurt := trPrepare(t, p, o, trCat(p.root.pem(), p.ca.pem()))
+			trUnreadable(t, filepath.Join(e, "pki", "legacy-ca.crt"))
+			trStub(t, e, "sha256sum", "case \" $* \" in *pki/"+f+"\\ *) [ ! -e '"+hurt+"' ] || exit 1 ;; esac\nexec '"+real+"' \"$@\"")
+			trWantOneWait(t, e, "files", "ERROR: the check of the files in pki/ could not decide: the SHA-256 of pki/"+f+" cannot be told (sha256sum status 1). It is not started.", trStubPath)
+		})
+	}
+}
+
+// While the transition is open the copy is needed: one whose SHA-256 cannot be told at the first look at it, or at the last one only, is a wait.
+func TestTransition_ACopyWhoseSHA256CannotBeToldHoldsAnOpenSlave(t *testing.T) {
+	real, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	for name, which := range map[string]string{"at the first look at it": "-eq 1", "at the last look at it only": "-eq 2", "at both": "-gt 0"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e, hurt := trPrepare(t, p, o, trCat(p.root.pem(), p.legacy.pem()))
+			trStub(t, e, "sha256sum", "case \" $* \" in *pki/legacy-ca.crt\\ *) if [ -e '"+hurt+"' ]; then echo x >>'"+e+"/asked'; [ ! \"$(wc -l <'"+e+"/asked')\" "+which+" ] || exit 1; fi ;; esac\nexec '"+real+"' \"$@\"")
+			trWantOneWait(t, e, "files", "ERROR: the check of the files in pki/ could not decide: the SHA-256 of pki/legacy-ca.crt cannot be told (sha256sum status 1). It is not started.", trStubPath)
+		})
+	}
+}
+
+// The transition opens while a closed slave with a copy that cannot be read looks: the sync brings the CA file with the old certificate at one place
+// of the look or another. "Closed" was true of the file before, and says nothing of this one: the start waits, first for the file that changed, then
+// for the copy, and goes on once the genuine copy is there.
+func TestTransition_ATransitionThatOpensDuringALookNeedsTheCopy(t *testing.T) {
+	const call = "crl_set_wait\nset -x"
+	const arrives = `if [ -e "${EASY_RSA_LOC}/arrives" ]; then mv "${EASY_RSA_LOC}/arrives" "${EASY_RSA_LOC}/pki/ca-chain.crt"; fi`
+	hook := func(before, after string) map[string]string {
+		return map[string]string{call: "eval \"whole_$(declare -f transition_eval)\"\ntransition_eval() {\n  local rc=0\n  " + before + "\n  whole_transition_eval \"$@\" || rc=$?\n  " + after + "\n  return \"${rc}\"\n}\n" + call}
+	}
+	copyLine := trItem5Line("slave", "cannot: the file cannot be read as a certificate")
+	for _, c := range []struct {
+		name  string
+		gate  map[string]string
+		lines []string // the second line of one state within 120 s is in the record only
+	}{
+		{"before the open test of the set check", trHookedOpen(arrives, ":"), []string{trSetCheckOtherSum, copyLine}},
+		{"between that test and the set check", trHookedOpen(":", arrives), []string{trSetCheckOtherSum, copyLine}},
+		{"before the transition checks", hook(arrives, ":"), []string{trChainCannot(trOtherSum)}},
+		{"after the transition checks", hook(":", arrives), []string{trChangedLine("ca-chain.crt"), copyLine}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			e, _ := trPrepare(t, p, o, trCat(p.root.pem(), p.ca.pem()))
+			legacy := filepath.Join(e, "pki", "legacy-ca.crt")
+			trUnreadable(t, legacy)
+			trWriteFile(t, filepath.Join(e, "arrives"), trCat(p.root.pem(), p.legacy.pem()))
+			trWriteFile(t, filepath.Join(e, "genuine"), p.legacy.pem())
+			var early bool
+			var record string
+			r := trStart(t, e, trStartOpts{role: "slave", whole: true, gate: c.gate, hold: 40 * time.Second, onLine: func(r *gateRun) {
+				record = trWaitRecord(e, copyLine)
+				trOneMoreLook(t, r) // it still waits
+				early = r.reached()
+				trMove(t, filepath.Join(e, "genuine"), legacy)
+			}})
+			var got []string
+			for _, l := range r.errors() {
+				got = append(got, l.text)
+			}
+			if early || strings.Join(got, "\n") != strings.Join(c.lines, "\n") {
+				t.Fatalf("reached without the copy=%v, lines %q\nwant\n  %q\nstderr:\n%s", early || len(got) == 0 && r.reached(), got, c.lines, r.stderrText())
+			}
+			if record != "transition "+copyLine+"\n" {
+				t.Errorf("the record start-wait is %q\nwant the state transition and\n  %q", record, copyLine)
+			}
+			trWantWentOn(t, e, r)
+		})
+	}
+}
+
+// The other way round: an open slave waits on a copy that cannot be read, and the sync brings the CA file of a closed transition. The copy stays as it
+// is and is not needed any more: the start goes on.
+func TestTransition_ATransitionThatClosesDuringTheWaitEndsTheNeedOfTheCopy(t *testing.T) {
+	o := trOpts{post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e, _ := trPrepare(t, p, o, trCat(p.root.pem(), p.legacy.pem()))
+	legacy, closed := filepath.Join(e, "pki", "legacy-ca.crt"), filepath.Join(e, "closed")
+	trUnreadable(t, legacy)
+	trWriteFile(t, closed, trCat(p.root.pem(), p.ca.pem()))
+	var early bool
+	want := trItem5Line("slave", "cannot: the file cannot be read as a certificate")
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 40 * time.Second, onLine: func(r *gateRun) {
+		trOneMoreLook(t, r)
+		early = r.reached()
+		trMove(t, closed, filepath.Join(e, "pki", "ca-chain.crt"))
+	}})
+	if errs := r.errors(); early || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached while open=%v, lines %v\nwant exactly one\n  %q\nstderr:\n%s", early, errs, want, r.stderrText())
+	}
+	trWantWentOn(t, e, r)
 }
 
 // A fresh slave: its first start finds an empty pki/, and the files come with the first sync, after the root-state block. Item 5 is asked of what

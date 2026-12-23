@@ -3,13 +3,18 @@
 # the openvpn container, on a master and on a slave, and does not start OpenVPN while it fails (it waits, D24). The publish gate, the installer,
 # the slave's import and the self-test are later cards.
 #
-#   crl-set-check.sh --ca <CA file> --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]
+#   crl-set-check.sh --ca <CA file> [--ca-sha256 <SHA-256>] --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]
 #
 #   exit 0  the set is consistent (and, with --leaf, every chain says OK). Nothing at all is printed.
 #   exit 1  a rule failed. One line on stderr: ERROR: the CRL file does not match the CA file: <cause>, or, for the chain check (half 2),
 #           ERROR: openssl verify -crl_check_all does not say OK for <certificate> through <chain> with <CRL file>: <openssl's own error lines>
 #   exit 2  the check could not tell. One line on stderr: ERROR: the CRL-to-CA check could not decide: <cause>
 #           This is a refusal, never a pass.
+#   exit 3  only with --ca-sha256: the CA file was not read whole as the file of that SHA-256, or that cannot be told. The line is one of exit 2.
+#
+# --ca-sha256 is for a caller that has other checks of the same CA file and goes by one SHA-256 for all of them (the wait of a slave in
+# configure.sh). The panel's import empties a file and copies into it, and a read that ends between two PEM blocks looks like a whole, shorter file.
+# The CA file is then read once, into the temporary directory: the SHA-256 is taken of that copy, and the copy is what is split and judged.
 #
 # The causes of exit 1 are the lines of the table of SPEC.md 5.5 (revision 6b), a key named by the positions of its certificates in the CA file
 # and never by a common name. Two causes the table does not list keep a line of their own: a CA file that holds no certificate, and two
@@ -128,6 +133,7 @@ fail() {
 }
 refuse() { fail 1 "$P1" "$1"; }
 cannot() { fail 2 "$P2" "$1"; }
+unbound() { fail 3 "$P2" "$1"; }
 
 # The limit has passed (the watchdog sent SIGUSR1): kill the child, then refuse.
 deadline() {
@@ -141,8 +147,9 @@ trap 'deadline' USR1
 trap 'cannot "the check failed inside itself (line $LINENO) and gave no verdict"' ERR
 
 # ---- arguments: exactly --ca <file> --crl <file>, and either no --leaf and no --chain or one --leaf and at least one --chain
-USAGE='usage: crl-set-check.sh --ca <CA file> --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]'
+USAGE='usage: crl-set-check.sh --ca <CA file> [--ca-sha256 <SHA-256>] --crl <CRL file> [--leaf <certificate> --chain <file>[:<file>...] [--chain ...]]'
 CA=''
+CA_SUM=''
 CRL=''
 LEAF=''
 HAVE_CA=0
@@ -156,6 +163,12 @@ while [ $# -gt 0 ]; do
       [ "$HAVE_CA" = 0 ] || cannot "--ca was given twice"
       CA=$2
       HAVE_CA=1
+      shift 2
+      ;;
+    --ca-sha256)
+      [ $# -ge 2 ] && [[ $2 =~ ^[0-9a-f]{64}$ ]] || cannot "--ca-sha256 needs a SHA-256 of 64 hexadecimal digits ($USAGE)"
+      [ -z "$CA_SUM" ] || cannot "--ca-sha256 was given twice"
+      CA_SUM=$2
       shift 2
       ;;
     --crl)
@@ -195,6 +208,11 @@ CRL_S=$(clean "$CRL")
 for tool in awk mktemp mkdir rm sleep; do
   command -v "$tool" >/dev/null 2>&1 || cannot "the tool \"$tool\" is not available on PATH"
 done
+if [ -n "$CA_SUM" ]; then
+  for tool in cat sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || cannot "the tool \"$tool\" is not available on PATH"
+  done
+fi
 command -v openssl >/dev/null 2>&1 || cannot "the openssl tool is not available on PATH"
 
 WORK=$(mktemp -d 2>/dev/null) || cannot "cannot make a temporary directory"
@@ -262,14 +280,31 @@ run_ssl() {
 
 # ---- split a file into its PEM blocks: $2/1.pem, $2/2.pem, ... one block each, $2/all.pem (every block, in order: the file without anything
 # between its blocks), and $2/count. A single pass, nothing is read into a variable.
-# $1 path, $2 directory, $3 what the file is called in a message ("CA file" / "CRL file")
+# $1 path, $2 directory, $3 what the file is called in a message ("CA file" / "CRL file"), $4 the SHA-256 it must have (empty: not asked)
 split_pem() {
-  local path=$1 dir=$2 kind=$3 rc=0
+  local path=$1 dir=$2 kind=$3 sum=${4:-} got='' rc=0
   [ -d "$dir" ] || mkdir -p -- "$dir"
   [ -f "$path" ] && [ -r "$path" ] || cannot "the $kind $(clean "$path") cannot be read"
   # the 2>/dev/null belongs to the group, not to the shell: a plain "exec 3<file 2>/dev/null" would silence stderr for good
   if ! { exec 3<"$path"; } 2>/dev/null; then
     cannot "the $kind $(clean "$path") cannot be read"
+  fi
+  if [ -n "$sum" ]; then
+    # one read, into a copy; from here on the copy is the file (fd 3)
+    cat <&3 >"$dir/whole" 2>/dev/null 9>&- &
+    spawned $!
+    wait_child || rc=$?
+    exec 3<&-
+    [ "$rc" = 0 ] || unbound "the $kind $(clean "$path") could not be read to its end"
+    sha256sum <"$dir/whole" >"$WORK/o" 2>/dev/null 9>&- &
+    spawned $!
+    wait_child || rc=$?
+    read -r got <"$WORK/o" || true
+    got=${got%% *}
+    [ "$rc" = 0 ] && [[ $got =~ ^[0-9a-f]{64}$ ]] || unbound "the SHA-256 of the $kind $(clean "$path") cannot be told (sha256sum status $rc)"
+    [ "$got" = "$sum" ] ||
+      unbound "the $kind $(clean "$path") was read with another SHA-256 than at the start of this look: it was written meanwhile, or read in part"
+    exec 3<"$dir/whole"
   fi
   awk -v dir="$dir" -v max="$MAX_BLOCKS" '
     function problem(msg) { print msg > (dir "/problem"); close(dir "/problem"); bad = 1; exit }
@@ -329,7 +364,7 @@ MAX_LINES=400
 
 # ---- the CA file
 CA_DIR=$WORK/ca
-split_pem "$CA" "$CA_DIR" "CA file"
+split_pem "$CA" "$CA_DIR" "CA file" "$CA_SUM"
 read -r CA_N <"$CA_DIR/count"
 [[ $CA_N =~ ^[0-9]+$ ]] || cannot "the CA file $CA_S could not be read to its end"
 

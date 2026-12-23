@@ -9,7 +9,9 @@
 #                                               one pass: the close (master only), then the checks of pki/ca-chain.crt, then item 5 (slave only).
 #                                               On a slave it only reads, and the wait of the CRL set check (crl_set_wait in configure.sh) asks it
 #                                               again, of the files a sync has brought meanwhile, with <sum>, the SHA-256 of pki/ca-chain.crt that
-#                                               the wait goes by: then every read of that file must be a read of those bytes, whole
+#                                               the wait goes by: then every read of that file must be a read of those bytes, whole. Whether the
+#                                               transition is open is asked once or twice: transition_decided holds the answers (0 open, 1 not
+#                                               open; a 2 refuses), for the caller to compare
 #   transition_legacy_check <pki> <role>        item 5 of 7.2. A master asks it earlier, in the root-state block of configure.sh
 #   transition_legacy_slave <pki>               the same item on a slave, with its two conditions: the file is there, the transition is open
 #   transition_open <pki directory> [<sum>]     is the transition open? The one shell form of the test of 7.4, for every check that asks it: the
@@ -443,6 +445,7 @@ transition_cafile() {
   # a. the old anchor's end date, while the transition is open (7.4; never on a PKI without a root, where pki/ca.crt is the one authority)
   rc=0
   transition_open "${pki}" "${sum}" || rc=$?
+  transition_decided+=${rc}
   if [ "${rc}" = 1 ]; then
     return 0
   elif [ "${rc}" != 0 ]; then
@@ -607,6 +610,7 @@ transition_legacy_slave() {
   transition_line=""
   [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ] || return 0
   transition_open "${pki}" "${sum}" || rc=$?
+  transition_decided+=${rc}
   if [ "${rc}" = 0 ]; then
     transition_legacy_check "${pki}" slave || return 1
   elif [ "${rc}" != 1 ] && { [ -n "${sum}" ] || [ "${#transition_blocks[@]}" -gt 0 ]; }; then # without <sum>, a CA file that gave no certificate is left to the CRL set check
@@ -624,6 +628,7 @@ transition_eval() {
   transition_note=""
   transition_counted=""
   transition_serials="" # empty: no count was made
+  transition_decided=""
   if [ "${role}" != slave ] && transition_rooted "${pki}" && { [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; }; then
     rc=0
     transition_count "${pki}" || rc=$?

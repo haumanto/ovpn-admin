@@ -460,8 +460,9 @@ func wantProceeds(t *testing.T, r *gateRun) {
 	}
 }
 
-// wantWaits: the start did not go on, did not end, and printed exactly one line, which is want (exact), and nothing else.
-func wantWaits(t *testing.T, r *gateRun, want string) {
+// wantWaits: the start did not go on, did not end, and printed exactly the lines want (one per cause it waited on, exact, in that order), and
+// nothing else.
+func wantWaits(t *testing.T, r *gateRun, want ...string) {
 	t.Helper()
 	if r.reached() {
 		t.Fatalf("the start went on (REACHED) where it must refuse; stderr:\n%s", r.stderrText())
@@ -476,15 +477,17 @@ func wantWaits(t *testing.T, r *gateRun, want string) {
 	if exited && code != -1 && code != 137 {
 		t.Errorf("the start ended (status %d) where it must wait (D24)", code)
 	}
-	if len(errs) != 1 {
-		t.Errorf("want one line while the start waits (at most one every 120 s), got %d:\n%s", len(errs), r.stderrText())
+	if len(errs) != len(want) {
+		t.Errorf("want %d line(s) while the start waits (at most one of a cause every 120 s), got %d:\n%s", len(want), len(errs), r.stderrText())
 	}
-	if errs[0].text != want {
-		t.Errorf("the line is not the one of this cause:\n got  %q\n want %q", errs[0].text, want)
+	for i := range min(len(errs), len(want)) {
+		if errs[i].text != want[i] {
+			t.Errorf("the line is not the one of this cause:\n got  %q\n want %q", errs[i].text, want[i])
+		}
 	}
 	for _, l := range all {
 		if !strings.HasPrefix(l.text, "ERROR:") {
-			t.Errorf("unexpected stderr line besides the one line: %q", l.text)
+			t.Errorf("unexpected stderr line besides the lines of the wait: %q", l.text)
 		}
 	}
 	if strings.Contains(r.stderrText(), "PRIVATE") || strings.Contains(r.stderrText(), "BEGIN") {
