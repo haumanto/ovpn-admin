@@ -1379,6 +1379,149 @@ func TestTransition_Item5IsNotAskedInTheSetWaitOnceTheTransitionIsClosed(t *test
 	}
 }
 
+// ---- v0.7.0: a new pki/ca-chain.crt that a sync brings while the slave is in the set wait gets the whole of the transition block
+
+const trSlaveWay = "Close the transition on the master first: renew there, in the panel (Users, Renew), each certificate issued before the root that is still valid and let its grace end, or revoke it; the master's next start then closes the transition, and this slave goes on by itself once the sync has brought the new CA file (docs/ROOT-CA.md)."
+
+// trLegacyEnding is the old certificate of p (key, subject, serial, key identifier) with another end date, from now.
+func trLegacyEnding(t *testing.T, p *trPKI, ends time.Duration) trCert {
+	t.Helper()
+	tmpl := trLegacyTmpl(p)
+	tmpl.NotAfter = time.Now().Truncate(time.Second).Add(ends)
+	return trSign(t, tmpl, tmpl, &p.issKey.PublicKey, p.issKey)
+}
+
+// The slave waits because its copy is missing. A sync brings a new CA file that the transition block refuses, and the copy that belongs to it (or
+// no copy yet): the start waits with the line of that check, in the log and in the record start-wait. Once a sync brings good files the same start
+// goes on by itself.
+func TestTransition_ACAFileThatComesDuringTheSetWaitGetsTheTransitionChecks(t *testing.T) {
+	const day = 24 * time.Hour
+	dup := func(i, j int) string {
+		return fmt.Sprintf("ERROR: pki/ca-chain.crt holds two certificates with one subject, certificates %d and %d. OpenVPN does not load such a CA file. It is not started.", i, j)
+	}
+	twice := func(t *testing.T, p *trPKI) ([]byte, []byte, string) {
+		return trCat(p.root.pem(), p.ca.pem(), p.legacy.pem()), p.legacy.pem(), dup(2, 3)
+	}
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, p *trPKI) (chain, legacy []byte, want string)
+	}{
+		{"two certificates of one subject", twice},
+		{"two certificates of one subject, the copy still missing", func(t *testing.T, p *trPKI) ([]byte, []byte, string) {
+			chain, _, want := twice(t, p)
+			return chain, nil, want
+		}},
+		{"the old certificate ends in 10 days", func(t *testing.T, p *trPKI) ([]byte, []byte, string) {
+			old := trLegacyEnding(t, p, 10*day+time.Hour)
+			return trCat(p.root.pem(), old.pem()), old.pem(), "ERROR: pki/legacy-ca.crt ends on " + trEndText(old) + " (10 days). This server validates every client against it, and from that date every client is refused. It is not started. " + trSlaveWay
+		}},
+		{"the old certificate has ended", func(t *testing.T, p *trPKI) ([]byte, []byte, string) {
+			old := trLegacyEnding(t, p, -2*day-time.Hour)
+			return trCat(p.root.pem(), old.pem()), old.pem(), "ERROR: pki/legacy-ca.crt ended on " + trEndText(old) + " (2 days ago). This server validates every client against it, and from that date every client would be refused. It is not started. " + trSlaveWay
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := trOpts{pre: []time.Duration{300 * day}}
+			p := trMake(t, o)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			good := trCat(p.root.pem(), p.legacy.pem())
+			trSlaveFiles(t, e, good, p)
+			chain, legacy := filepath.Join(e, "pki", "ca-chain.crt"), filepath.Join(e, "pki", "legacy-ca.crt")
+			if err := os.Remove(legacy); err != nil {
+				t.Fatal(err)
+			}
+			put := func(path string, b []byte) { // whole, by a rename
+				trWriteFile(t, filepath.Join(e, "arrives"), b)
+				trMove(t, filepath.Join(e, "arrives"), path)
+			}
+			newChain, newLegacy, want := c.make(t, p)
+			var early bool
+			var record string
+			r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 40 * time.Second, onLine: func(r *gateRun) {
+				put(chain, newChain)
+				if newLegacy != nil {
+					put(legacy, newLegacy) // last: until now the set check refuses
+				}
+				record = trWaitRecord(e, want)
+				time.Sleep(6 * time.Second) // one more look: it still waits
+				early = r.reached()
+				put(chain, good)
+				put(legacy, p.legacy.pem())
+			}})
+			if early {
+				t.Error("the start went on (REACHED) with the refused CA file")
+			}
+			if record != "transition "+want+"\n" {
+				t.Errorf("the record start-wait is %q\nwant the state transition and\n  %q", record, want)
+			}
+			missing := gateCannot + "the certificate file pki/legacy-ca.crt cannot be read"
+			if errs := r.errors(); len(errs) != 2 || errs[0].text != missing || errs[1].text != want {
+				t.Fatalf("lines %v\nwant exactly\n  %q\n  %q\nstderr:\n%s", errs, missing, want, r.stderrText())
+			}
+			if !r.exited || r.code != 0 || !r.reached() {
+				t.Fatalf("with good files the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+			}
+			trWantOpen(t, e, p, r)
+			if _, err := os.Lstat(trRecord(e)); !os.IsNotExist(err) {
+				t.Errorf("the record start-wait is still there after the wait (%v)", err)
+			}
+		})
+	}
+}
+
+// The same wait, and the sync brings a new CA file that is fine (the old certificate made again, 31 days left) with its genuine copy: the start goes
+// on, and the only line is the one of the missing file.
+func TestTransition_AGoodCAFileThatComesDuringTheSetWaitGoesOn(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	chain, legacy := filepath.Join(e, "pki", "ca-chain.crt"), filepath.Join(e, "pki", "legacy-ca.crt")
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	old := trLegacyEnding(t, p, 31*24*time.Hour+time.Hour)
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 30 * time.Second, onLine: func(r *gateRun) {
+		trWriteFile(t, chain, trCat(p.root.pem(), old.pem()))
+		trWriteFile(t, legacy, old.pem())
+	}})
+	want := gateCannot + "the certificate file pki/legacy-ca.crt cannot be read"
+	if errs := r.errors(); len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("lines %v\nwant exactly one\n  %q\nstderr:\n%s", errs, want, r.stderrText())
+	}
+	if !r.exited || r.code != 0 || !r.reached() {
+		t.Fatalf("the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+	}
+}
+
+// The two checks pass on the same files or the start does not go on: a sync that lands after the set check has passed and before the transition
+// checks have (here the openssl of their first call moves a CRL file in that lacks the issuing CRL) sends the start back to the set check.
+func TestTransition_ASyncBetweenTheTwoChecksOfTheSetWaitIsCheckedAgain(t *testing.T) {
+	real, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := trMake(t, trOpts{})
+	files := map[string][]byte{
+		"ca-chain.crt": trCat(p.root.pem(), p.legacy.pem()), "crl-bundle.pem": trCat(p.crl, p.rootCrl), "root-ca.crt": p.root.pem(), "ca.crt": p.ca.pem(),
+		"legacy-ca.crt": p.legacy.pem(), "issued/server.crt": p.server.pem(), "arrives": p.rootCrl}
+	bin := t.TempDir()
+	// -subject_hash without -issuer_hash is asked by the check for two certificates of one subject only
+	wrapper := "#!/bin/sh\ncase \" $* \" in *' -issuer_hash '*) ;; *' -subject_hash '*) mv \"$PWD/pki/arrives\" \"$PWD/pki/crl-bundle.pem\" 2>/dev/null ;; esac\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "openssl"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// the segment runs in the directory of the start; the wrapper needs the one that holds pki/
+	r := runGate(t, gateOpts{role: "slave", files: files, path: bin, hold: 7 * time.Second, replace: map[string]string{"crl_set_retry=5": "cd \"${EASY_RSA_LOC}\"; crl_set_retry=5"}})
+	if _, err := os.Stat(filepath.Join(r.dir, "pki", "arrives")); !os.IsNotExist(err) {
+		t.Fatalf("the transition checks were not asked, so the sync never landed (%v); reached=%v", err, r.reached())
+	}
+	wantWaits(t, r, gateRule+"no CRL in pki/crl-bundle.pem is signed by the key of certificate 2 of pki/ca-chain.crt. OpenVPN would accept a revoked certificate of that CA, so it is not started."+gateHint)
+}
+
 func trMove(t *testing.T, from, to string) {
 	t.Helper()
 	if err := os.Rename(from, to); err != nil {

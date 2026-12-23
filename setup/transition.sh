@@ -5,7 +5,9 @@
 # setup/configure.sh; it defines functions only and changes nothing when it is sourced.
 #
 #   transition_wait <pki directory> <role>      the whole block: runs transition_eval until it says go on (the wait of D24)
-#   transition_eval <pki directory> <role>      one pass: the close (master only), then the checks of pki/ca-chain.crt, then item 5 (slave only)
+#   transition_eval <pki directory> <role>      one pass: the close (master only), then the checks of pki/ca-chain.crt, then item 5 (slave only).
+#                                               On a slave it only reads, and the wait of the CRL set check (crl_set_wait in configure.sh) asks it
+#                                               again, of the files a sync has brought meanwhile
 #   transition_legacy_check <pki> <role>        item 5 of 7.2. A master asks it earlier, in the root-state block of configure.sh
 #   transition_legacy_slave <pki>               the same item on a slave, with its two conditions: the file is there, the transition is open
 #   transition_open <pki directory>             is the transition open? The one shell form of the test of 7.4, for every check that asks it: the
@@ -49,7 +51,7 @@
 #    On a master it is asked whenever the file is there on a PKI with a root, before the CA file is assembled, because the assembly takes the
 #    file by its presence: a wrong file never reaches pki/ca-chain.crt, and no wrong file makes the count of 1 close a transition. On a slave it
 #    is asked while the transition is open, after the first sync: a copy left behind by a close is no anchor and is not asked. A slave whose copy
-#    is missing has nothing to ask here; the wait of the CRL set check asks the item of the file that a sync brings back. No date is looked
+#    is missing has nothing to ask here; the wait of the CRL set check asks again, of the file that a sync brings back. No date is looked
 #    at: the genuine file that has ended passes, and the start closes the transition. A failure is a failed start check (D24): the start waits.
 #
 # Every openssl call runs with an empty configuration (OPENSSL_CONF=/dev/null), without the default trust store, and under "timeout" (when the
@@ -562,7 +564,7 @@ transition_legacy_check() {
 }
 
 # transition_legacy_slave <pki>: item 5 on a slave, asked when the file is there and the transition is open. 0 pass or not asked, 1 refuse
-# (transition_line). Asked by transition_eval, and again by the wait of the CRL set check (crl_set_wait in configure.sh).
+# (transition_line).
 transition_legacy_slave() {
   local pki=$1 rc=0
   transition_line=""

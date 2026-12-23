@@ -568,6 +568,17 @@ func gateRows() []gateRow {
 	}
 }
 
+// gateSlaveWant are the rows whose verdict or line on a slave is not the one of the table since v0.7.0: a slave asks the checks of the transition
+// block again in this block. The CA file of both holds the issuing and the old certificate, two certificates of one subject, which OpenVPN does
+// not load (SPEC.md 7.2, revision 8; X14): a start must refuse it. The first row went on here before (the transition block, which this test does not
+// run, refused the file); the second waited with the line of half 2. The rows of a master are as the table says.
+var gateSlaveWant = map[string]string{
+	"good_upgraded_install_three_certificates_two_keys": gateTwoOfOneSubject,
+	"half2_serial_named_issuing_crl_error_3":            gateTwoOfOneSubject,
+}
+
+const gateTwoOfOneSubject = "ERROR: pki/ca-chain.crt holds two certificates with one subject, certificates 2 and 3. OpenVPN does not load such a CA file. It is not started."
+
 func TestV060GateRows(t *testing.T) {
 	for _, role := range []string{"", "slave"} {
 		for _, row := range gateRows() {
@@ -575,6 +586,9 @@ func TestV060GateRows(t *testing.T) {
 			name := row.name
 			if role != "" {
 				name = role + "_" + name
+				if want, ok := gateSlaveWant[row.name]; ok {
+					row.want = want
+				}
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
