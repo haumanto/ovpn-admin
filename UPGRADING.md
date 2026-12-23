@@ -6,7 +6,7 @@ Pick your section:
 
 * [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
   * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy)
-* [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (draft; it follows the v0.6.0 section)
+* [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (it follows the v0.6.0 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
   * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
@@ -644,7 +644,7 @@ Run the last line only after the management probe of H10 answers. Then run H10. 
 
 ## v0.6.x → v0.7.0: the start reads the transition from the CA file
 
-**Status: DRAFT. v0.7.0 is not tagged and not released.** The commands that name `v0.7.0` work once that tag exists. `RELEASE-v0.7.0.md` has the full list of changes and limits.
+**Status: final text for v0.7.0, tagged as `v0.7.0`.** The commands below that name `v0.7.0` use that tag. `RELEASE-v0.7.0.md` has the full list of changes and limits.
 
 **What changes for you.** Only the start of the `openvpn` container changes. There is no ceremony, no new file for any user, and no change to your compose files, your `openvpn.conf` or your data. The upgrade recreates the containers, so each connected tunnel drops once.
 

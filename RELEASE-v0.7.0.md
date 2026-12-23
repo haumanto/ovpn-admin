@@ -1,6 +1,6 @@
-# Release note (DRAFT): v0.7.0, the start reads the transition from the CA file
+# v0.7.0: the start reads the transition from the CA file
 
-**Status: DRAFT. Not tagged, not released.** Whether and when to tag is the owner's call. This note describes branch `v070-w1w2` at `ea8c8f8`, on top of v0.6.1. It is not reviewed by anyone other than its author (Editor, card `t_55bead54`).
+**Status: final text for v0.7.0.** This note describes the `v0.7.0` tag, on top of v0.6.1. The product files in the tag are those of `ea8c8f8`; every commit after it changes documents only. QA read the documents against the tree and ran the images, and the security reads ended in a sign-off with findings. The cards and reports are under "Checked before the tag" at the end.
 
 This release is for servers with an offline root. It changes the start checks of the `openvpn` container, one log line, two texts of `scripts/upgrade.sh` and the documents. The panel's code does not change. There is no new command, no ceremony, no new file for any user and no config change.
 
@@ -59,7 +59,7 @@ To go back, check out v0.6.1, build and recreate (reasoned, not run as a rollbac
 
 ## What ran
 
-All on images built from this commit, with a real master and a real slave, unless a row says otherwise `[B7]`.
+All on images built from `ea8c8f8`, with a real master and a real slave, unless a row says otherwise `[B7]`. The commits after `ea8c8f8` change documents only.
 
 | What | Result | OpenVPN |
 |---|---|---|
@@ -98,10 +98,11 @@ All on images built from this commit, with a real master and a real slave, unles
 
 The limits of v0.6.0 stand, apart from point 5 of its list "Before a tag" (the old copy on a slave), which this release fixes.
 
-## Before a tag
+## Checked before the tag
 
-1. A read of these documents against the tree, by somebody other than their author.
-2. The owner's decision to tag. Until then the images and the `v0.7.0` commands of UPGRADING.md do not exist.
+- **The documents, read against the tree by QA** (cards `t_6ac70fa5` and `t_8778053f`; `QA-CARD7-REPORT.md`, `QA-CARD9-REPORT.md`): a pass with findings, then a pass on the commit that fixed them. The last commit, which made this text final, came after these reads. It changes labels only: the title, the status, the line on the images and this list here, two lines of UPGRADING.md and one of README.md.
+- **The images, run by QA** at `ea8c8f8` (card `t_4bdbbc8d`; `QA-CARD4-REPORT.md`): a pass with findings. The results are under "What ran".
+- **The security reads** (`AUDIT-v0.7.0-DIFF.md`, `AUDIT-v0.7.0-REREAD.md`, `AUDIT-v0.7.0-REREAD2.md`, `AUDIT-v0.7.0-REREAD3.md`): the first three held the sign-off. The fourth gave it, with findings, at `ea8c8f8`, for the part it read again: the wait of a slave's start. The limits that stay are under "Limits" (`[A L1]` to `[A L4]`, `[A F1]`).
 
 ## Legend of tags
 
