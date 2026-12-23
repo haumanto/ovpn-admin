@@ -340,6 +340,7 @@ func rootFrame(t *testing.T, begin, end string) string {
 type rootStartOpts struct {
 	role     string        // "" master
 	withGate bool          // also: the generated files (setup/pki-generated.sh) and the start check (crl-set-check.sh)
+	path     string        // in front of PATH
 	limit    time.Duration // how long to wait for an ERROR line or REACHED
 }
 
@@ -354,7 +355,7 @@ func rootStart(t *testing.T, e string, o rootStartOpts) *gateRun {
 	if err := os.MkdirAll(setup, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{"crl-set-check.sh", "pki-generated.sh"} {
+	for _, f := range []string{"crl-set-check.sh", "pki-generated.sh", "transition.sh"} {
 		if b, err := os.ReadFile(filepath.Join(gateSrc(t), "setup", f)); err == nil {
 			if err := os.WriteFile(filepath.Join(setup, f), b, 0o755); err != nil {
 				t.Fatal(err)
@@ -366,6 +367,7 @@ func rootStart(t *testing.T, e string, o rootStartOpts) *gateRun {
 	src.WriteString(rootFrame(t, rootStateBegin, rootStateEnd))
 	if o.withGate {
 		src.WriteString(`. "$(dirname "${BASH_SOURCE[0]}")/pki-generated.sh"` + "\n")
+		src.WriteString(`. "$(dirname "${BASH_SOURCE[0]}")/transition.sh"` + "\n") // the start check asks transition_open
 		src.WriteString(`pki_generated_assemble "${EASY_RSA_LOC}/pki" || echo "ERROR: the generated files of pki/ were not all written (line above); the start check below decides" >&2` + "\n")
 		src.WriteString(gateSegment(t))
 	}
@@ -376,6 +378,9 @@ func rootStart(t *testing.T, e string, o rootStartOpts) *gateRun {
 	}
 	cmd := exec.Command("bash", probe)
 	cmd.Env = os.Environ()
+	if o.path != "" {
+		cmd.Env = append(cmd.Env, "PATH="+o.path+":"+os.Getenv("PATH"))
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
@@ -945,6 +950,21 @@ func TestRootStart_AnInterruptedInstallWaitsAndNamesTheStep(t *testing.T) {
 			}
 		})
 	}
+	// v0.7.0: the journal comes before item 5 of 7.2 (pki/legacy-ca.crt): a file that item 5 refuses does not hide the interrupted install
+	t.Run("before_the_check_of_legacy_ca", func(t *testing.T) {
+		e := rootGatePKI(t)
+		if err := os.WriteFile(filepath.Join(e, "pki", "legacy-ca.crt"), gateRead(t, "other.crt"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rootWantWaitLine(t, rootStart(t, e, rootStartOpts{withGate: true, limit: 20 * time.Second}), "ERROR: pki/legacy-ca.crt is not the old CA certificate that belongs to pki/ca.crt: it has another public key")
+		j := filepath.Join(e, "root-install.journal")
+		if err := os.WriteFile(j, []byte(rtJournalHead+"\nstep 5\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-2 * time.Minute)
+		_ = os.Chtimes(j, old, old)
+		rootWantWaitLine(t, rootStart(t, e, rootStartOpts{withGate: true, limit: 20 * time.Second}), "ERROR: an install of a root bundle was interrupted at step 5 ")
+	})
 	t.Run("young_journal_waits_silently", func(t *testing.T) {
 		e := rootGatePKI(t)
 		if err := os.WriteFile(filepath.Join(e, "root-install.journal"), []byte(rtJournalHead+"\nstep 2\n"), 0o600); err != nil {

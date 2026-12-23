@@ -74,6 +74,7 @@ type trPKI struct {
 	root, ca, legacy, server trCert
 	pre, post                []trCert
 	crl, rootCrl             []byte
+	rootKey, issKey          *ecdsa.PrivateKey
 }
 
 func trKey(t *testing.T) *ecdsa.PrivateKey {
@@ -156,6 +157,7 @@ func trMake(t *testing.T, o trOpts) *trPKI {
 	now := time.Now().Truncate(time.Second)
 	p := &trPKI{}
 	rootKey, issKey := trKey(t), trKey(t)
+	p.rootKey, p.issKey = rootKey, issKey
 	spki, err := x509.MarshalPKIXPublicKey(&issKey.PublicKey)
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +265,8 @@ func trSlaveFiles(t *testing.T, e string, caChain []byte, p *trPKI) {
 
 type trStartOpts struct {
 	role    string            // "" master
+	whole   bool              // the root-state block of configure.sh first, with the real record start-wait (in <e>/state/control)
+	sync    string            // a directory whose files arrive in pki/ between the root-state block and the transition (a fresh slave's first sync)
 	replace map[string]string // a declared value of the frame and its replacement
 	limit   time.Duration     // how long to watch the run when no line comes
 	hold    time.Duration     // after the first ERROR or WARNING line: how long to go on watching
@@ -304,6 +308,21 @@ func trStart(t *testing.T, e string, o trStartOpts) *gateRun {
 	}
 	var src strings.Builder
 	fmt.Fprintf(&src, "EASY_RSA_LOC='%s'\nOVPN_ROLE='%s'\nTMPDIR='%s'\nexport TMPDIR\nset -ex\ncd \"${EASY_RSA_LOC}\"\n", e, o.role, t.TempDir())
+	if o.whole {
+		if err := os.MkdirAll(filepath.Dir(trRecord(e)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&src, "tcv2_record_dir() { printf '%%s' '%s'; }\n", filepath.Dir(trRecord(e)))
+		record := rootFrame(t, `# --- the record start-wait (SPEC.md 7.2, D24) ---`, rootStateBegin)
+		if !strings.Contains(record, "start_wait_set() {") {
+			t.Fatal("configure.sh: the record start-wait does not stand right before the root-state block")
+		}
+		src.WriteString(record)
+		src.WriteString(rootFrame(t, rootStateBegin, rootStateEnd))
+	}
+	if o.sync != "" {
+		fmt.Fprintf(&src, "cp -R '%s'/. \"${EASY_RSA_LOC}/pki/\"\n", o.sync)
+	}
 	if o.role != "slave" {
 		src.WriteString(`. "$(dirname "${BASH_SOURCE[0]}")/pki-generated.sh"` + "\n")
 		src.WriteString(`pki_generated_assemble "${EASY_RSA_LOC}/pki" || echo "ERROR: the generated files of pki/ were not all written (line above); the start check below decides" >&2` + "\n")
@@ -387,6 +406,9 @@ func trStart(t *testing.T, e string, o trStartOpts) *gateRun {
 		}
 	}
 }
+
+// trRecord is the record start-wait of a run with o.whole.
+func trRecord(e string) string { return filepath.Join(e, "state", "control", "start-wait") }
 
 func trStdout(r *gateRun) []string {
 	r.mu.Lock()
@@ -819,6 +841,443 @@ func TestTransition_ARealV051InstallClosesOnceItsLastOldCertificateIsRevoked(t *
 	}
 	if got, want := rtRead(t, filepath.Join(pki, "ca-chain.crt")), trCat(rtRead(t, filepath.Join(pki, "root-ca.crt")), rtRead(t, filepath.Join(pki, "ca.crt"))); !bytes.Equal(got, want) {
 		t.Fatal("pki/ca-chain.crt after the close is not root-ca.crt then ca.crt")
+	}
+}
+
+// ---- v0.7.0: the CRL set check reads the transition from the CA file (SPEC.md 5.3 point 2, 7.4), over the whole start
+
+// trAnotherKey is a self-signed CA certificate with the subject of the issuing certificate and another key: what a slave keeps as its old copy
+// after its master made a new issuing key.
+func trAnotherKey(t *testing.T) trCert {
+	t.Helper()
+	k := trKey(t)
+	tmpl := trCA("ca", 0x1111, time.Now().AddDate(-2, 0, 0), time.Now().AddDate(5, 0, 0), []byte("another-key-identifier"))
+	return trSign(t, tmpl, tmpl, &k.PublicKey, k)
+}
+
+// A slave whose master has closed the transition: the CA file is root, then issuing, and the sync left the slave's copy of the old certificate
+// in pki/ (an import deletes nothing). The copy is not asked, whatever it is: the start goes on, silent, and the copy stays as it is. Before: an
+// ended copy, and a copy of another key, made the start wait for ever.
+func TestTransition_ASlaveWithAStaleCopyAfterTheCloseStarts(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		ends  time.Duration
+		other bool
+	}{
+		{"still valid", 0, false},
+		{"ended", -2 * 24 * time.Hour, false},
+		{"of another key", 0, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := trOpts{legacyEnds: c.ends, post: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			if c.other {
+				p.legacy = trAnotherKey(t)
+			}
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			trSlaveFiles(t, e, trCat(p.root.pem(), p.ca.pem()), p)
+			before := rootTreeState(t, filepath.Join(e, "pki"))
+			r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 2 * time.Second})
+			trWantReachedSilently(t, r)
+			if d := rootDiff(before, rootTreeState(t, filepath.Join(e, "pki"))); len(d) != 0 {
+				t.Errorf("the start changed pki/: %v", d)
+			}
+		})
+	}
+}
+
+// A slave whose CA file still holds the old certificate and whose copy pki/legacy-ca.crt is gone: the second verify is owed and cannot be made, so
+// the start waits; once the file is back (the next sync writes it) the same start goes on by itself.
+func TestTransition_ASlaveWithoutItsCopyWaitsWhileTheTransitionIsOpenAndGoesOnWhenItIsBack(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	legacy := filepath.Join(e, "pki", "legacy-ca.crt")
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	var early bool
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 30 * time.Second, onLine: func(r *gateRun) {
+		time.Sleep(6 * time.Second) // one more look: it still waits
+		early = r.reached()
+		trWriteFile(t, legacy, p.legacy.pem())
+	}})
+	want := gateCannot + "the certificate file pki/legacy-ca.crt cannot be read"
+	if errs := r.errors(); len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("lines %v\nwant exactly one\n  %q\nstderr:\n%s", errs, want, r.stderrText())
+	}
+	if early {
+		t.Fatal("the start went on while the file was missing")
+	}
+	if !r.exited || r.code != 0 || !r.reached() {
+		t.Fatalf("the start did not go on once the file was back: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+	}
+}
+
+// An install with no root: its CA file is a copy of the self-signed ca.crt, which holds the issuing key. That is no open transition: the start
+// goes on without pki/legacy-ca.crt, on a master and on a slave.
+func TestTransition_AnInstallWithoutARootStartsAsBeforeOnAMasterAndOnASlave(t *testing.T) {
+	for _, role := range []string{"", "slave"} {
+		t.Run("role "+role, func(t *testing.T) {
+			o := trOpts{noRoot: true, post: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			pki := filepath.Join(e, "pki")
+			trWriteFile(t, filepath.Join(pki, "ca-chain.crt"), p.legacy.pem())
+			trWriteFile(t, filepath.Join(pki, "server-chain.crt"), p.legacy.pem())
+			trWriteFile(t, filepath.Join(pki, "crl-bundle.pem"), p.crl)
+			r := trStart(t, e, trStartOpts{role: role, whole: true, hold: 2 * time.Second})
+			trWantReachedSilently(t, r)
+		})
+	}
+}
+
+// ---- v0.7.0: item 5 of 7.2 at a start: pki/legacy-ca.crt is self-signed and has the public key, the subject and the subject key identifier of
+// pki/ca.crt. Asked on a master whenever the file is there, in the root-state block, before the CA file is assembled; on a slave when the file is
+// there and the transition is open, after the first sync.
+
+const (
+	trItem5Master = "This start would take it into the server's CA file. It is not started. Put the genuine file back first: it is the old self-signed CA certificate, usually still the second certificate in pki/ca-chain.crt, which this start has not written, or the pki/ca.crt of a backup from before the root. This start then goes on by itself. Do not only remove pki/legacy-ca.crt: the server then starts without the old certificate and refuses every client whose certificate was issued before the root."
+	trItem5Slave  = "It is not started. The next successful sync writes the master's file here again, and this start then goes on by itself; if this line comes back after that, look at pki/legacy-ca.crt on the master. The genuine file is the old self-signed CA certificate that pki/ca-chain.crt holds. Do not only remove pki/legacy-ca.crt: this start then waits for the file until a sync brings it."
+)
+
+func trItem5Line(role, differs string) string {
+	way := trItem5Master
+	if role == "slave" {
+		way = trItem5Slave
+	}
+	if strings.HasPrefix(differs, "cannot: ") {
+		return "ERROR: the check of pki/legacy-ca.crt could not decide: " + strings.TrimPrefix(differs, "cannot: ") + ". " + way
+	}
+	return "ERROR: pki/legacy-ca.crt is not the old CA certificate that belongs to pki/ca.crt: " + differs + ". " + way
+}
+
+var (
+	trOIDSKID = asn1.ObjectIdentifier{2, 5, 29, 14}
+	trOIDBC   = asn1.ObjectIdentifier{2, 5, 29, 19}
+)
+
+// trLegacyTmpl is the template of the genuine legacy-ca.crt of p: its subject, serial, dates and key identifier.
+func trLegacyTmpl(p *trPKI) *x509.Certificate {
+	c := p.legacy.c
+	tmpl := trCA("ca", 0, c.NotBefore, c.NotAfter, c.SubjectKeyId)
+	tmpl.SerialNumber = c.SerialNumber
+	return tmpl
+}
+
+// trNoSKID makes a CA template carry no subject key identifier (crypto/x509 computes one for every template with IsCA).
+func trNoSKID(tmpl *x509.Certificate) *x509.Certificate {
+	tmpl.SubjectKeyId, tmpl.IsCA, tmpl.BasicConstraintsValid = nil, false, false
+	tmpl.ExtraExtensions = []pkix.Extension{{Id: trOIDBC, Critical: true, Value: []byte{0x30, 0x03, 0x01, 0x01, 0xff}}}
+	return tmpl
+}
+
+// trName is the DER of a name of one common name, in the string type of tag.
+func trName(t *testing.T, tag int, cn string) []byte {
+	t.Helper()
+	b, err := asn1.Marshal(pkix.RDNSequence{{{Type: asn1.ObjectIdentifier{2, 5, 4, 3}, Value: asn1.RawValue{Tag: tag, Bytes: []byte(cn)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// trHexID is a key identifier as openssl prints it.
+func trHexID(b []byte) string {
+	var parts []string
+	for _, x := range b {
+		parts = append(parts, fmt.Sprintf("%02X", x))
+	}
+	return strings.Join(parts, ":")
+}
+
+// trDumpCN is a name of one common name as the check prints it: the encoded bytes of the value, its type among them.
+func trDumpCN(tag int, cn string) string {
+	return "2.5.4.3=#" + strings.ToUpper(hex.EncodeToString(append([]byte{byte(tag), byte(len(cn))}, cn...)))
+}
+
+type trWrong struct {
+	name string
+	// make writes the wrong file over legacy (the path of pki/legacy-ca.crt) and says what the line must name
+	make func(t *testing.T, p *trPKI, legacy string) string
+}
+
+func trWrongFiles() []trWrong {
+	write := func(t *testing.T, path string, c trCert) { t.Helper(); trWriteFile(t, path, c.pem()) }
+	self := func(t *testing.T, p *trPKI, tmpl *x509.Certificate) trCert {
+		return trSign(t, tmpl, tmpl, &p.issKey.PublicKey, p.issKey)
+	}
+	subject := func(t *testing.T, p *trPKI, path string, tag int, cn string) string {
+		tmpl := trLegacyTmpl(p)
+		tmpl.RawSubject = trName(t, tag, cn)
+		write(t, path, self(t, p, tmpl))
+		return "its subject is " + trDumpCN(tag, cn) + " and the one of pki/ca.crt is " + trDumpCN(asn1.TagPrintableString, "ca") + ", compared byte for byte"
+	}
+	return []trWrong{
+		{"no subject key identifier (right key, subject and serial)", func(t *testing.T, p *trPKI, path string) string {
+			write(t, path, self(t, p, trNoSKID(trLegacyTmpl(p))))
+			return "it has no subject key identifier and pki/ca.crt has one"
+		}},
+		{"no subject key identifier, ended", func(t *testing.T, p *trPKI, path string) string {
+			tmpl := trNoSKID(trLegacyTmpl(p))
+			tmpl.NotAfter = time.Now().Add(-48 * time.Hour)
+			write(t, path, self(t, p, tmpl))
+			return "it has no subject key identifier and pki/ca.crt has one"
+		}},
+		{"another subject key identifier", func(t *testing.T, p *trPKI, path string) string {
+			tmpl := trLegacyTmpl(p)
+			tmpl.SubjectKeyId = []byte{1, 2, 3, 4}
+			write(t, path, self(t, p, tmpl))
+			return "its subject key identifier is 01:02:03:04 and the one of pki/ca.crt is " + trHexID(p.ca.c.SubjectKeyId)
+		}},
+		{"another key", func(t *testing.T, p *trPKI, path string) string {
+			k := trKey(t)
+			tmpl := trLegacyTmpl(p)
+			write(t, path, trSign(t, tmpl, tmpl, &k.PublicKey, k))
+			return "it has another public key"
+		}},
+		{"another key and another subject", func(t *testing.T, p *trPKI, path string) string {
+			k := trKey(t)
+			tmpl := trLegacyTmpl(p)
+			tmpl.RawSubject = trName(t, asn1.TagPrintableString, "cb")
+			write(t, path, trSign(t, tmpl, tmpl, &k.PublicKey, k))
+			return "it has another public key; its subject is " + trDumpCN(asn1.TagPrintableString, "cb") + " and the one of pki/ca.crt is " + trDumpCN(asn1.TagPrintableString, "ca") + ", compared byte for byte"
+		}},
+		{"another subject", func(t *testing.T, p *trPKI, path string) string {
+			return subject(t, p, path, asn1.TagPrintableString, "ca2")
+		}},
+		{"a subject that differs in case only", func(t *testing.T, p *trPKI, path string) string {
+			return subject(t, p, path, asn1.TagPrintableString, "CA")
+		}},
+		{"the same subject in another string type", func(t *testing.T, p *trPKI, path string) string {
+			return subject(t, p, path, asn1.TagUTF8String, "ca")
+		}},
+		{"issuer and subject equal, signed by another key", func(t *testing.T, p *trPKI, path string) string {
+			tmpl := trLegacyTmpl(p)
+			write(t, path, trSign(t, tmpl, tmpl, &p.issKey.PublicKey, trKey(t)))
+			return "it is not self-signed"
+		}},
+		{"the root-signed ca.crt", func(t *testing.T, p *trPKI, path string) string {
+			write(t, path, p.ca)
+			return "it is not self-signed"
+		}},
+		{"a second certificate behind the genuine one", func(t *testing.T, p *trPKI, path string) string {
+			trWriteFile(t, path, trCat(p.legacy.pem(), trAnotherKey(t).pem()))
+			return "it holds 2 PEM blocks and must hold one certificate"
+		}},
+		{"a link that points nowhere", func(t *testing.T, p *trPKI, path string) string {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/nowhere/legacy-ca.crt", path); err != nil {
+				t.Fatal(err)
+			}
+			return "cannot: the file cannot be read (a link that points to no file here)"
+		}},
+		{"no certificate", func(t *testing.T, p *trPKI, path string) string {
+			trWriteFile(t, path, []byte("not a certificate\n"))
+			return "cannot: the file cannot be read as a certificate"
+		}},
+		{"a subject key identifier that cannot be read", func(t *testing.T, p *trPKI, path string) string {
+			tmpl := trLegacyTmpl(p)
+			tmpl.ExtraExtensions = []pkix.Extension{{Id: trOIDSKID, Value: []byte{0x01, 0x01, 0xff}}}
+			der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &p.issKey.PublicKey, p.issKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trWriteFile(t, path, trCert{der: der}.pem())
+			return "cannot: the subject key identifier of legacy-ca.crt cannot be read (openssl status 0)"
+		}},
+	}
+}
+
+// Every wrong file, on a master and on a slave. One client from before the root is still valid, so the transition would stay open. The start
+// waits with one line that names the file and what differs, the record start-wait holds that line, and nothing under pki/ has changed: on a
+// master the CA file of the last start (the genuine certificate is its second) is not written from the wrong file, and the transition is not
+// closed. Once the genuine file is back the same start goes on by itself.
+func TestTransition_Item5AWrongLegacyFileWaitsWithTheLineAndTheRecord(t *testing.T) {
+	for _, role := range []string{"", "slave"} {
+		for _, w := range trWrongFiles() {
+			t.Run(map[string]string{"": "master", "slave": "slave"}[role]+", "+w.name, func(t *testing.T) {
+				t.Parallel()
+				o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+				p := trMake(t, o)
+				e := t.TempDir()
+				pki := filepath.Join(e, "pki")
+				legacy := filepath.Join(pki, "legacy-ca.crt")
+				trWrite(t, e, p, o)
+				trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p) // on a master: the files of its last start
+				want := trItem5Line(role, w.make(t, p, legacy))
+				before := rootTreeState(t, pki)
+				var early bool
+				var record string
+				var changed []string
+				r := trStart(t, e, trStartOpts{role: role, whole: true, hold: 40 * time.Second, onLine: func(r *gateRun) {
+					time.Sleep(6 * time.Second) // one more look: it still waits
+					early = r.reached()
+					b, _ := os.ReadFile(trRecord(e))
+					record = string(b)
+					changed = rootDiff(before, rootTreeState(t, pki))
+					_ = os.Remove(legacy)
+					trWriteFile(t, legacy, p.legacy.pem())
+				}})
+				if errs := r.errors(); len(errs) != 1 || errs[0].text != want {
+					t.Fatalf("lines %v\nwant exactly one\n  %q\nstderr:\n%s", errs, want, r.stderrText())
+				}
+				if early {
+					t.Error("the start went on (REACHED) with the wrong file")
+				}
+				state := map[string]string{"": "root-state", "slave": "transition"}[role]
+				if record != state+" "+want+"\n" {
+					t.Errorf("the record start-wait is %q, want the state %s and the line", record, state)
+				}
+				if len(changed) != 0 {
+					t.Errorf("the start wrote into pki/ while it waited: %v", changed)
+				}
+				if !r.exited || r.code != 0 || !r.reached() {
+					t.Fatalf("with the genuine file back the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+				}
+				trWantOpen(t, e, p, r)
+				if _, err := os.Lstat(trRecord(e)); !os.IsNotExist(err) {
+					t.Errorf("the record start-wait is still there after the wait (%v)", err)
+				}
+			})
+		}
+	}
+}
+
+// The genuine file passes, on a master and on a slave: the start goes on, silent, the transition open.
+func TestTransition_Item5TheGenuineFilePasses(t *testing.T) {
+	for _, role := range []string{"", "slave"} {
+		t.Run("role "+role, func(t *testing.T) {
+			o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+			r := trStart(t, e, trStartOpts{role: role, whole: true, hold: 2 * time.Second})
+			trWantReachedSilently(t, r)
+			trWantOpen(t, e, p, r)
+		})
+	}
+}
+
+// Item 5 never looks at a date: a genuine file that has ended passes it, and the start closes the transition, which is the way out of an ended
+// old anchor.
+func TestTransition_Item5AGenuineFileThatHasEndedPassesAndTheStartCloses(t *testing.T) {
+	o := trOpts{legacyEnds: -2 * 24 * time.Hour, pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	r := trStart(t, e, trStartOpts{whole: true, hold: 2 * time.Second})
+	trWantClosed(t, e, p, r, "pki/legacy-ca.crt ended on "+trEndText(p.legacy)+", and since then no certificate issued before the root can be accepted")
+	trWantReachedSilently(t, r)
+}
+
+// The subject key identifier when pki/ca.crt has none: a file without one passes, a file with one waits.
+func TestTransition_Item5TheIdentifierWhenTheIssuingCertificateHasNone(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		both    bool
+		differs string
+	}{
+		{"both have none", true, ""},
+		{"only the old one has it", false, "it has a subject key identifier and pki/ca.crt has none"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := trOpts{}
+			p := trMake(t, o)
+			tmpl := trNoSKID(trCA("ca", 0x3333, p.ca.c.NotBefore, p.ca.c.NotAfter, nil))
+			p.ca = trSign(t, tmpl, p.root.c, &p.issKey.PublicKey, p.rootKey)
+			if c.both {
+				l := trNoSKID(trLegacyTmpl(p))
+				p.legacy = trSign(t, l, l, &p.issKey.PublicKey, p.issKey)
+			}
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			r := rootStart(t, e, rootStartOpts{limit: 20 * time.Second}) // the root-state block alone: the item itself
+			if c.differs == "" {
+				trWantReachedSilently(t, r)
+				return
+			}
+			rootWantWaitLine(t, r, trItem5Line("", c.differs))
+		})
+	}
+}
+
+// The other side of the comparison cannot be read: the line names pki/ca.crt and does not send the operator to replace pki/legacy-ca.crt.
+func TestTransition_Item5AnIssuingCertificateThatCannotBeReadIsNamed(t *testing.T) {
+	p := trMake(t, trOpts{})
+	e := t.TempDir()
+	trWrite(t, e, p, trOpts{})
+	trWriteFile(t, filepath.Join(e, "pki", "ca.crt"), []byte("not a certificate\n"))
+	r := rootStart(t, e, rootStartOpts{limit: 20 * time.Second})
+	rootWantWaitLine(t, r, "ERROR: the check of pki/legacy-ca.crt could not decide: the public key of ca.crt cannot be read (openssl status 1: ")
+	if l := r.errors()[0].text; !strings.HasSuffix(l, "). It is not started.") || strings.Contains(l, "genuine") {
+		t.Errorf("the line gives a way out that does not fit an unreadable pki/ca.crt: %q", l)
+	}
+}
+
+// Where item 5 asks nothing, no openssl is needed: with an openssl that always fails, the root-state block of a master passes without the file,
+// passes on an install with no root whatever the file is (nothing takes it there), and passes on a slave (which asks later).
+func TestTransition_Item5AsksNothingOnAMasterWithoutTheFileOrWithoutARoot(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "openssl"), []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := func(t *testing.T, o trOpts, role string, edit func(p *trPKI, legacy string)) *gateRun {
+		p := trMake(t, o)
+		e := t.TempDir()
+		trWrite(t, e, p, o)
+		edit(p, filepath.Join(e, "pki", "legacy-ca.crt"))
+		return rootStart(t, e, rootStartOpts{role: role, path: bin, limit: 20 * time.Second})
+	}
+	t.Run("a master without the file", func(t *testing.T) {
+		trWantReachedSilently(t, start(t, trOpts{}, "", func(p *trPKI, legacy string) { _ = os.Remove(legacy) }))
+	})
+	t.Run("a master without a root", func(t *testing.T) {
+		trWantReachedSilently(t, start(t, trOpts{noRoot: true}, "", func(p *trPKI, legacy string) { trWriteFile(t, legacy, p.ca.pem()) }))
+	})
+	t.Run("a slave", func(t *testing.T) {
+		trWantReachedSilently(t, start(t, trOpts{}, "slave", func(p *trPKI, legacy string) { trWriteFile(t, legacy, p.ca.pem()) }))
+	})
+	t.Run("the control: a master with the file asks", func(t *testing.T) {
+		rootWantWaitLine(t, start(t, trOpts{}, "", func(p *trPKI, legacy string) {}), "ERROR: the check of pki/legacy-ca.crt could not decide: ")
+	})
+}
+
+// A fresh slave: its first start finds an empty pki/, and the files come with the first sync, after the root-state block. Item 5 is asked of what
+// the sync brought: the genuine file passes, a wrong one waits.
+func TestTransition_Item5AFreshSlaveAsksItOfWhatTheFirstSyncBrings(t *testing.T) {
+	for _, wrong := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrong=%v", wrong), func(t *testing.T) {
+			o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			master := t.TempDir()
+			trWrite(t, master, p, o)
+			trSlaveFiles(t, master, trCat(p.root.pem(), p.legacy.pem()), p)
+			want := ""
+			if wrong {
+				w := trWrongFiles()[0]
+				want = trItem5Line("slave", w.make(t, p, filepath.Join(master, "pki", "legacy-ca.crt")))
+			}
+			e := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(e, "pki"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := trStart(t, e, trStartOpts{role: "slave", whole: true, sync: filepath.Join(master, "pki"), hold: 2 * time.Second})
+			if !wrong {
+				trWantReachedSilently(t, r)
+				return
+			}
+			if errs := r.errors(); r.reached() || len(errs) != 1 || errs[0].text != want {
+				t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+			}
+		})
 	}
 }
 

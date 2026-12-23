@@ -13,6 +13,9 @@ package main
 // seconds. A row that expects a refusal watches the run until the line comes, then for longer than one retry, and then kills the whole session
 // of the run (setsid), every process in it.
 //
+// Since v0.7.0 the block asks setup/transition.sh whether the transition is open (transition_open). configure.sh has sourced that file before the
+// block; here runGate sources it, right before the text of the block.
+//
 // V060GATE_SRC names another directory that holds setup/configure.sh and setup/crl-set-check.sh: the text before the change (to show the rows
 // red), or a mutated copy (the mutation proof).
 
@@ -216,6 +219,7 @@ type gateOpts struct {
 	files   map[string][]byte
 	replace map[string]string // a declared value of the segment ("crl_set_period=120") and its replacement; the row fails if it is not there
 	path    string            // in front of PATH
+	role    string            // OVPN_ROLE of the run ("" master)
 	limit   time.Duration     // how long to wait for the line or for REACHED
 	hold    time.Duration     // after the line: how long to go on watching
 	onLine  func(r *gateRun)  // called once, when the first ERROR line has come (the run still going)
@@ -300,6 +304,7 @@ func gateSession(sid int) []int {
 }
 
 func gateKillSession(sid int) {
+	_ = syscall.Kill(sid, syscall.SIGKILL) // the shell first: one that outlives its child says "Killed" on stderr, a line that is not the start's
 	for try := 0; try < 20; try++ {
 		pids := gateSession(sid)
 		if len(pids) == 0 {
@@ -312,7 +317,7 @@ func gateKillSession(sid int) {
 	}
 }
 
-// runGate writes the files into <dir>/pki, the segment into <dir>/setup/start.sh beside a copy of crl-set-check.sh, and runs it.
+// runGate writes the files into <dir>/pki, the segment into <dir>/setup/start.sh beside copies of crl-set-check.sh and transition.sh, and runs it.
 func runGate(t *testing.T, o gateOpts) *gateRun {
 	t.Helper()
 	gatePKI(t)
@@ -346,9 +351,11 @@ func runGate(t *testing.T, o gateOpts) *gateRun {
 	if err := os.MkdirAll(setup, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if tool, err := os.ReadFile(filepath.Join(gateSrc(t), "setup", "crl-set-check.sh")); err == nil {
-		if err := os.WriteFile(filepath.Join(setup, "crl-set-check.sh"), tool, 0o755); err != nil {
-			t.Fatal(err)
+	for _, name := range []string{"crl-set-check.sh", "transition.sh"} {
+		if tool, err := os.ReadFile(filepath.Join(gateSrc(t), "setup", name)); err == nil {
+			if err := os.WriteFile(filepath.Join(setup, name), tool, 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	tmp := filepath.Join(dir, "tmp")
@@ -356,7 +363,7 @@ func runGate(t *testing.T, o gateOpts) *gateRun {
 		t.Fatal(err)
 	}
 	probe := filepath.Join(setup, "start.sh")
-	src := "EASY_RSA_LOC='" + dir + "'\nTMPDIR='" + tmp + "'\nexport TMPDIR\nset -ex\n" + seg + "echo REACHED\n"
+	src := "EASY_RSA_LOC='" + dir + "'\nOVPN_ROLE='" + o.role + "'\nTMPDIR='" + tmp + "'\nexport TMPDIR\n. '" + filepath.Join(setup, "transition.sh") + "'\nset -ex\n" + seg + "echo REACHED\n"
 	if err := os.WriteFile(probe, []byte(src), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -538,6 +545,17 @@ func gateRows() []gateRow {
 		{"half2_serial_named_issuing_crl_error_3", set("crl-bundle.pem", "iss-serial.pem", "root-crl.pem"),
 			"ERROR: openssl verify -crl_check_all does not say OK for pki/issued/server.crt through pki/legacy-ca.crt with pki/crl-bundle.pem: error 3 at 0 depth lookup: unable to get certificate CRL. It is not started.", nil},
 
+		// ---- v0.7.0: the second chain follows the CA file (SPEC.md 5.3 point 2 and 7.4), not the presence of pki/legacy-ca.crt. The CA file as a
+		// start writes it while the transition is open is root, then the old certificate.
+		{"open_as_the_start_assembles_it", set("ca-chain.crt", "root.crt", "legacy.crt"), "", nil},
+		{"open_as_the_start_assembles_it_serial_named_issuing_crl", both(set("ca-chain.crt", "root.crt", "legacy.crt"), set("crl-bundle.pem", "iss-serial.pem", "root-crl.pem")),
+			"ERROR: openssl verify -crl_check_all does not say OK for pki/issued/server.crt through pki/legacy-ca.crt with pki/crl-bundle.pem: error 3 at 0 depth lookup: unable to get certificate CRL. It is not started.", nil},
+		{"open_and_the_file_is_missing", both(set("ca-chain.crt", "root.crt", "legacy.crt"), set("legacy-ca.crt")),
+			gateCannot + "the certificate file pki/legacy-ca.crt cannot be read", nil},
+		{"closed_with_a_stale_copy_that_is_still_valid", set("ca-chain.crt", "root.crt", "ca.crt"), "", nil},
+		{"closed_with_a_stale_copy_that_is_still_valid_serial_named_issuing_crl", both(set("ca-chain.crt", "root.crt", "ca.crt"), set("crl-bundle.pem", "iss-serial.pem", "root-crl.pem")), "", nil},
+		{"closed_with_a_stale_copy_of_another_key", both(set("ca-chain.crt", "root.crt", "ca.crt"), set("legacy-ca.crt", "other.crt")), "", nil},
+
 		// ---- cannot tell: each refuses with its own sentence
 		{"cannot_tell_certificate_without_basic_constraints", both(set("ca-chain.crt", "root.crt", "ca.crt", "legacy-nobc.crt"), set("legacy-ca.crt", "legacy-nobc.crt")),
 			gateCannot + "certificate 3 of pki/ca-chain.crt has no basicConstraints", nil},
@@ -551,23 +569,52 @@ func gateRows() []gateRow {
 }
 
 func TestV060GateRows(t *testing.T) {
-	for _, row := range gateRows() {
-		row := row
-		t.Run(row.name, func(t *testing.T) {
-			t.Parallel()
-			f := gateFiles(t)
-			if row.edit != nil {
-				row.edit(t, f)
+	for _, role := range []string{"", "slave"} {
+		for _, row := range gateRows() {
+			role, row := role, row
+			name := row.name
+			if role != "" {
+				name = role + "_" + name
 			}
-			if row.want == "" {
-				r := runGate(t, gateOpts{files: f})
-				wantProceeds(t, r)
-				return
-			}
-			// after the line, watch for longer than one retry (crl_set_retry, 5 s): no second line, still waiting
-			r := runGate(t, gateOpts{files: f, hold: 7 * time.Second})
-			wantWaits(t, r, row.want)
-		})
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := gateFiles(t)
+				if row.edit != nil {
+					row.edit(t, f)
+				}
+				if row.want == "" {
+					r := runGate(t, gateOpts{files: f, role: role})
+					wantProceeds(t, r)
+					return
+				}
+				// after the line, watch for longer than one retry (crl_set_retry, 5 s): no second line, still waiting
+				r := runGate(t, gateOpts{files: f, role: role, hold: 7 * time.Second})
+				wantWaits(t, r, row.want)
+			})
+		}
+	}
+}
+
+// v0.7.0: a test of the transition that cannot tell never drops the second verify. The openssl here fails on the one call only that test makes
+// (-issuer_hash), over a set that only the second verify refuses: the start still refuses, with the line of that verify.
+func TestV070GateATransitionThatCannotBeToldKeepsTheSecondVerify(t *testing.T) {
+	bin := t.TempDir()
+	real, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := filepath.Join(bin, "asked")
+	wrapper := "#!/bin/sh\ncase \" $* \" in *' -issuer_hash '*) echo x >>'" + asked + "'; exit 3 ;; esac\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "openssl"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := gateFiles(t)
+	f["ca-chain.crt"] = gateCat(t, "root.crt", "legacy.crt")
+	f["crl-bundle.pem"] = gateCat(t, "iss-serial.pem", "root-crl.pem")
+	r := runGate(t, gateOpts{files: f, path: bin, hold: 2 * time.Second})
+	wantWaits(t, r, "ERROR: openssl verify -crl_check_all does not say OK for pki/issued/server.crt through pki/legacy-ca.crt with pki/crl-bundle.pem: error 3 at 0 depth lookup: unable to get certificate CRL. It is not started.")
+	if _, err := os.Stat(asked); err != nil {
+		t.Fatalf("the block never asked whether the transition is open, so this row shows nothing: %v", err)
 	}
 }
 

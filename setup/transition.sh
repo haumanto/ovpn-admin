@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # The close of the transition (SPEC.md 7.4, decision D22) and the two checks of the CA file at a start (SPEC.md 7.2, revision 8: the old
 # anchor's end date, and two certificates of one subject), as setup/configure.sh runs them: after the three generated files are assembled
-# and before the CRL set check and the gates, on a master and on a slave. Sourced by setup/configure.sh; it defines functions only and changes
-# nothing when it is sourced.
+# and before the CRL set check and the gates, on a master and on a slave; and item 5 of 7.2, the check of pki/legacy-ca.crt itself. Sourced by
+# setup/configure.sh; it defines functions only and changes nothing when it is sourced.
 #
 #   transition_wait <pki directory> <role>      the whole block: runs transition_eval until it says go on (the wait of D24)
-#   transition_eval <pki directory> <role>      one pass: the close (master only), then the checks of pki/ca-chain.crt
+#   transition_eval <pki directory> <role>      one pass: the close (master only), then the checks of pki/ca-chain.crt, then item 5 (slave only)
+#   transition_legacy_check <pki> <role>        item 5 of 7.2. A master asks it earlier, in the root-state block of configure.sh
+#   transition_open <pki directory>             is the transition open? The one shell form of the test of 7.4, for every check that asks it: the
+#                                               end-date check and item 5 below, and the second verify of the CRL set check (crl_set_run in
+#                                               configure.sh)
 #
 # The order is the design's: the close has its turn first, and the end-date check comes after it (7.2: "The check comes after the close has
 # had its turn"). A start that closes the transition leaves pki/legacy-ca.crt out of the CA file, and then there is nothing for the end-date
@@ -37,6 +41,12 @@
 #       hash, a collision of 32 bits, would be refused too: a false refusal, never a false pass.)
 #    A CA file that is missing, or holds no certificate block, is left to the CRL set check that comes next: it refuses such a file with its
 #    own line. A block that openssl cannot read here is a refusal ("could not decide"), never a pass.
+#
+# 3. Item 5 of 7.2 (v0.7.0): pki/legacy-ca.crt is self-signed and has the public key, the subject and the subject key identifier of pki/ca.crt.
+#    On a master it is asked whenever the file is there on a PKI with a root, before the CA file is assembled, because the assembly takes the
+#    file by its presence: a wrong file never reaches pki/ca-chain.crt, and no wrong file makes the count of 1 close a transition. On a slave it
+#    is asked while the transition is open, after the first sync: a copy left behind by a close is no anchor and is not asked. No date is looked
+#    at: the genuine file that has ended passes, and the start closes the transition. A failure is a failed start check (D24): the start waits.
 #
 # Every openssl call runs with an empty configuration (OPENSSL_CONF=/dev/null), without the default trust store, and under "timeout" (when the
 # tool is there) of transition_call_limit seconds: a call that does not end is a "cannot tell". Nothing here reads a private key.
@@ -183,6 +193,75 @@ transition_rooted() {
   return 1
 }
 
+# transition_read_blocks <file>: the PEM certificates of a file into transition_blocks, one element each. 0, or 1 when the file cannot be read.
+transition_read_blocks() {
+  local line block="" in=0
+  transition_blocks=()
+  if [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    return 1
+  fi
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line=${line%$'\r'}
+    if [ "${line}" = "-----BEGIN CERTIFICATE-----" ]; then
+      in=1
+      block=${line}$'\n'
+    elif [ "${in}" = 1 ]; then
+      block+=${line}$'\n'
+      if [ "${line}" = "-----END CERTIFICATE-----" ]; then
+        transition_blocks+=("${block}")
+        in=0
+      fi
+    fi
+  done <"$1"
+  return 0
+}
+
+# transition_open <pki>: the test of 7.4. The transition is open while pki/ca-chain.crt holds a self-signed certificate with the issuing key (the
+# key of pki/ca.crt), whatever lies in pki/legacy-ca.crt: a slave keeps its copy of that file long after its master has closed. 0 open
+# (transition_old holds each such certificate, as PEM text), 1 not open, 2 cannot tell (transition_why says why). A caller must never read 2 as
+# "not open".
+# A PKI with no root file has no transition: its CA file is a copy of the one self-signed pki/ca.crt, which holds the issuing key too.
+# "Self-signed" is asked of the names (subject and issuer are one name) and the key, not of the signature: OpenSSL takes a certificate of the CA
+# file as an anchor without checking its own signature, so this never says "not open" of one the daemon takes as its anchor.
+transition_open() {
+  local pki=$1 i out rc issuing
+  transition_old=()
+  transition_why=""
+  transition_rooted "${pki}" || return 1
+  if ! transition_read_blocks "${pki}/ca-chain.crt"; then
+    transition_why="pki/ca-chain.crt cannot be read"
+    return 2
+  fi
+  if [ "${#transition_blocks[@]}" = 0 ]; then
+    transition_why="pki/ca-chain.crt holds no certificate"
+    return 2
+  fi
+  rc=0
+  issuing=$(transition_x509 "${pki}/ca.crt" -pubkey 2>&1) || rc=$?
+  if [ "${rc}" != 0 ] || [[ ${issuing} != "-----BEGIN PUBLIC KEY-----"* ]]; then
+    transition_why="the key of pki/ca.crt cannot be read (openssl status ${rc}: $(transition_clean "${issuing}"))"
+    return 2
+  fi
+  for i in "${!transition_blocks[@]}"; do
+    rc=0
+    out=$(transition_x509 "${transition_blocks[i]}" -subject_hash -issuer_hash 2>&1) || rc=$?
+    if [ "${rc}" != 0 ] || ! [[ ${out} =~ ^([0-9a-f]{8})$'\n'([0-9a-f]{8})$ ]]; then
+      transition_why="certificate $((i + 1)) gives no issuer hash (openssl status ${rc}: $(transition_clean "${out}"))"
+      return 2
+    fi
+    [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] || continue # not self-issued
+    rc=0
+    out=$(transition_x509 "${transition_blocks[i]}" -pubkey 2>&1) || rc=$?
+    if [ "${rc}" != 0 ] || [[ ${out} != "-----BEGIN PUBLIC KEY-----"* ]]; then
+      transition_why="the key of certificate $((i + 1)) cannot be read (openssl status ${rc})"
+      return 2
+    fi
+    [ "${out}" = "${issuing}" ] || continue # a self-signed certificate of another key: the root
+    transition_old+=("${transition_blocks[i]}")
+  done
+  [ "${#transition_old[@]}" -gt 0 ]
+}
+
 # transition_enddate <certificate>: the notAfter text of openssl ("Dec 21 05:00:00 2026 GMT") into transition_end, and its Unix time into
 # transition_end_s (computed here from that text, for the number of days in the line only; the decision is openssl's -checkend). 0 or 2.
 transition_enddate() {
@@ -237,29 +316,14 @@ transition_close() {
 
 # transition_cafile <pki> <role>: the checks of pki/ca-chain.crt. 0 pass, 1 refuse (transition_line says why).
 transition_cafile() {
-  local pki=$1 role=$2 file="$1/ca-chain.crt" line block="" in=0 blocks=() i j out rc issuing="" hashes=() now left way
+  local pki=$1 role=$2 old i j out rc hashes=() now left way
   transition_line=""
-  if [ ! -f "${file}" ] || [ ! -r "${file}" ]; then
-    return 0 # the CRL set check refuses it, with its own line
-  fi
-  while IFS= read -r line || [ -n "${line}" ]; do
-    line=${line%$'\r'}
-    if [ "${line}" = "-----BEGIN CERTIFICATE-----" ]; then
-      in=1
-      block=${line}$'\n'
-    elif [ "${in}" = 1 ]; then
-      block+=${line}$'\n'
-      if [ "${line}" = "-----END CERTIFICATE-----" ]; then
-        blocks+=("${block}")
-        in=0
-      fi
-    fi
-  done <"${file}"
-  [ "${#blocks[@]}" -gt 0 ] || return 0 # left to the CRL set check
+  transition_read_blocks "${pki}/ca-chain.crt" || return 0 # the CRL set check refuses it, with its own line
+  [ "${#transition_blocks[@]}" -gt 0 ] || return 0         # left to the CRL set check
   # b. two certificates of one subject
-  for i in "${!blocks[@]}"; do
+  for i in "${!transition_blocks[@]}"; do
     rc=0
-    out=$(transition_x509 "${blocks[i]}" -subject_hash 2>&1) || rc=$?
+    out=$(transition_x509 "${transition_blocks[i]}" -subject_hash 2>&1) || rc=$?
     if [ "${rc}" != 0 ] || ! [[ ${out} =~ ^[0-9a-f]{8}$ ]]; then
       transition_line="ERROR: the check of pki/ca-chain.crt could not decide: certificate $((i + 1)) gives no subject hash (openssl status ${rc}: $(transition_clean "${out}")). It is not started."
       return 1
@@ -274,40 +338,26 @@ transition_cafile() {
       fi
     done
   done
-  # a. the old anchor's end date: only on a PKI with a root (without one there is no transition, and pki/ca.crt is the one authority)
-  transition_rooted "${pki}" || return 0
+  # a. the old anchor's end date, while the transition is open (7.4; never on a PKI without a root, where pki/ca.crt is the one authority)
   rc=0
-  issuing=$(transition_x509 "${pki}/ca.crt" -pubkey 2>&1) || rc=$?
-  if [ "${rc}" != 0 ] || [[ ${issuing} != "-----BEGIN PUBLIC KEY-----"* ]]; then
-    transition_line="ERROR: the check of pki/ca-chain.crt could not decide: the key of pki/ca.crt cannot be read (openssl status ${rc}: $(transition_clean "${issuing}")). It is not started."
+  transition_open "${pki}" || rc=$?
+  if [ "${rc}" = 1 ]; then
+    return 0
+  elif [ "${rc}" != 0 ]; then
+    transition_line="ERROR: the check of pki/ca-chain.crt could not decide: ${transition_why}. It is not started."
     return 1
   fi
-  for i in "${!blocks[@]}"; do
+  for old in "${transition_old[@]}"; do
     rc=0
-    out=$(transition_x509 "${blocks[i]}" -issuer_hash 2>&1) || rc=$?
-    if [ "${rc}" != 0 ] || ! [[ ${out} =~ ^[0-9a-f]{8}$ ]]; then
-      transition_line="ERROR: the check of pki/ca-chain.crt could not decide: certificate $((i + 1)) gives no issuer hash (openssl status ${rc}: $(transition_clean "${out}")). It is not started."
-      return 1
-    fi
-    [ "${out}" = "${hashes[i]}" ] || continue # not self-issued
-    rc=0
-    out=$(transition_x509 "${blocks[i]}" -pubkey 2>&1) || rc=$?
-    if [ "${rc}" != 0 ] || [[ ${out} != "-----BEGIN PUBLIC KEY-----"* ]]; then
-      transition_line="ERROR: the check of pki/ca-chain.crt could not decide: the key of certificate $((i + 1)) cannot be read (openssl status ${rc}). It is not started."
-      return 1
-    fi
-    [ "${out}" = "${issuing}" ] || continue # a self-signed certificate of another key: the root
-    # the old self-signed certificate of the issuing key: the transition is open (7.4)
-    rc=0
-    transition_ends_within "${blocks[i]}" "${transition_window}" || rc=$?
+    transition_ends_within "${old}" "${transition_window}" || rc=$?
     [ "${rc}" != 1 ] || continue # it ends 30 days from now or later
     if [ "${rc}" = 0 ]; then
       rc=0
-      transition_enddate "${blocks[i]}" || rc=$?
+      transition_enddate "${old}" || rc=$?
     fi
     if [ "${rc}" = 0 ]; then
       rc=0
-      transition_ends_within "${blocks[i]}" 0 || rc=$?
+      transition_ends_within "${old}" 0 || rc=$?
     fi
     if [ "${rc}" = 2 ]; then
       transition_line="ERROR: the check of pki/ca-chain.crt could not decide: ${transition_why}. It is not started."
@@ -335,8 +385,115 @@ transition_cafile() {
   return 0
 }
 
-# transition_eval <pki> <role>: the close (master), then the checks of the CA file. Sets transition_line (the refusal) and transition_note
-# (a WARNING that does not stop the start). 0 go on, 1 wait.
+# transition_skid <certificate>: its subject key identifier into transition_id, empty when it has none. 0, or 2 when it cannot be told. openssl
+# ends 0 and prints nothing on stdout for a certificate without the extension: "none" is that answer with that status, and nothing else is.
+transition_skid() {
+  local out rc=0 re=$'^X509v3 Subject Key Identifier:[^\n]*\n +([0-9A-F]{2}(:[0-9A-F]{2})*) *$'
+  transition_id=""
+  out=$(transition_x509 "$1" -ext subjectKeyIdentifier 2>/dev/null) || rc=$?
+  if [ "${rc}" = 0 ] && [ -z "${out}" ]; then
+    return 0
+  fi
+  if [ "${rc}" = 0 ] && [[ ${out} =~ ${re} ]]; then
+    transition_id=${BASH_REMATCH[1]}
+    return 0
+  fi
+  transition_why="the subject key identifier of ${1##*/} cannot be read (openssl status ${rc})"
+  return 2
+}
+
+# transition_field <certificate> <what> <prefix> <openssl x509 arguments>: the answer, which begins with prefix, into transition_answer. 0, or 2
+# when it cannot be told.
+transition_field() {
+  local f=$1 what=$2 prefix=$3 rc=0
+  shift 3
+  transition_answer=$(transition_x509 "${f}" "$@" 2>&1) || rc=$?
+  if [ "${rc}" != 0 ] || [[ ${transition_answer} != "${prefix}"* ]]; then
+    transition_why="the ${what} of ${f##*/} cannot be read (openssl status ${rc}: $(transition_clean "${transition_answer}"))"
+    return 2
+  fi
+  transition_answer=${transition_answer#"${prefix}"}
+}
+
+# transition_legacy_differs <pki>: the comparison of item 5. 0: pki/legacy-ca.crt is the old certificate of pki/ca.crt; 1: it is not
+# (transition_why says what differs); 2: it cannot be told (transition_why says why); 3: the same, and the cause is pki/ca.crt.
+#   - one PEM block, a certificate: the assembly joins the whole file, and openssl reads the first certificate of a file only
+#   - self-signed: its signature verifies under its own key, dates not looked at (equal names alone do not say so)
+#   - the subject: the encoded bytes, string types and case among them, as the installer compares them (rootca.go), not OpenSSL's canonical form
+#   - the subject key identifier: equal, or none in both
+transition_legacy_differs() {
+  local pki=$1 old="$1/legacy-ca.crt" ca="$1/ca.crt" text rest n rc differs="" key subject id
+  local name=(-subject -nameopt oid,dump_all,dump_der,sep_comma_plus)
+  if ! transition_read_blocks "${old}"; then
+    transition_why="the file cannot be read"
+    [ ! -L "${old}" ] || [ -e "${old}" ] || transition_why="${transition_why} (a link that points to no file here)"
+    return 2
+  fi
+  { text=$(<"${old}"); } 2>/dev/null || text=""
+  rest=${text//-----BEGIN /}
+  n=$(((${#text} - ${#rest}) / 11))
+  if [ "${n}" -gt 1 ]; then
+    transition_why="it holds ${n} PEM blocks and must hold one certificate"
+    return 1
+  elif [ "${#transition_blocks[@]}" != 1 ]; then
+    transition_why="the file cannot be read as a certificate"
+    return 2
+  fi
+  transition_field "${ca}" "public key" "-----BEGIN PUBLIC KEY-----" -pubkey || return 3
+  key=${transition_answer}
+  transition_field "${ca}" subject subject= "${name[@]}" || return 3
+  subject=${transition_answer}
+  transition_skid "${ca}" || return 3
+  id=${transition_id}
+  rc=0
+  transition_verify "${old}" -no_check_time -check_ss_sig -CAfile "${old}" || rc=$?
+  case ${rc} in
+    0) ;;
+    1) differs="it is not self-signed" ;;
+    *) return 2 ;;
+  esac
+  transition_field "${old}" "public key" "-----BEGIN PUBLIC KEY-----" -pubkey || return 2
+  [ "${transition_answer}" = "${key}" ] || differs="${differs:+${differs}; }it has another public key"
+  transition_field "${old}" subject subject= "${name[@]}" || return 2
+  [ "${transition_answer}" = "${subject}" ] ||
+    differs="${differs:+${differs}; }its subject is $(transition_clean "${transition_answer}") and the one of pki/ca.crt is $(transition_clean "${subject}"), compared byte for byte"
+  transition_skid "${old}" || return 2
+  if [ "${transition_id}" != "${id}" ]; then
+    if [ -z "${transition_id}" ]; then
+      rest="it has no subject key identifier and pki/ca.crt has one"
+    elif [ -z "${id}" ]; then
+      rest="it has a subject key identifier and pki/ca.crt has none"
+    else
+      rest="its subject key identifier is $(transition_clean "${transition_id}") and the one of pki/ca.crt is $(transition_clean "${id}")"
+    fi
+    differs="${differs:+${differs}; }${rest}"
+  fi
+  transition_why=${differs}
+  [ -z "${differs}" ]
+}
+
+# transition_legacy_check <pki> <role>: item 5 of 7.2, asked by a caller that has seen that pki/legacy-ca.crt is there (a link that points nowhere
+# is there). 0 pass, 1 refuse (transition_line: the file, what differs, and the way out, which is the genuine file and never the removal alone).
+transition_legacy_check() {
+  local rc=0 way
+  transition_line=""
+  transition_legacy_differs "$1" || rc=$?
+  if [ "$2" = slave ]; then
+    way="It is not started. The next successful sync writes the master's file here again, and this start then goes on by itself; if this line comes back after that, look at pki/legacy-ca.crt on the master. The genuine file is the old self-signed CA certificate that pki/ca-chain.crt holds. Do not only remove pki/legacy-ca.crt: this start then waits for the file until a sync brings it."
+  else
+    way="This start would take it into the server's CA file. It is not started. Put the genuine file back first: it is the old self-signed CA certificate, usually still the second certificate in pki/ca-chain.crt, which this start has not written, or the pki/ca.crt of a backup from before the root. This start then goes on by itself. Do not only remove pki/legacy-ca.crt: the server then starts without the old certificate and refuses every client whose certificate was issued before the root."
+  fi
+  case ${rc} in
+    0) return 0 ;;
+    1) transition_line="ERROR: pki/legacy-ca.crt is not the old CA certificate that belongs to pki/ca.crt: ${transition_why}. ${way}" ;;
+    3) transition_line="ERROR: the check of pki/legacy-ca.crt could not decide: ${transition_why}. It is not started." ;;
+    *) transition_line="ERROR: the check of pki/legacy-ca.crt could not decide: ${transition_why}. ${way}" ;;
+  esac
+  return 1
+}
+
+# transition_eval <pki> <role>: the close (master), then the checks of the CA file, then item 5 (slave). Sets transition_line (the refusal) and
+# transition_note (a WARNING that does not stop the start). 0 go on, 1 wait.
 transition_eval() {
   local pki=$1 role=$2 rc why
   transition_line=""
@@ -364,9 +521,18 @@ transition_eval() {
       transition_counted=${transition_n}
     fi
   fi
-  rc=0
-  transition_cafile "${pki}" "${role}" || rc=$?
-  return "${rc}"
+  transition_cafile "${pki}" "${role}" || return 1
+  if [ "${role}" = slave ] && { [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; }; then
+    rc=0
+    transition_open "${pki}" || rc=$?
+    if [ "${rc}" = 0 ]; then
+      transition_legacy_check "${pki}" slave || return 1
+    elif [ "${rc}" != 1 ] && [ "${#transition_blocks[@]}" -gt 0 ]; then # a CA file without a certificate is left to the CRL set check
+      transition_line="ERROR: the check of pki/ca-chain.crt could not decide: ${transition_why}. It is not started."
+      return 1
+    fi
+  fi
+  return 0
 }
 
 # transition_wait <pki> <role>: runs transition_eval until it passes. The refusal (and a WARNING with it) is printed at the first failure and

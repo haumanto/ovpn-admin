@@ -377,6 +377,11 @@ fi
 #   The root files, master and slave: root-ca.crt, root-crl.pem and root-ca.id are all in pki/ or none is. With one or two of them OpenVPN is
 #     not started and the line names the missing ones; the start never falls back to the set of one authority while a root is half there.
 #   7.2 item 2: with all three, the SHA-256 of root-ca.crt is the first line of root-ca.id (the root the ceremony recorded).
+#   7.2 item 5, master only here (v0.7.0): with all three, a pki/legacy-ca.crt that is there (a link that points nowhere is there) is self-signed
+#     and has the public key, the subject and the subject key identifier of pki/ca.crt, whatever its end date (transition_legacy_check in
+#     setup/transition.sh). The assembly below takes that file into the CA file by its presence, so the check stands before it. Without a root
+#     the assembly does not take the file, and nothing is asked. A slave asks it in the transition block below: on its first start the file
+#     comes with the sync, after this block.
 # The root key is never read and never needed here: a start reads the root certificate and the root CRL only.
 # A refusal is a WAIT, never an exit (D24): the table is read again every root_state_retry seconds and the line is printed at the first
 # failure and then at most once every root_state_period seconds; the start goes on by itself when the state is good. Tracing is off for the
@@ -385,6 +390,8 @@ fi
 root_state_period=120 # seconds between two printed lines while the start waits (D24, ruling C4)
 root_state_retry=5    # seconds between two reads of the table (the wait procedure of 7.2)
 root_state_quiet=60   # seconds: a journal younger than this is an install at work (S4)
+# shellcheck source=transition.sh
+. "$(dirname "${BASH_SOURCE[0]}")/transition.sh"
 root_state_eval() { # sets root_state_line; returns 0: go on, 1: wait and say why, 2: wait in silence
   local pki="${EASY_RSA_LOC}/pki" journal="${EASY_RSA_LOC}/root-install.journal" f line step="" cmd="" name have=0 missing=() want got age
   root_state_line=""
@@ -445,6 +452,12 @@ root_state_eval() { # sets root_state_line; returns 0: go on, 1: wait and say wh
     if [ -z "${got}" ] || [ "${got}" != "${want}" ]; then
       root_state_line="ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (the SHA-256 of root-ca.crt is ${got:-unreadable}, the first line of root-ca.id says ${want:-nothing}). Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md."
       return 1
+    fi
+    if [ "${OVPN_ROLE:-master}" != "slave" ] && { [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; }; then
+      if ! transition_legacy_check "${pki}" master; then
+        root_state_line=${transition_line}
+        return 1
+      fi
     fi
   fi
   return 0
@@ -552,6 +565,8 @@ fi
 #   2. the checks of pki/ca-chain.crt: it holds no two certificates of one subject (OpenVPN does not load such a file, X14), and while it holds
 #      the old self-signed certificate (an open transition) that certificate does not end within 30 days. The refusal names the file, the date
 #      and the way out: the close of step 1, reached by renewing or revoking the certificates from before the root.
+#   3. on a slave, while the transition is open: item 5 of 7.2 on its pki/legacy-ca.crt, when the file is there (a master asked it above, before
+#      the assembly).
 # A failure is a WAIT, never an exit (D24): nothing below runs, the line is printed at the first failure and then at most once every
 # transition_period seconds, and every transition_retry seconds the whole of it is asked again, the close included, so that a wait on the end
 # date ends by itself once the last certificate from before the root has been renewed or revoked in the panel. Tracing is off for the block.
@@ -576,9 +591,13 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 #     by that key, carries the issuer name of its certificates, and whose thisUpdate has passed and nextUpdate has not; no other CRL. Every
 #     "cannot tell" (a file that cannot be read or does not parse, a tool that is missing or fails, the time limit, ...) refuses too.
 #   half 2, the chain check (5.3 point 2): "openssl verify -crl_check_all" of pki/issued/server.crt with the CRLs of half 1, through
-#     pki/root-ca.crt + pki/ca.crt (through pki/ca.crt alone on an install with no root file, which has that one authority) and, while
-#     pki/legacy-ca.crt exists, through pki/legacy-ca.crt, must say OK on every chain. It refuses the
+#     pki/root-ca.crt + pki/ca.crt (through pki/ca.crt alone on an install with no root file, which has that one authority) and, while the
+#     transition is open, through pki/legacy-ca.crt, must say OK on every chain. It refuses the
 #     set that half 1 passes and OpenSSL does not apply: a CRL that names its issuer by serial gives error 3 on the chain of legacy-ca.crt.
+#     Open is what pki/ca-chain.crt says (7.4; transition_open in setup/transition.sh), not the presence of pki/legacy-ca.crt: a slave keeps its
+#     copy of that file after its master has closed, and the copy is then no anchor and is not asked, whatever its key or end date. While the
+#     transition is open the chain is asked even if the file is gone: the check then cannot decide, and the start waits until the file is back (on
+#     a slave the next sync writes it). A test that cannot tell counts as open: the second verify is never dropped on a guess.
 # There is no date exception at a start (5.5). A pass prints nothing.
 # A failure is a WAIT, never an exit (D24): nothing below this block runs (no iptables rule, no openvpn), so the VPN port stays closed; the
 # cause is printed on stderr at most once every crl_set_period seconds; the check is run again every crl_set_retry seconds; and the start
@@ -598,6 +617,7 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 crl_set_period=120 # seconds: the check's own bound, and the period of the printed line while the start waits (5.5, D24, ruling C4)
 crl_set_retry=5    # seconds between two runs of the check while the start waits (the wait procedure of 7.2)
 crl_set_grace=5    # seconds past crl_set_period before this block ends a run that the check's own bound did not end
+crl_set_ask=3      # seconds: one openssl call of the test whether the transition is open; below crl_set_grace, so that with an openssl that hangs the check's own bound still ends the run
 crl_set_tool=${BASH_SOURCE[0]%/*} # the directory of this script, made absolute (the check runs in ${EASY_RSA_LOC}), without a process
 [ "${crl_set_tool}" != "${BASH_SOURCE[0]}" ] || crl_set_tool=.
 case ${crl_set_tool} in /*) ;; *) crl_set_tool=${PWD}/${crl_set_tool} ;; esac
@@ -618,16 +638,20 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
   else
     args+=(--chain pki/ca.crt)
   fi
-  if [ -e "${EASY_RSA_LOC}/pki/legacy-ca.crt" ] || [ -L "${EASY_RSA_LOC}/pki/legacy-ca.crt" ]; then
-    args+=(--chain pki/legacy-ca.crt)
-  fi
+  # The chain of the old certificate is added inside the run below, so that the openssl calls of that test are inside its bound too.
   # The run writes its one line on stderr, which is the only thing that reaches this substitution; its status follows as a last line.
   # Everything else of the substitution (job notices of the shell, the timer) goes to /dev/null.
   out=$(
     {
       start=${SECONDS}
       set -m
-      ( cd "${EASY_RSA_LOC}" && exec "${BASH}" "${crl_set_tool}" "${args[@]}" ) 2>&1 >/dev/null </dev/null &
+      (
+        cd "${EASY_RSA_LOC}" || exit
+        open=0 transition_call_limit=${crl_set_ask}
+        transition_open "${EASY_RSA_LOC}/pki" 2>/dev/null || open=$?
+        [ "${open}" = 1 ] || args+=(--chain pki/legacy-ca.crt)
+        exec "${BASH}" "${crl_set_tool}" "${args[@]}"
+      ) 2>&1 >/dev/null </dev/null &
       pid=$!
       ( sleep "$((crl_set_period + crl_set_grace))"; kill -TERM -- "-${pid}"; sleep 1; kill -KILL -- "-${pid}" ) >/dev/null 2>&1 </dev/null &
       tpid=$!
