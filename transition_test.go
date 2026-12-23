@@ -1251,6 +1251,141 @@ func TestTransition_Item5AsksNothingOnAMasterWithoutTheFileOrWithoutARoot(t *tes
 	})
 }
 
+// A slave with an open transition and without its copy waits on the set check, and a sync brings a file (here by a rename, as a whole). The
+// transition block above that wait had no file to ask, so the set wait asks item 5 of it: every wrong file keeps the start waiting, with the line
+// of item 5 at the next look and in the record start-wait. Once the genuine file is there the same start goes on by itself.
+func TestTransition_Item5AFileThatComesBackDuringTheSetWaitIsAsked(t *testing.T) {
+	for _, w := range trWrongFiles() {
+		t.Run(w.name, func(t *testing.T) {
+			t.Parallel()
+			o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+			legacy, wrong, genuine := filepath.Join(e, "pki", "legacy-ca.crt"), filepath.Join(e, "wrong.crt"), filepath.Join(e, "genuine.crt")
+			trWriteFile(t, wrong, p.legacy.pem())
+			want := trItem5Line("slave", w.make(t, p, wrong))
+			trMove(t, legacy, genuine)
+			var early bool
+			var record string
+			r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 40 * time.Second, onLine: func(r *gateRun) {
+				trMove(t, wrong, legacy)
+				record = trWaitRecord(e, want)
+				time.Sleep(6 * time.Second) // one more look: it still waits
+				early = r.reached()
+				trMove(t, genuine, legacy)
+			}})
+			if early {
+				t.Error("the start went on (REACHED) with the wrong file")
+			}
+			if record != "transition "+want+"\n" {
+				t.Errorf("the record start-wait is %q\nwant the state transition and\n  %q", record, want)
+			}
+			missing := gateCannot + "the certificate file pki/legacy-ca.crt cannot be read"
+			if errs := r.errors(); len(errs) != 2 || errs[0].text != missing || errs[1].text != want {
+				t.Fatalf("lines %v\nwant exactly\n  %q\n  %q\nstderr:\n%s", errs, missing, want, r.stderrText())
+			}
+			if !r.exited || r.code != 0 || !r.reached() {
+				t.Fatalf("with the genuine file back the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+			}
+			trWantOpen(t, e, p, r)
+			if _, err := os.Lstat(trRecord(e)); !os.IsNotExist(err) {
+				t.Errorf("the record start-wait is still there after the wait (%v)", err)
+			}
+		})
+	}
+}
+
+// The file comes after the transition block has looked and before the set check does, so that the set check passes at its first run and there is no
+// wait on the missing file: item 5 is asked all the same. The wrong file here is one the set check has nothing against.
+func TestTransition_Item5AFileThatComesBetweenTheTransitionBlockAndTheSetCheckIsAsked(t *testing.T) {
+	o := trOpts{pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	legacy, wrong := filepath.Join(e, "pki", "legacy-ca.crt"), filepath.Join(e, "wrong.crt")
+	want := trItem5Line("slave", trWrongFiles()[0].make(t, p, wrong))
+	if err := os.Remove(legacy); err != nil {
+		t.Fatal(err)
+	}
+	const block = `transition_wait "${EASY_RSA_LOC}/pki" "${OVPN_ROLE:-master}"`
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 7 * time.Second,
+		replace: map[string]string{block: block + "\nmv '" + wrong + "' '" + legacy + "'"}})
+	if errs := r.errors(); r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant the start to wait with\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+}
+
+// trWrongGateFiles are the files of a slave with an open transition and a wrong copy that the set check has nothing against, for a run of the set
+// check block alone (runGate), and the line of item 5 for it.
+func trWrongGateFiles(t *testing.T) (map[string][]byte, string) {
+	t.Helper()
+	p := trMake(t, trOpts{})
+	wrong := filepath.Join(t.TempDir(), "wrong.crt")
+	want := trItem5Line("slave", trWrongFiles()[0].make(t, p, wrong))
+	return map[string][]byte{
+		"ca-chain.crt": trCat(p.root.pem(), p.legacy.pem()), "crl-bundle.pem": trCat(p.crl, p.rootCrl), "root-ca.crt": p.root.pem(), "ca.crt": p.ca.pem(),
+		"legacy-ca.crt": rtRead(t, wrong), "issued/server.crt": p.server.pem()}, want
+}
+
+// A refusal of the set check that does not name pki/legacy-ca.crt keeps its own line, at the time it has today, also beside a wrong copy: item 5
+// is asked once that refusal is gone.
+func TestTransition_Item5LeavesARefusalOfTheSetCheckThatIsNotAboutTheFileItsLine(t *testing.T) {
+	files, _ := trWrongGateFiles(t)
+	files["crl-bundle.pem"] = nil
+	r := runGate(t, gateOpts{role: "slave", files: files, hold: 7 * time.Second})
+	wantWaits(t, r, gateCannot+"the CRL file pki/crl-bundle.pem cannot be read")
+}
+
+// The line of item 5 in the set wait comes again once per period (here 3 s, shorter than one retry, so at every look), and is the only line.
+func TestTransition_Item5InTheSetWaitSaysItsLineOncePerPeriod(t *testing.T) {
+	files, want := trWrongGateFiles(t)
+	r := runGate(t, gateOpts{role: "slave", files: files, replace: map[string]string{"crl_set_period=120": "crl_set_period=3"}, hold: 12 * time.Second})
+	errs := r.errors()
+	if r.reached() || len(errs) < 2 || len(errs) > 3 {
+		t.Fatalf("reached=%v, %d lines in 12 s, want 2 or 3; stderr:\n%s", r.reached(), len(errs), r.stderrText())
+	}
+	for _, l := range errs {
+		if l.text != want {
+			t.Errorf("line %q\nwant %q", l.text, want)
+		}
+	}
+}
+
+// The master closes the transition while the slave is in the set wait: the sync brings the CA file without the old certificate, and a copy of
+// another key lies in pki/. By the test of 7.4 the copy is not asked: the start goes on.
+func TestTransition_Item5IsNotAskedInTheSetWaitOnceTheTransitionIsClosed(t *testing.T) {
+	o := trOpts{post: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	pki := filepath.Join(e, "pki")
+	bundle := filepath.Join(e, "crl-bundle.pem")
+	trMove(t, filepath.Join(pki, "crl-bundle.pem"), bundle)
+	r := trStart(t, e, trStartOpts{role: "slave", whole: true, hold: 30 * time.Second, onLine: func(r *gateRun) {
+		trWriteFile(t, filepath.Join(pki, "ca-chain.crt"), trCat(p.root.pem(), p.ca.pem()))
+		trWriteFile(t, filepath.Join(pki, "legacy-ca.crt"), trAnotherKey(t).pem())
+		trMove(t, bundle, filepath.Join(pki, "crl-bundle.pem")) // last: until now the set check refuses
+	}})
+	want := gateCannot + "the CRL file pki/crl-bundle.pem cannot be read"
+	if errs := r.errors(); len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("lines %v\nwant exactly one\n  %q\nstderr:\n%s", errs, want, r.stderrText())
+	}
+	if !r.exited || r.code != 0 || !r.reached() {
+		t.Fatalf("the start did not go on: exited=%v code=%d reached=%v; stderr:\n%s", r.exited, r.code, r.reached(), r.stderrText())
+	}
+}
+
+func trMove(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A fresh slave: its first start finds an empty pki/, and the files come with the first sync, after the root-state block. Item 5 is asked of what
 // the sync brought: the genuine file passes, a wrong one waits.
 func TestTransition_Item5AFreshSlaveAsksItOfWhatTheFirstSyncBrings(t *testing.T) {

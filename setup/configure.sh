@@ -566,7 +566,7 @@ fi
 #      the old self-signed certificate (an open transition) that certificate does not end within 30 days. The refusal names the file, the date
 #      and the way out: the close of step 1, reached by renewing or revoking the certificates from before the root.
 #   3. on a slave, while the transition is open: item 5 of 7.2 on its pki/legacy-ca.crt, when the file is there (a master asked it above, before
-#      the assembly).
+#      the assembly). When it is not there, the CRL set check below waits for it and asks the item of the file that comes back.
 # A failure is a WAIT, never an exit (D24): nothing below runs, the line is printed at the first failure and then at most once every
 # transition_period seconds, and every transition_retry seconds the whole of it is asked again, the close included, so that a wait on the end
 # date ends by itself once the last certificate from before the root has been renewed or revoked in the panel. Tracing is off for the block.
@@ -598,6 +598,10 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 #     copy of that file after its master has closed, and the copy is then no anchor and is not asked, whatever its key or end date. While the
 #     transition is open the chain is asked even if the file is gone: the check then cannot decide, and the start waits until the file is back (on
 #     a slave the next sync writes it). A test that cannot tell counts as open: the second verify is never dropped on a guess.
+# On a slave the start does not go on from here before item 5 of 7.2 has been asked again (v0.7.0; transition_legacy_slave in setup/transition.sh:
+# only while pki/legacy-ca.crt is there and the transition is open). The transition block above asks nothing of a file that is missing, a sync can
+# bring it at any moment after that, and the two halves do not see every wrong file. It is asked after a run that passed, and after a refusal that
+# names pki/legacy-ca.crt, where its line says what is wrong with the file; every other refusal of the set check keeps its own line.
 # There is no date exception at a start (5.5). A pass prints nothing.
 # A failure is a WAIT, never an exit (D24): nothing below this block runs (no iptables rule, no openvpn), so the VPN port stays closed; the
 # cause is printed on stderr at most once every crl_set_period seconds; the check is run again every crl_set_retry seconds; and the start
@@ -685,15 +689,24 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
   fi
   return 1
 }
-crl_set_wait() { # runs the check until it passes; prints its line at the first failure and then at most once every crl_set_period seconds
-  local said=0 last=0
-  while ! crl_set_run; do
+crl_set_wait() { # runs the check, and item 5 on a slave, until both pass; each prints its line at its first failure and then at most once every crl_set_period seconds
+  local state line
+  local -A last=() # per state: when its line was last printed
+  while :; do
+    state="" line=""
+    if ! crl_set_run; then
+      state=crl-set line=${crl_set_line}
+    fi
+    if [ "${OVPN_ROLE:-master}" = "slave" ] && { [ -z "${state}" ] || [[ "${line}" == *pki/legacy-ca.crt* ]]; } &&
+      ! transition_legacy_slave "${EASY_RSA_LOC}/pki"; then
+      state=transition line=${transition_line}
+    fi
+    [ -n "${state}" ] || break
     # the record start-wait (guarded, because the Go rows run this block without it)
-    if declare -F start_wait_set >/dev/null; then start_wait_set crl-set "${crl_set_line}"; fi
-    if [ "${said}" = 0 ] || [ "$((SECONDS - last))" -ge "${crl_set_period}" ]; then
-      printf '%s\n' "${crl_set_line}" >&2
-      said=1
-      last=${SECONDS}
+    if declare -F start_wait_set >/dev/null; then start_wait_set "${state}" "${line}"; fi
+    if [ -z "${last[${state}]:-}" ] || [ "$((SECONDS - ${last[${state}]}))" -ge "${crl_set_period}" ]; then
+      printf '%s\n' "${line}" >&2
+      last[${state}]=${SECONDS}
     fi
     sleep "${crl_set_retry}"
   done

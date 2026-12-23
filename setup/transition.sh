@@ -7,6 +7,7 @@
 #   transition_wait <pki directory> <role>      the whole block: runs transition_eval until it says go on (the wait of D24)
 #   transition_eval <pki directory> <role>      one pass: the close (master only), then the checks of pki/ca-chain.crt, then item 5 (slave only)
 #   transition_legacy_check <pki> <role>        item 5 of 7.2. A master asks it earlier, in the root-state block of configure.sh
+#   transition_legacy_slave <pki>               the same item on a slave, with its two conditions: the file is there, the transition is open
 #   transition_open <pki directory>             is the transition open? The one shell form of the test of 7.4, for every check that asks it: the
 #                                               end-date check and item 5 below, and the second verify of the CRL set check (crl_set_run in
 #                                               configure.sh)
@@ -47,7 +48,8 @@
 # 3. Item 5 of 7.2 (v0.7.0): pki/legacy-ca.crt is self-signed and has the public key, the subject and the subject key identifier of pki/ca.crt.
 #    On a master it is asked whenever the file is there on a PKI with a root, before the CA file is assembled, because the assembly takes the
 #    file by its presence: a wrong file never reaches pki/ca-chain.crt, and no wrong file makes the count of 1 close a transition. On a slave it
-#    is asked while the transition is open, after the first sync: a copy left behind by a close is no anchor and is not asked. No date is looked
+#    is asked while the transition is open, after the first sync: a copy left behind by a close is no anchor and is not asked. A slave whose copy
+#    is missing has nothing to ask here; the wait of the CRL set check asks the item of the file that a sync brings back. No date is looked
 #    at: the genuine file that has ended passes, and the start closes the transition. A failure is a failed start check (D24): the start waits.
 #
 # Every openssl call runs with an empty configuration (OPENSSL_CONF=/dev/null), without the default trust store, and under "timeout" (when the
@@ -559,6 +561,22 @@ transition_legacy_check() {
   return 1
 }
 
+# transition_legacy_slave <pki>: item 5 on a slave, asked when the file is there and the transition is open. 0 pass or not asked, 1 refuse
+# (transition_line). Asked by transition_eval, and again by the wait of the CRL set check (crl_set_wait in configure.sh).
+transition_legacy_slave() {
+  local pki=$1 rc=0
+  transition_line=""
+  [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ] || return 0
+  transition_open "${pki}" || rc=$?
+  if [ "${rc}" = 0 ]; then
+    transition_legacy_check "${pki}" slave || return 1
+  elif [ "${rc}" != 1 ] && [ "${#transition_blocks[@]}" -gt 0 ]; then # a CA file without a certificate is left to the CRL set check
+    transition_line="ERROR: the check of pki/ca-chain.crt could not decide: ${transition_why}. It is not started."
+    return 1
+  fi
+  return 0
+}
+
 # transition_eval <pki> <role>: the close (master), then the checks of the CA file, then item 5 (slave). Sets transition_line (the refusal) and
 # transition_note (a WARNING that does not stop the start). 0 go on, 1 wait.
 transition_eval() {
@@ -591,15 +609,8 @@ transition_eval() {
     fi
   fi
   transition_cafile "${pki}" "${role}" || return 1
-  if [ "${role}" = slave ] && { [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; }; then
-    rc=0
-    transition_open "${pki}" || rc=$?
-    if [ "${rc}" = 0 ]; then
-      transition_legacy_check "${pki}" slave || return 1
-    elif [ "${rc}" != 1 ] && [ "${#transition_blocks[@]}" -gt 0 ]; then # a CA file without a certificate is left to the CRL set check
-      transition_line="ERROR: the check of pki/ca-chain.crt could not decide: ${transition_why}. It is not started."
-      return 1
-    fi
+  if [ "${role}" = slave ]; then
+    transition_legacy_slave "${pki}" || return 1
   fi
   return 0
 }
