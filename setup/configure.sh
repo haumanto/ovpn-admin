@@ -603,7 +603,10 @@ tcv2_chmod_keys "${EASY_RSA_LOC}/pki" || exit 1
 # setup/transition.sh, with that block's own conditions): a sync can bring a new pki/ca-chain.crt or pki/legacy-ca.crt at any moment after that
 # block has passed, and the two halves do not see everything it refuses. They are asked after a run that passed, and after a refusal that names
 # pki/legacy-ca.crt, where their line says what is wrong; every other refusal of the set check keeps its own line. The start goes on only when
-# both passed on the same files (crl_set_files): a sync that lands between the two sends it back to the set check.
+# both passed on the same files: crl_set_files takes the SHA-256 of each file they read, before the set check and after the transition checks, and
+# every read of pki/ca-chain.crt that decides about the transition must be a read of the bytes of the first of the two (the panel's import empties
+# a file and copies into it, so a read can find it empty or cut). A SHA-256 that cannot be told, and files that changed in between, are a wait like
+# every other: the state "files" and a line of its own, in the record too, and the next look after crl_set_retry seconds.
 # There is no date exception at a start (5.5). A pass prints nothing.
 # A failure is a WAIT, never an exit (D24): nothing below this block runs (no iptables rule, no openvpn), so the VPN port stays closed; the
 # cause is printed on stderr at most once every crl_set_period seconds; the check is run again every crl_set_retry seconds; and the start
@@ -628,6 +631,7 @@ crl_set_tool=${BASH_SOURCE[0]%/*} # the directory of this script, made absolute 
 [ "${crl_set_tool}" != "${BASH_SOURCE[0]}" ] || crl_set_tool=.
 case ${crl_set_tool} in /*) ;; *) crl_set_tool=${PWD}/${crl_set_tool} ;; esac
 crl_set_tool=${crl_set_tool}/crl-set-check.sh
+crl_set_ca="" # the SHA-256 of pki/ca-chain.crt that this look goes by (a slave only, crl_set_files)
 crl_set_hint=' On a master: docker compose -p <project> exec ovpn-admin /app/ovpn-admin --selftest says what is wrong with the bundle. On a slave: wait for the next sync, then look at the master.'
 crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); returns 0 on a pass only
   local args=(--ca pki/ca-chain.crt --crl pki/crl-bundle.pem --leaf pki/issued/server.crt) out rc text f rooted=0
@@ -654,7 +658,7 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
       (
         cd "${EASY_RSA_LOC}" || exit
         open=0 transition_call_limit=${crl_set_ask}
-        transition_open "${EASY_RSA_LOC}/pki" 2>/dev/null || open=$?
+        transition_open "${EASY_RSA_LOC}/pki" "${crl_set_ca}" 2>/dev/null || open=$?
         [ "${open}" = 1 ] || args+=(--chain pki/legacy-ca.crt)
         exec "${BASH}" "${crl_set_tool}" "${args[@]}"
       ) 2>&1 >/dev/null </dev/null &
@@ -691,26 +695,76 @@ crl_set_run() { # one run of both halves; sets crl_set_line (empty on a pass); r
   fi
   return 1
 }
-crl_set_files() { # the public files that the set check and the transition checks of a slave read, as one value
-  (cd "${EASY_RSA_LOC}/pki" && sha256sum ca-chain.crt crl-bundle.pem ca.crt legacy-ca.crt root-ca.crt issued/server.crt) 2>/dev/null || true
+# crl_set_files: the public files that the set check and the transition checks of a slave read, the three that say whether there is a root among
+# them, into crl_set_sums: one line per file, its name and its SHA-256. Four must be there and hold something. The others may be missing (no root,
+# no copy of the old certificate): "none" is then their value, and "no-file" when what is there is no file (a stale copy may be a link that points
+# nowhere). 0, or 1 when one of them cannot be told (crl_set_why): a sample that failed is no value and equals nothing.
+crl_set_files() {
+  local f p sum rc
+  crl_set_sums="" crl_set_ca="" crl_set_why=""
+  for f in ca-chain.crt crl-bundle.pem ca.crt issued/server.crt legacy-ca.crt root-ca.crt root-crl.pem root-ca.id; do
+    p="${EASY_RSA_LOC}/pki/${f}"
+    if [ -f "${p}" ]; then
+      rc=0
+      sum=$(sha256sum "${p}" 2>/dev/null) || rc=$?
+      if [ "${rc}" != 0 ] || ! [[ "${sum%% *}" =~ ^[0-9a-f]{64}$ ]] || [ "${sum#* }" != " ${p}" ]; then
+        crl_set_why="the SHA-256 of pki/${f} cannot be told (sha256sum status ${rc})"
+        return 1
+      fi
+      sum=${sum%% *}
+    elif [ -e "${p}" ] || [ -L "${p}" ]; then
+      sum=no-file
+    else
+      sum=none
+    fi
+    case ${f} in
+      ca-chain.crt | crl-bundle.pem | ca.crt | issued/server.crt)
+        case ${sum} in
+          none | no-file) crl_set_why="pki/${f} is not there" ;;
+          e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) crl_set_why="pki/${f} is empty" ;; # the SHA-256 of no bytes
+        esac
+        [ -z "${crl_set_why}" ] || return 1
+        ;;
+    esac
+    [ "${f}" != ca-chain.crt ] || crl_set_ca=${sum}
+    crl_set_sums+="${f} ${sum}"$'\n'
+  done
+  return 0
+}
+crl_set_same() { # crl_set_same SUMS: takes the SHA-256 of the files again; 0 when they are SUMS, 1 when not (crl_set_line)
+  local before=$'\n'$1 row names=""
+  if ! crl_set_files; then
+    crl_set_line="ERROR: the check of the files in pki/ could not decide: ${crl_set_why}. It is not started."
+    return 1
+  fi
+  [ "${crl_set_sums}" != "$1" ] || return 0
+  while IFS= read -r row; do
+    [ -z "${row}" ] || [[ "${before}" == *$'\n'"${row}"$'\n'* ]] || names+="${names:+, }pki/${row%% *}"
+  done <<<"${crl_set_sums}"
+  crl_set_line="ERROR: ${names} changed while this start checked the files in pki/, so the checks did not all see the same files. It is not started. They run again every ${crl_set_retry} seconds, and this start goes on by itself once the files stay as they are."
+  return 1
 }
 crl_set_wait() { # runs the check, and the transition checks on a slave, until both pass; each prints its line at its first failure and then at most once every crl_set_period seconds
-  local state line files=""
+  local state line files why
   local -A last=() # per state: when its line was last printed
   while :; do
-    state="" line=""
-    [ "${OVPN_ROLE:-master}" != "slave" ] || files=$(crl_set_files)
+    state="" line="" files="" why=""
+    if [ "${OVPN_ROLE:-master}" = "slave" ]; then
+      if crl_set_files; then files=${crl_set_sums}; else why=${crl_set_why}; fi
+    fi
     if ! crl_set_run; then
       state=crl-set line=${crl_set_line}
     fi
-    if [ "${OVPN_ROLE:-master}" = "slave" ] && { [ -z "${state}" ] || [[ "${line}" == *pki/legacy-ca.crt* ]]; } &&
-      ! transition_eval "${EASY_RSA_LOC}/pki" slave; then
-      state=transition line=${transition_line}
+    if [ "${OVPN_ROLE:-master}" = "slave" ]; then
+      if [ -n "${why}" ]; then # no sample to go by: the line of the set check first, when it has one
+        [ -n "${state}" ] || state=files line="ERROR: the check of the files in pki/ could not decide: ${why}. It is not started."
+      elif { [ -z "${state}" ] || [[ "${line}" == *pki/legacy-ca.crt* ]]; } && ! transition_eval "${EASY_RSA_LOC}/pki" slave "${crl_set_ca}"; then
+        state=transition line=${transition_line}
+      elif [ -z "${state}" ] && ! crl_set_same "${files}"; then
+        state=files line=${crl_set_line}
+      fi
     fi
-    if [ -z "${state}" ]; then
-      [ "${OVPN_ROLE:-master}" != "slave" ] || [ "$(crl_set_files)" = "${files}" ] || continue
-      break
-    fi
+    [ -n "${state}" ] || break
     # the record start-wait (guarded, because the Go rows run this block without it)
     if declare -F start_wait_set >/dev/null; then start_wait_set "${state}" "${line}"; fi
     if [ -z "${last[${state}]:-}" ] || [ "$((SECONDS - ${last[${state}]}))" -ge "${crl_set_period}" ]; then
