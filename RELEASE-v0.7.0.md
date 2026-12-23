@@ -17,6 +17,7 @@ The file is wrong when it is not self-signed, or when its public key, its subjec
 | the genuine file, ended or not | goes on | goes on, the same |
 | another key, another subject or another identifier; or not self-signed | starts, **closes the transition for good** and leaves the file out, even while users from before the root are still valid | waits |
 | the right key and subject, but no subject key identifier | starts, and takes the file into its CA file | waits |
+| the same, and the file has ended | starts, and closes the transition | waits |
 | the same subject in another string type | starts, and takes the file into its CA file | waits |
 | the same subject in other letter case | waits, on another check | waits |
 | a link that points nowhere | waits, on another check | waits, and names the file |
@@ -41,7 +42,7 @@ An install whose file was written by the installer passes: the first start after
   - there is no record: the line has its old words.
 
   The record never decides whether the start waits. The slave's line has not changed.
-- **The texts name the exception to "confirm once you have seen a client connect".** While a start waits on that end date no client can connect, and the wait cannot end before Confirm. There you confirm while the start waits. `scripts/upgrade.sh` and UPGRADING.md (v0.6.0 section, step 10) say so `[S 11.1]` `[B8]`.
+- **The texts name the exception to "Confirm it in the panel once you have seen a client connect".** While a start waits on that end date no client can connect, and the wait cannot end before Confirm. There you confirm while the start waits. `scripts/upgrade.sh` and UPGRADING.md (v0.6.0 section, step 10) say so `[S 11.1]` `[B8]`.
 - **The step by hand for a slave that stays on v0.6.x** and waits on an ended copy is written down: `docs/ROOT-CA.md`, section 5.3. It ran on the v0.6.1 images: the waiting slave went on by itself 13 to 14 seconds after the removal, and the file stayed gone `[S N12]` `[B7]`. A slave on v0.7.0 needs no step.
 
 An install without a root starts as before, on a master and on a slave (ran on 2.7.10) `[B7]`.
@@ -80,7 +81,7 @@ All on images built from this commit, with a real master and a real slave, unles
 - A server that is left running into the end date of `legacy-ca.crt` with the transition open. It is reasoned to refuse every client and to name no cause, as on v0.6.x.
 - The default sync period of 600 seconds. The lab synced every 20 seconds.
 - `scripts/upgrade.sh` for this release against a real compose project. The lab started the containers from the shipped compose files with `docker run`.
-- Mixed versions: a v0.6.x slave under a v0.7.0 master, and the reverse. This release changes no file that the sync carries.
+- Mixed versions, in two cases: a v0.6.x slave under a v0.7.0 master while the transition is open, and a v0.7.0 slave under a v0.6.x master. This release changes no file that the sync carries. With the transition closed, a v0.6.1 slave under a v0.7.0 master did run (the table above).
 - The refusal of two certificates of one subject in the CA file, in all the cases the design lists (its row P26). One such file ran on a slave and was refused.
 - The design's check commands on the same files in the panel image and in the `openvpn` image (its row P24).
 - A slave on a second host; the panel's page in a browser.
@@ -91,7 +92,7 @@ All on images built from this commit, with a real master and a real slave, unles
 - **A very slow `openssl` keeps a slave waiting.** Each `openssl` call that asks whether the transition is open has 3 seconds. On a host where one call takes longer, the slave waits and tries again every 5 seconds. The log names a file and a status, not the 3 seconds. `[A L2]`
 - **A `sha256sum` that hangs stops the start with no line.** Those calls have no time limit. It takes a file system that does not answer. The port stays closed. `[A L3]`
 - **A sync after the last look is not seen.** OpenVPN starts a moment after the last check, so it can load files that are newer than the checked ones. `[A L4]`
-- **The check of `legacy-ca.crt` compares fields, not a fingerprint.** It asks for a self-signed certificate with the same key, subject and identifier. It does not know which exact file the installer wrote. Somebody who holds the issuing key could make another file that passes; it would give them no trust they do not already have. `[A F1]`
+- **The check of `legacy-ca.crt` compares fields, not a fingerprint.** It asks for a self-signed certificate with the same key, subject and identifier. It does not know which exact file the installer wrote. Somebody who holds the issuing key could make another file that passes; it would give them no trust they do not already have. Its dates do count: another self-signed certificate of the same key, subject and identifier with other dates passes this check, also when it was restored by mistake. Its own end date then decides when a start closes the transition and when a start refuses because of the end date (reasoned, not run). `[A F1]`
 - **The panel can call a finished revoke "incomplete".** While a start waits there is no OpenVPN daemon. The panel can then answer a revoke with HTTP 500 and `incomplete, do not rely on it`, although the certificate is revoked, the CRL is published, and the waiting start closes the transition once the last old certificate is gone. Do not judge by that answer: look at the user in the panel or at `index.txt` (UPGRADING.md, v0.6.0 section, step 10). It ran on this build; the panel's code is that of v0.6.1. `[B7 Q2]`
 - **A fresh slave whose first start waits has no `start-wait` record.** The directory for the record is made later in the start. Read the container log. In the lab that slave's panel also logged most of its syncs as `NOT a success`, and the slave still went on by itself. `[B7 Q4]`
 

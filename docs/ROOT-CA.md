@@ -1,6 +1,6 @@
 # The offline root: ceremony runbook
 
-**Status: final text for v0.6.0, not tagged. Not reviewed by anyone other than its author** (Editor, card `t_e32384e5`). Written at `b80f216`; its line references were moved to `wt/v060gate` at `6f6ad3a` on card `t_ae4f2519` (the product files of `6f6ad3a` are those of `d432d38`). For the v0.7.0 draft (card `t_55bead54`) section 5.3 was brought to `ea8c8f8` and `SPEC.md` revision 13, and the line references to `scripts/upgrade.sh`, `setup/configure.sh` and `setup/transition.sh` were moved to that commit. The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
+**Status: final text for v0.6.0, which is tagged (`v0.6.0`). Not reviewed by anyone other than its author** (Editor, card `t_e32384e5`). Written at `b80f216`; its line references were moved to `wt/v060gate` at `6f6ad3a` on card `t_ae4f2519` (the product files of `6f6ad3a` are those of `d432d38`). For the v0.7.0 draft (card `t_55bead54`) section 5.3 was brought to `ea8c8f8` and `SPEC.md` revision 13, and the line references to `scripts/upgrade.sh`, `setup/configure.sh` and `setup/transition.sh` were moved to that commit. The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
 
 Each claim carries one of three marks, the ones the design uses:
 
@@ -10,7 +10,7 @@ Each claim carries one of three marks, the ones the design uses:
 
 **Read this first: what this build can and cannot do.**
 
-- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8). Not on a master that runs the sync proxy, which every master with slaves does: the script refuses that master (read: `scripts/upgrade.sh:488-497`), and UPGRADING.md has no by-hand procedure for v0.6.0.
+- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8). Not on a master that runs the sync proxy, which every master with slaves does: the script refuses that master (read: `scripts/upgrade.sh:488-497`), and that master is upgraded by hand (UPGRADING.md, "A master that runs the sync proxy").
 - It cannot make a root for a **fresh** install. That path is not built.
 - **Renewal has not been run in this build.** The installer has a renewal kind (read: `rootca.go:616`); nobody has run it.
 - **No recovery is built.** `--replace-root`, `--root-stage`, `--root-unstage` and `--new-issuing-key` refuse and change nothing. So a lost root, or a lost or stolen issuing key, cannot be repaired with this build (section 6).
@@ -97,7 +97,7 @@ From the design (SPEC 8.2), on the ceremony computer, while it is still online:
 docker pull ghcr.io/haumanto/ovpn-admin/openvpn:v0.6.0
 ```
 
-**Note (read):** images are published to ghcr.io only when a release tag is pushed (`.github/workflows/publish-tag.yaml`). v0.6.0 is not tagged. Until it is, this pull fails, and this runbook gives no other way to get the image onto the ceremony computer.
+**Note (read):** images are published to ghcr.io only when a release tag is pushed (`.github/workflows/publish-tag.yaml`). The tag `v0.6.0` exists. The pull was not run for this runbook. If it fails, this runbook gives no other way to get the image onto the ceremony computer.
 
 Then:
 
@@ -583,7 +583,7 @@ A new root and a new issuing key: 6.3 with a new root (SPEC 9.5). The old root i
 | `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1307`) | sections 1 and 2 |
 | `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:782`) | sections 1 to 3, from the checklist |
 | `ERROR: the root files in pki/ are incomplete: ... Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:440`) | section 3: run the step 8 command again with the same bundle and your fingerprint |
-| `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:453`) | section 3, as above |
+| `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:453`) | section 3, as above |
 | `ERROR: pki/legacy-ca.crt ends on ...` or `ended on ...`, ending `(docs/ROOT-CA.md)` (`setup/transition.sh:473-492`) | section 5.3 |
 | `root-ceremony: this root has signed a different issuing key before ...` (`setup/root-ceremony.sh:122`) | sections 2.6 and 6 |
 
@@ -597,7 +597,7 @@ The card for this runbook says: write what the script does, and note the differe
 2. **A mistyped confirmation at `init` fails with no message and leaves the stick stuck** (ran). easy-rsa's `Passphrase mismatch!` goes to the same nowhere. The half-made `pki` folder then makes `init` refuse ("holds a root already") while `sign` says there is no root. The script's advice "Remove /root-ca/pki and run init again" is printed only for an unencrypted key (`setup/root-ceremony.sh:82`). Section 2.3 gives the way out in words. A passphrase shorter than 4 characters is reasoned to make easy-rsa ask again, also invisibly (not run).
 3. **`sign` asks for the passphrase twice, not once** (ran). The design says "It asks for the passphrase" (SPEC 8.4). The script calls easy-rsa twice with the root key: `sign-req` and `gen-crl` (`setup/root-ceremony.sh:142-143`), and once more per revoke with `--replace-issuing-key` (`:136`; reasoned).
 4. **The check that the root's name differs from the request's subject is in `sign`, not in `init`** (read). The design says `init` "refuses a name equal to the request's subject (D15)" (SPEC 8.4). `init` never sees the request; `sign` refuses (`setup/root-ceremony.sh:110`).
-5. **The image of `docker pull` does not exist yet** (read). The design's pull names `ghcr.io/haumanto/ovpn-admin/openvpn:v0.6.0`; images are published on a tag push, and v0.6.0 has no tag.
+5. **The `docker pull` was not run for this runbook.** The design's pull names `ghcr.io/haumanto/ovpn-admin/openvpn:v0.6.0`. Images are published on a tag push (read). v0.6.0 had no tag when this runbook was written; the tag exists now.
 6. **Parts of the design's runbook are not built** (read: `RELEASE-v0.6.0.md`): the fresh-install path (SPEC 8.3, first bullet; 8.5 step 3), the `root_ca` self-test (SPEC 8.5 step 4), the panel's 180-day warning (SPEC 1.2), and every recovery of SPEC 9.1, 9.2 (without a backup), 9.4 and 9.5. The start check for a root key on the server (SPEC 7.2 item 7) was not found in this tree.
 
 ---

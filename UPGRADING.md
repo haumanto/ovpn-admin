@@ -401,7 +401,7 @@ What changes on the server: a root certificate authority, made on another comput
      - `docs/ROOT-CA.md`, section 5.3, has the third form (the record of the renewal cannot be read) and the line of a slave.
    - **A running server acts on neither until it is restarted.** A server started more than 30 days before the date and left running into it refuses every client that day.
 
-   So: well before the date, renew (Users, Renew) or revoke each user from before the root, send each renewed user the new file, let the grace periods end, and confirm the server certificate (step 10). Then restart the `openvpn` container once, in a window: that start closes the transition. Until a start has closed it, a running server still meets the date with the transition open. Both the close and the refusal ran on real containers of the v0.7.0 build, on OpenVPN 2.7.10 and 2.6.23 (card `t_4bdbbc8d`): with 29 days left the start refused with the port closed, and after a close a client made since the root connected and a client from before it was refused. The way out by renewing and letting the grace period end is reasoned, not run; the way out by Confirm and a revoke ran (step 10). The same date applies on v0.5.x, where this certificate is your only CA. `docs/ROOT-CA.md`, section 5.3, says the same.
+   So: well before the date, renew (Users, Renew) or revoke each user from before the root, send each renewed user the new file, let the grace periods end, and confirm the server certificate (step 10). Then restart the `openvpn` container once, in a window: that start closes the transition. Until a start has closed it, a running server still meets the date with the transition open. Both the close and the refusal ran on real containers of the v0.7.0 build, on OpenVPN 2.7.10 and 2.6.23 (card `t_4bdbbc8d`): with 29 days left the start refused with the port closed, and after a close a client made since the root connected and a client from before it was refused. (That client's certificate had also been revoked, so that the transition could close, and the run cannot tell which of the two refused it.) The way out by renewing and letting the grace period end is reasoned, not run; the way out by Confirm and a revoke ran (step 10). The same date applies on v0.5.x, where this certificate is your only CA. `docs/ROOT-CA.md`, section 5.3, says the same.
 10. **Confirm the server certificate** in the panel once you have seen a client connect (Server certificate, Confirm). The installer renewed it.
 
     **One exception.** While a start waits on the end date of the old CA certificate (step 9, "The refusal"), no client can connect, and the wait cannot end before this Confirm. There, confirm the server certificate in the panel of the master while the start waits. Once the start has gone on, the sentence above applies as written.
@@ -661,7 +661,7 @@ for f in ca.crt legacy-ca.crt; do
 done
 ```
 
-Both must print the same subject and the same identifier. The start also compares the public key and checks that the file is self-signed. If `legacy-ca.crt` does not exist, your transition is closed or you have no root, and there is nothing to compare. (The `openssl` command ran in the `openvpn` image; this `exec` form has not been run on a live stack.)
+Both must print the same subject and the same identifier. The start also compares the public key and checks that the file is self-signed. This compare does not show how the subject is encoded: a subject written in another string type prints the same here, and the start still waits on that file. If `legacy-ca.crt` does not exist, your transition is closed or you have no root, and there is nothing to compare. (The `openssl` command ran in the `openvpn` image; this `exec` form has not been run on a live stack.)
 
 **If the master waits on that file**, its log says:
 
@@ -677,7 +677,7 @@ sudo sh -c "cd easyrsa_master/pki && awk '/BEGIN CERTIFICATE/{n++} n==2' ca-chai
 
 The start checks the new file within seconds and goes on by itself. (Ran in the lab on both OpenVPN versions with the same `awk`: the waiting start went on and served, and an old client connected.) If the line comes back, take `pki/ca.crt` from a backup made before the root.
 
-**Removing the file also ends the wait, but it costs you the old clients.** The server then starts with the root only, and every user whose certificate is from before the root is refused. Remove it only if no such user is left.
+**Removing the file also ends the wait, but it costs you the old clients.** The server then starts without the old certificate (its CA file holds the root and the issuing certificate), and every user whose certificate is from before the root is refused. Remove it only if no such user is left.
 
 **Upgrade the master.**
 
@@ -711,7 +711,7 @@ docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recre
 **What ran, and what did not** (card `t_4bdbbc8d`).
 
 - **Ran:** a master and a slave of v0.6.1, their containers started again on the images of this build. Both served 10 to 15 seconds after the start, with no `ERROR` or `WARNING` line from the start script, with the transition open and with it closed, on OpenVPN 2.7.10 and 2.6.23. An install without a root did the same on 2.7.10.
-- **Reasoned, not run:** the `docker compose` commands above; `scripts/upgrade.sh` for this release against a real compose project; a slave on v0.6.x under a master on v0.7.0 and the reverse (this release changes no file that the sync carries, so each is expected to behave as it does today); the default sync period of 600 seconds; an upgrade straight from v0.5.x to v0.7.0. For that last one follow the v0.6.0 section, with `v0.7.0` as the version.
+- **Reasoned, not run:** the `docker compose` commands above; `scripts/upgrade.sh` for this release against a real compose project; a slave on v0.6.x under a master on v0.7.0 while the transition is open, and a slave on v0.7.0 under a master on v0.6.x (this release changes no file that the sync carries, so each is expected to behave as it does today; with the transition closed, a v0.6.1 slave under a v0.7.0 master did run, on both OpenVPN versions); the default sync period of 600 seconds; an upgrade straight from v0.5.x to v0.7.0. For that last one follow the v0.6.0 section, with `v0.7.0` as the version.
 
 **Rollback.** Check out the version you noted and build and recreate the same way. This release writes nothing that v0.6.1 cannot read (reasoned, not run as a rollback). A slave whose copy of `legacy-ca.crt` has ended waits again on v0.6.x: `docs/ROOT-CA.md`, section 5.3, has the step by hand. A transition that has closed stays closed.
 
