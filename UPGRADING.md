@@ -6,6 +6,7 @@ Pick your section:
 
 * [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
   * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy)
+* [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (draft; it follows the v0.6.0 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
   * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
@@ -310,7 +311,7 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
 docker compose -p openvpn-master exec openvpn openssl x509 -noout -enddate -in /etc/openvpn/easyrsa/pki/ca.crt
 ```
 
-It prints one line, `notAfter=<date>`, and changes nothing. (This is the command of step 9 with `ca.crt`; this `exec` form has not been run on a live stack.) **If that date is less than 30 days away, the first v0.6.0 start refuses, and the VPN does not serve** until every user from before the root has been renewed and its grace period has ended, or has been revoked. At the upgrade every user you have is from before the root. Nothing in the script warns you about this. (Reasoned from the refusal's row, card `t_1b6bba2f`; not run through the upgrade. Step 9 explains the refusal.)
+It prints one line, `notAfter=<date>`, and changes nothing. (This is the command of step 9 with `ca.crt`; this `exec` form has not been run on a live stack.) **If that date is less than 30 days away, the first v0.6.0 start refuses, and the VPN does not serve** until every user from before the root has been renewed and its grace period has ended, or has been revoked, and you have confirmed the server certificate (step 10). At the upgrade every user you have is from before the root. Nothing in the script warns you about this. (Ran on the v0.7.0 build, card `t_4bdbbc8d`: with 29 days left, the first start after the installer had installed the root refused. Not run through `scripts/upgrade.sh`. Step 9 explains the refusal.)
 
 The script and the installer call this section "UPGRADING.md, v0.5.0 to v0.6.0" and cite its steps by number. Every measured upgrade started from v0.5.1 (`0f664e7`); an upgrade straight from v0.5.0 has not been run. `RELEASE-v0.6.0.md` lists what was measured, on which version, and what is not built.
 
@@ -394,19 +395,35 @@ What changes on the server: a root certificate authority, made on another comput
    **The transition, and its end date.** The transition is the time `legacy-ca.crt` is in the server's CA file. In it, the server checks every client against `legacy-ca.crt`. When that certificate ends with the transition still open, a running server refuses every client from then on, old files and new files alike, and the server itself names no cause (the design's limit N12; reasoned, not run). This version acts on that date, at a start of the `openvpn` container only:
 
    - **The close.** At the first start at which no certificate from before the root is still valid, the start takes `legacy-ca.crt` out of the CA file, renames it `legacy-ca.crt.closed`, and says once `The transition is closed (SPEC.md D22): ...`. From then on the server accepts only certificates that chain to the root: a config file made before the root no longer connects, and the panel refuses to unrevoke a certificate issued before the root. **The close cannot be undone without a new file for every user**, and step 14 does not apply after it.
-   - **The refusal.** While the transition is open, a start refuses when `legacy-ca.crt` ends in less than 30 days or has ended, and the VPN does not serve. The line is `ERROR: pki/legacy-ca.crt ends on <date> (<N> days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: renew in the panel (Users, Renew) each of the <K> certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md).` The waiting start asks again every 5 seconds, so it goes on by itself once the last of them is done; it needs no restart.
+   - **The refusal.** While the transition is open, a start refuses when `legacy-ca.crt` ends in less than 30 days or has ended, and the VPN does not serve. The waiting start asks again every 5 seconds, so it goes on by itself once the last of the counted certificates is gone; it needs no restart. What the line says depends on the version:
+     - **v0.7.0, after a standard upgrade.** The installer leaves a renewal of the server certificate that waits for Confirm, and the server's previous certificate is counted until then. The line is `ERROR: pki/legacy-ca.crt ends on <date> (<N> days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: one of the <K> certificate(s) issued before the root that are still valid is the server's previous certificate: confirm the server certificate in the panel (Server certificate, Confirm) while this start waits, which revokes that one. Renew there (Users, Renew) each other one, if any, and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md).`
+     - **v0.6.0 and v0.6.1, and v0.7.0 when no renewal waits for Confirm.** The line is `ERROR: pki/legacy-ca.crt ends on <date> (<N> days). This server validates every client against it, and from that date every client is refused. It is not started. Close the transition first: renew in the panel (Users, Renew) each of the <K> certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md).` On v0.6.0 and v0.6.1 the count can include the server's previous certificate, and the line does not say so: do step 10 as well.
+     - `docs/ROOT-CA.md`, section 5.3, has the third form (the record of the renewal cannot be read) and the line of a slave.
    - **A running server acts on neither until it is restarted.** A server started more than 30 days before the date and left running into it refuses every client that day.
 
-   So: well before the date, renew (Users, Renew) or revoke each user from before the root, send each renewed user the new file, and let the grace periods end. Then restart the `openvpn` container once, in a window: that start closes the transition. Until a start has closed it, a running server still meets the date with the transition open. Both the close and the refusal ran as rows of the start script (card `t_1b6bba2f`), not on a live server with clients. The same date applies on v0.5.x, where this certificate is your only CA. `docs/ROOT-CA.md`, section 5.3, says the same.
+   So: well before the date, renew (Users, Renew) or revoke each user from before the root, send each renewed user the new file, let the grace periods end, and confirm the server certificate (step 10). Then restart the `openvpn` container once, in a window: that start closes the transition. Until a start has closed it, a running server still meets the date with the transition open. Both the close and the refusal ran on real containers of the v0.7.0 build, on OpenVPN 2.7.10 and 2.6.23 (card `t_4bdbbc8d`): with 29 days left the start refused with the port closed, and after a close a client made since the root connected and a client from before it was refused. The way out by renewing and letting the grace period end is reasoned, not run; the way out by Confirm and a revoke ran (step 10). The same date applies on v0.5.x, where this certificate is your only CA. `docs/ROOT-CA.md`, section 5.3, says the same.
 10. **Confirm the server certificate** in the panel once you have seen a client connect (Server certificate, Confirm). The installer renewed it.
+
+    **One exception.** While a start waits on the end date of the old CA certificate (step 9, "The refusal"), no client can connect, and the wait cannot end before this Confirm. There, confirm the server certificate in the panel of the master while the start waits. Once the start has gone on, the sentence above applies as written.
+
+    This ran on OpenVPN 2.7.10 and 2.6.23 (card `t_4bdbbc8d`). Confirm beside the waiting container answered HTTP 200 and took the server's previous certificate out of the count. The port stayed closed while one user's certificate from before the root was still valid. Once that one was revoked, the same start closed the transition and served 13 and 14 seconds later, with no restart.
+
+    **While a start waits, do not judge a revoke by the panel's answer alone.** There is no OpenVPN daemon then, and the panel can answer HTTP 500 with `Revoke of user "<name>" is incomplete, do not rely on it: the session of the user could not be killed. ...`. In the runs the certificate was revoked all the same, the CRL was published, and the waiting start went on once the last old certificate was gone. Look at the user in the panel, or at the certificate's line in `index.txt`, which begins with `R` once it is revoked:
+
+    ```bash
+    sudo grep '/CN=<name>' easyrsa_master/pki/index.txt
+    ```
+
 11. **Slaves.** Upgrade every slave the same day, after the master (the design's plan). What ran, on one host with the shipped compose files, a master given its root by hand, and a sync every 20 seconds instead of the default 600 (card `t_56cbbe15`):
     - A slave upgraded in place and a fresh slave both served. An old client, a new client and a client revoked later each connected through both (3 of 3 pings), and the slaves' trust files were equal to the master's.
     - A revoke on the master reached the slaves with the next sync, and the revoked client was refused.
     - A v0.6.0 slave of a master still on v0.5.1 does not serve. It waits with the port closed and says `the CA file pki/ca-chain.crt cannot be read`. Once the master had its root, it served by itself. So upgrade the master first.
     - A slave whose synced files are bad (a CRL missing from the bundle, a root file gone) waits with the port closed and names the file. The next sync repaired each one.
     - **A slave without `pki/crl.pem` exits.** Its panel then cannot sync, so the sync cannot repair it: it needs a hand.
+    - **A slave whose master has closed the transition keeps its old copy of `legacy-ca.crt`.** Once that copy has ended, a slave on v0.6.1 waits with the port closed, and no sync ends that wait. A slave on v0.7.0 starts. Both ran on OpenVPN 2.7.10 and 2.6.23 (card `t_4bdbbc8d`). The way out on v0.6.0 and v0.6.1 is one step by hand: `docs/ROOT-CA.md`, section 5.3, "A slave whose copy has ended".
+    - **A fresh slave whose first start waits has no `start-wait` record.** The directory for it is made later in the start. Read that slave's container log instead.
 
-    Not run: OpenVPN 2.6.23 on a slave; the default sync period; `scripts/upgrade.sh` on a slave; a slave on a second host; a slave after its master has closed the transition (reasoned to wait once its stale `legacy-ca.crt` ends; card `t_1b6bba2f`); and **an old slave left on v0.5.1 under a v0.6.0 master and then restarted.** The design says: until a slave is upgraded, a user created after step 8, and any file downloaded again after step 8, fails on that slave, and **any restart of an old slave, a reboot of its host included, makes it refuse every client** (reasoned, not run).
+    Not run: a slave upgraded from v0.5.1 on OpenVPN 2.6.23 (a slave on 2.6.23 did run fresh on v0.6.1 and upgraded from there to v0.7.0, card `t_4bdbbc8d`); the default sync period; `scripts/upgrade.sh` on a slave; a slave on a second host; and **an old slave left on v0.5.1 under a v0.6.0 master and then restarted.** The design says: until a slave is upgraded, a user created after step 8, and any file downloaded again after step 8, fails on that slave, and **any restart of an old slave, a reboot of its host included, makes it refuse every client** (reasoned, not run).
 12. **Keep `easyrsa_master` in your backups as before.** It holds the issuing key. It does not hold the root, and must never.
 13. **Old backups hold your issuing key.** Every backup made before today contains the key that still signs. Keep them as safe as the server, or destroy them.
 14. **Rollback.** Two ways. Neither has been run after a finished upgrade. **Both are for an open transition only.** After the transition has closed (step 9) there is no rollback without a new file for every user: the old CA certificate is no anchor any more, and the old version would need it. The file is then named `legacy-ca.crt.closed`, so the copy below finds no `legacy-ca.crt`.
@@ -437,13 +454,13 @@ What changes on the server: a root certificate authority, made on another comput
       Leave out the `audit_master` move if your compose file does not mount it. Keep the `*.failed-upgrade` directories until the old version runs. This is the [Rollback](#rollback) of every release, with this release's archive. Not run for v0.6.0.
 15. **`--storage.backend=kubernetes.secrets`:** not supported, no root. Stay where you are.
 
-Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older than 2.6; a slave in the cases step 11 lists; OpenVPN 2.6.23 through the upgrade script; the `docker-compose` V1 command and registry images with the root flags; an upgrade straight from v0.5.0; the rollback of step 14 after a finished upgrade; the close and the end-date refusal of step 9 on a live server with clients.
+Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older than 2.6; a slave in the cases step 11 lists; OpenVPN 2.6.23 through the upgrade script; the `docker-compose` V1 command and registry images with the root flags; an upgrade straight from v0.5.0; the rollback of step 14 after a finished upgrade; a server that is left running into the end date of step 9; the way out of step 9 by renewing and letting the grace period end.
 
 ### A master that runs the sync proxy
 
 **Who this is for.** A master that serves slaves. It runs the `sync-proxy` service, started from `docker-compose.yaml` plus `docker-compose.sync-proxy.yaml`. Every master with slaves runs it. Do steps 1 to 3 above. Then follow H1 to H10 below: they take the place of steps 4, 6 and 8, and steps 5 and 7 come in where H1 and H3 say. Steps 9 to 15 stay as they are.
 
-**Why the script refuses.** The script passes one compose file. Recreating `openvpn` from the base file alone would drop the proxy's port 8443 and its fence, and leave the panel and the proxy in the old network namespace (read: `scripts/upgrade.sh:365-368`). So the script refuses such a master in every mode, `--root-request` and `--root-bundle` included. It refuses before it runs any compose command, stops anything or takes a backup. With the project name `openvpn-master` it prints:
+**Why the script refuses.** The script passes one compose file. Recreating `openvpn` from the base file alone would drop the proxy's port 8443 and its fence, and leave the panel and the proxy in the old network namespace (read: `scripts/upgrade.sh:368-371`). So the script refuses such a master in every mode, `--root-request` and `--root-bundle` included. It refuses before it runs any compose command, stops anything or takes a backup. With the project name `openvpn-master` it prints:
 
 ```
 ERROR: found a container of the compose project 'openvpn-master' for the service 'sync-proxy' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files (docker-compose.sync-proxy.yaml and the base file), and this script names only docker-compose.yaml. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under "Upgrading" by hand.
@@ -452,7 +469,7 @@ FAILED during stage: preflight (exit code 1)
 No backup was taken, and this script changed no file of the install. Follow the message above.
 ```
 
-The text is `scripts/upgrade.sh:494` and `:299`. It ran on card `t_95ac9d65` in both root modes, each with and without `--dry-run`, and in the plain mode. Each run ended with exit status 1 and made no backup directory. (In the plain mode the last line is `No backup was taken and nothing was changed, so there is nothing to roll back.`) It ran against a stand-in: a running container labelled as the `sync-proxy` service of a throwaway project. It has not run against a real master. The message sends you to README.md, "Upgrading". That points to this file. For v0.6.0 this section is the by-hand path, not the v0.5.0 by-hand procedure that README names.
+The text is `scripts/upgrade.sh:497` and `:302`. It ran on card `t_95ac9d65` in both root modes, each with and without `--dry-run`, and in the plain mode. Each run ended with exit status 1 and made no backup directory. (In the plain mode the last line is `No backup was taken and nothing was changed, so there is nothing to roll back.`) It ran against a stand-in: a running container labelled as the `sync-proxy` service of a throwaway project. It has not run against a real master. The message sends you to README.md, "Upgrading". That points to this file. For v0.6.0 this section is the by-hand path, not the v0.5.0 by-hand procedure that README names.
 
 **What was run on a real master, and what was not.**
 
@@ -477,9 +494,9 @@ The probe's `m051` and `m060` are this same list, plus the lab's override file (
 "${DC[@]}" build --pull openvpn ovpn-admin
 ```
 
-This is part B of the v0.5.0 by-hand procedure, and the build the script's `--root-request` runs (`scripts/upgrade.sh:1120`). On a host with an old libseccomp, read part B first. The stack keeps running the old images. Not in the probe.
+This is part B of the v0.5.0 by-hand procedure, and the build the script's `--root-request` runs (`scripts/upgrade.sh:1123`). On a host with an old libseccomp, read part B first. The stack keeps running the old images. Not in the probe.
 
-**H3. The request** (probe line 277; the script's form is `scripts/upgrade.sh:860`, which adds `-T`):
+**H3. The request** (probe line 277; the script's form is `scripts/upgrade.sh:863`, which adds `-T`):
 
 ```bash
 "${DC[@]}" run --rm --no-deps ovpn-admin /app/ovpn-admin --root-request
@@ -510,16 +527,16 @@ sha256sum easyrsa_master/root-in/root-bundle/root-ca.crt
 
 The 64 characters must be the root fingerprint on your paper. If they are not, stop: `docs/ROOT-CA.md`, section 3.4. Two differences from the probe. The probe read the fingerprint from the transfer folder, before the copy. Read it from the copy instead: that is the file the installer reads. And the probe handed the installer the fingerprint this command printed. You type it from your paper in H5 and H8. That is what makes a swapped bundle fail.
 
-**H5. The installer's check** (the script's first step of `--root-bundle`, `scripts/upgrade.sh:869-870`; not in the probe):
+**H5. The installer's check** (the script's first step of `--root-bundle`, `scripts/upgrade.sh:872-873`; not in the probe):
 
 ```bash
 "${DC[@]}" run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-install=/mnt/easyrsa/root-in/root-bundle --root-check --root-fingerprint=<from your paper>
 echo "check status: $?"
 ```
 
-`/mnt/easyrsa/root-in/root-bundle` is the copy of H4 as the panel container sees it. The check writes nothing, and it runs while the panel still runs (`scripts/upgrade.sh:863-864`). Go on only on status 0. If it refuses, nothing was changed: read its line, and the list "If the upgrade refuses" in step 8. The fingerprint refusal is quoted in `docs/ROOT-CA.md`, section 3.3.
+`/mnt/easyrsa/root-in/root-bundle` is the copy of H4 as the panel container sees it. The check writes nothing, and it runs while the panel still runs (`scripts/upgrade.sh:866-867`). Go on only on status 0. If it refuses, nothing was changed: read its line, and the list "If the upgrade refuses" in step 8. The fingerprint refusal is quoted in `docs/ROOT-CA.md`, section 3.3.
 
-**H6. The backup**, after the check passed and before the first write, as in the script (`scripts/upgrade.sh:1316-1319`). The commands are the script's backup (`scripts/upgrade.sh:1060`, `:1076-1078` and `:1083-1087`); not in the probe:
+**H6. The backup**, after the check passed and before the first write, as in the script (`scripts/upgrade.sh:1319-1322`). The commands are the script's backup (`scripts/upgrade.sh:1063`, `:1079-1081` and `:1086-1090`); not in the probe:
 
 ```bash
 ARCHIVE="$PWD/backups/pre-v0.6.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
@@ -532,13 +549,13 @@ sudo sha256sum "$ARCHIVE"
 
 Leave out `audit_master` if your compose file does not mount it. Expect `tar exit status: 0`, mode `600`, and more than 0 entries. If the mode is not `600`, run `sudo chmod 600 "$ARCHIVE"` (part A, step 4, of the v0.5.0 by-hand procedure). Write down the path and the sha256. This archive holds what the script's backup holds (step 8, item 2). It does not hold the state directory, nor the proxy's nginx file and TLS directory, which are normally outside the checkout. Copy those yourself, or define the backup by the mounts of the running containers, as part A, steps 3 to 5, of the v0.5.0 by-hand procedure does.
 
-**H7. Stop the panel** (probe line 286; `scripts/upgrade.sh:879`). The VPN keeps serving:
+**H7. Stop the panel** (probe line 286; `scripts/upgrade.sh:882`). The VPN keeps serving:
 
 ```bash
 "${DC[@]}" stop ovpn-admin
 ```
 
-**H8. Install the root** while the old VPN still serves (probe lines 287-290; the script's form is `scripts/upgrade.sh:893-894`, which adds `-T`):
+**H8. Install the root** while the old VPN still serves (probe lines 287-290; the script's form is `scripts/upgrade.sh:896-897`, which adds `-T`):
 
 ```bash
 "${DC[@]}" run --rm --no-deps ovpn-admin /app/ovpn-admin --root-install=/mnt/easyrsa/root-in/root-bundle --root-fingerprint=<from your paper>
@@ -564,7 +581,7 @@ Write down the signed-until date. The restart it asks for is H9. Go on only on s
 "${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
 ```
 
-The script recreates `openvpn` and `ovpn-admin` (`scripts/upgrade.sh:918`). Here `sync-proxy` is named too, because it lives in the network namespace of `openvpn`: part D of the v0.5.0 by-hand procedure says why. The probe named all three.
+The script recreates `openvpn` and `ovpn-admin` (`scripts/upgrade.sh:921`). Here `sync-proxy` is named too, because it lives in the network namespace of `openvpn`: part D of the v0.5.0 by-hand procedure says why. The probe named all three.
 
 **H10. Check** (probe lines 293-303, and the script's two waits):
 
@@ -579,13 +596,13 @@ curl -fsS http://127.0.0.1:8080/ping
 
 - **The first line** (probe lines 293-295) must show `Initialization Sequence Completed` and no `ERROR` line. The start can take a while: repeat it. The script waits up to 180 seconds; the probe waited up to 240. `$P-openvpn-1` is the container name Compose V2 gives, the one the probe uses (`probes/slave-v060.sh:240`).
 - **The loop** (probe lines 296-298) must print `container:` and the same 12 characters as `openvpn`, for both services. In the lab: `ovpn-admin network: container:a3515a06b636 (openvpn: a3515a06b636)`, and the same for `sync-proxy`. Another id means that service is in a dead namespace: part E, checks 1 and 3, of the v0.5.0 by-hand procedure say what to do.
-- **The management probe** is the script's (`scripts/upgrade.sh:1129`; part E, check 2). It must print a line with `OpenVPN Version`. Not run on this path.
-- **`/ping`** is the script's health check (`scripts/upgrade.sh:43`, `:1266`). It must answer with no error. Not run on this path: the lab asked the panel from inside the container's namespace (probe line 299).
+- **The management probe** is the script's (`scripts/upgrade.sh:1132`; part E, check 2). It must print a line with `OpenVPN Version`. Not run on this path.
+- **`/ping`** is the script's health check (`scripts/upgrade.sh:43`, `:1269`). It must answer with no error. Not run on this path: the lab asked the panel from inside the container's namespace (probe line 299).
 - **A client with its old file connects** (probe line 300: 3 of 3 pings). Then a slave's next sync goes through the new proxy: part E, check 5, of the v0.5.0 by-hand procedure says what to read.
 
 Then do steps 9 to 15 above. Step 9's first bullet means here: H8 ended with status 0, and H10 passed. **Step 10, the Confirm of the server certificate, was not done in the lab.** Step 11: upgrade every slave the same day, after this master.
 
-**If H8 stops or refuses.** Run H8 again, with the same bundle and fingerprint: it finishes what was begun. That is the installer's promise, with the exceptions step 8 lists. Step 8's list "If the upgrade refuses" applies as written, with `"${DC[@]}" stop` in place of `docker compose -p openvpn-master stop`. After a restore of a stopped step 3, the stack is stopped. The script then starts the new `openvpn` first, which waits with its port closed while the journal is there, runs the installer beside it, and starts the panel once the management interface answers, without recreating `openvpn` (`scripts/upgrade.sh:839-850` and `:902-916`). By hand that is:
+**If H8 stops or refuses.** Run H8 again, with the same bundle and fingerprint: it finishes what was begun. That is the installer's promise, with the exceptions step 8 lists. Step 8's list "If the upgrade refuses" applies as written, with `"${DC[@]}" stop` in place of `docker compose -p openvpn-master stop`. After a restore of a stopped step 3, the stack is stopped. The script then starts the new `openvpn` first, which waits with its port closed while the journal is there, runs the installer beside it, and starts the panel once the management interface answers, without recreating `openvpn` (`scripts/upgrade.sh:842-853` and `:905-919`). By hand that is:
 
 ```bash
 "${DC[@]}" up -d --no-build --no-deps openvpn
@@ -593,11 +610,11 @@ Then do steps 9 to 15 above. Step 9's first bullet means here: H8 ended with sta
 "${DC[@]}" up -d --no-build --no-deps ovpn-admin sync-proxy
 ```
 
-Run the last line only after the management probe of H10 answers. Then run H10. The script's commands are the first and the last line without `sync-proxy` (`scripts/upgrade.sh:849` and `:915`); naming the proxy there is reasoned, not run. The script's kill table ran these resumes on a master started from one file (card `t_e190ed50`), not on this path.
+Run the last line only after the management probe of H10 answers. Then run H10. The script's commands are the first and the last line without `sync-proxy` (`scripts/upgrade.sh:852` and `:918`); naming the proxy there is reasoned, not run. The script's kill table ran these resumes on a master started from one file (card `t_e190ed50`), not on this path.
 
-**If the new `openvpn` does not serve after H9.** Read `"${DC[@]}" logs --tail 40 openvpn`. A start that waits on a failed check names the cause and goes on by itself once it is fixed: it reads its checks again every 5 seconds (read: `scripts/upgrade.sh:1135-1136`). The script reads the record of such a wait with `"${DC[@]}" exec -T openvpn sh -c 'f="${OVPN_STATE_DIR:-/var/lib/ovpn-admin}/control/start-wait"; if [ -f "$f" ]; then printf "start-wait: "; head -n 1 "$f"; fi'` (`scripts/upgrade.sh:1134`). If the container has ended, the script's advice is `up -d openvpn ovpn-admin` once you have fixed what the log names (`scripts/upgrade.sh:944`). On this path that is `"${DC[@]}" up -d openvpn ovpn-admin sync-proxy`, then H10 (reasoned, not run).
+**If the new `openvpn` does not serve after H9.** Read `"${DC[@]}" logs --tail 40 openvpn`. A start that waits on a failed check names the cause and goes on by itself once it is fixed: it reads its checks again every 5 seconds (read: `scripts/upgrade.sh:1138-1139`). The script reads the record of such a wait with `"${DC[@]}" exec -T openvpn sh -c 'f="${OVPN_STATE_DIR:-/var/lib/ovpn-admin}/control/start-wait"; if [ -f "$f" ]; then printf "start-wait: "; head -n 1 "$f"; fi'` (`scripts/upgrade.sh:1137`). If the container has ended, the script's advice is `up -d openvpn ovpn-admin` once you have fixed what the log names (`scripts/upgrade.sh:947`). On this path that is `"${DC[@]}" up -d openvpn ovpn-admin sync-proxy`, then H10 (reasoned, not run).
 
-**Rollback on this path.** The two ways of step 14, with the same limits: only while the transition is open, and neither has been run after a finished upgrade, on any master. On this path neither has been run at all. Two changes from step 14. Every Compose command carries `"${DC[@]}"`. And the start is a build and a forced recreate of all three services, as in part F of the v0.5.0 by-hand procedure, not `up -d --build`, so that no service is left in the old namespace (the hazard of part D; read: `scripts/upgrade.sh:486-487`).
+**Rollback on this path.** The two ways of step 14, with the same limits: only while the transition is open, and neither has been run after a finished upgrade, on any master. On this path neither has been run at all. Two changes from step 14. Every Compose command carries `"${DC[@]}"`. And the start is a build and a forced recreate of all three services, as in part F of the v0.5.0 by-hand procedure, not `up -d --build`, so that no service is left in the old namespace (the hazard of part D; read: `scripts/upgrade.sh:489-490`).
 
 - **The design's way, which keeps what you did on v0.6.0** (step 14, first way):
 
@@ -624,6 +641,79 @@ Run the last line only after the management probe of H10 answers. Then run H10. 
   ```
 
   Leave out the `audit_master` move if your compose file does not mount it. Keep the `*.failed-upgrade` directories until the old version runs. It undoes everything you did on v0.6.0 in the PKI, revocations included.
+
+## v0.6.x → v0.7.0: the start reads the transition from the CA file
+
+**Status: DRAFT. v0.7.0 is not tagged and not released.** The commands that name `v0.7.0` work once that tag exists. `RELEASE-v0.7.0.md` has the full list of changes and limits.
+
+**What changes for you.** Only the start of the `openvpn` container changes. There is no ceremony, no new file for any user, and no change to your compose files, your `openvpn.conf` or your data. The upgrade recreates the containers, so each connected tunnel drops once.
+
+- **A slave no longer stops on an old copy of `legacy-ca.crt`** after its master has closed the transition.
+- **A slave whose copy is missing while the transition is open now waits** until the next sync brings it. v0.6.1 started without it.
+- **A master checks `pki/legacy-ca.crt` before it uses it, and waits if it is not the genuine old CA certificate.** Read the next part before you upgrade a master.
+- **A master that waits on the end date of `legacy-ca.crt` names the server certificate and Confirm** when that is what is left to do (v0.6.0 section, steps 9 and 10).
+
+**Before you upgrade a master: look at `pki/legacy-ca.crt`.** A file that the installer wrote passes. One that was replaced by hand may not, and then the first v0.7.0 start waits with the port closed. Compare it with `pki/ca.crt`:
+
+```bash
+for f in ca.crt legacy-ca.crt; do
+  docker compose -p openvpn-master exec -T openvpn openssl x509 -noout -subject -ext subjectKeyIdentifier -in "/etc/openvpn/easyrsa/pki/$f"
+done
+```
+
+Both must print the same subject and the same identifier. The start also compares the public key and checks that the file is self-signed. If `legacy-ca.crt` does not exist, your transition is closed or you have no root, and there is nothing to compare. (The `openssl` command ran in the `openvpn` image; this `exec` form has not been run on a live stack.)
+
+**If the master waits on that file**, its log says:
+
+```
+ERROR: pki/legacy-ca.crt is not the old CA certificate that belongs to pki/ca.crt: <what differs>. This start would take it into the server's CA file. It is not started. Put the genuine file back first: it is the old self-signed CA certificate, usually still the second certificate in pki/ca-chain.crt, which this start has not written, or the pki/ca.crt of a backup from before the root. This start then goes on by itself. Do not only remove pki/legacy-ca.crt: the server then starts without the old certificate and refuses every client whose certificate was issued before the root.
+```
+
+Put the genuine file back. While the start waits, this takes it from the CA file of the last good start:
+
+```bash
+sudo sh -c "cd easyrsa_master/pki && awk '/BEGIN CERTIFICATE/{n++} n==2' ca-chain.crt > legacy-ca.crt.new && mv legacy-ca.crt.new legacy-ca.crt"
+```
+
+The start checks the new file within seconds and goes on by itself. (Ran in the lab on both OpenVPN versions with the same `awk`: the waiting start went on and served, and an old client connected.) If the line comes back, take `pki/ca.crt` from a backup made before the root.
+
+**Removing the file also ends the wait, but it costs you the old clients.** The server then starts with the root only, and every user whose certificate is from before the root is refused. Remove it only if no such user is left.
+
+**Upgrade the master.**
+
+1. Note your version (`git describe --tags --always`), then `git fetch --tags && git checkout v0.7.0`.
+2. **A master started from one compose file, without the sync proxy:** the script, first with `--dry-run`. It takes the backup, builds and recreates.
+
+   ```bash
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.7.0 --dry-run
+   sudo scripts/upgrade.sh --project-dir DIR --target-version v0.7.0
+   ```
+
+   It still refuses a master without a root, and its message still names v0.6.0.
+3. **A master that runs the sync proxy:** by hand. Set `P` and `DC` as in [its section](#a-master-that-runs-the-sync-proxy), make the backup of H6 (with `v0.7.0` in its name), then:
+
+   ```bash
+   "${DC[@]}" build --pull openvpn ovpn-admin
+   "${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
+   ```
+
+   Then do the checks of H10.
+
+**Then every slave**, both images together (use your own project name and files):
+
+```bash
+docker compose -p openvpn-slave -f docker-compose-slave.yaml build --pull openvpn ovpn-admin
+docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recreate openvpn ovpn-admin
+```
+
+**If a slave on v0.6.0 or v0.6.1 already waits on a copy that has ended**, upgrading it is enough, once the sync has brought the master's new CA file. The step by hand of `docs/ROOT-CA.md`, section 5.3, is only for a slave that stays on the old version.
+
+**What ran, and what did not** (card `t_4bdbbc8d`).
+
+- **Ran:** a master and a slave of v0.6.1, their containers started again on the images of this build. Both served 10 to 15 seconds after the start, with no `ERROR` or `WARNING` line from the start script, with the transition open and with it closed, on OpenVPN 2.7.10 and 2.6.23. An install without a root did the same on 2.7.10.
+- **Reasoned, not run:** the `docker compose` commands above; `scripts/upgrade.sh` for this release against a real compose project; a slave on v0.6.x under a master on v0.7.0 and the reverse (this release changes no file that the sync carries, so each is expected to behave as it does today); the default sync period of 600 seconds; an upgrade straight from v0.5.x to v0.7.0. For that last one follow the v0.6.0 section, with `v0.7.0` as the version.
+
+**Rollback.** Check out the version you noted and build and recreate the same way. This release writes nothing that v0.6.1 cannot read (reasoned, not run as a rollback). A slave whose copy of `legacy-ca.crt` has ended waits again on v0.6.x: `docs/ROOT-CA.md`, section 5.3, has the step by hand. A transition that has closed stays closed.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
