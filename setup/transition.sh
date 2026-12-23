@@ -32,7 +32,9 @@
 #    start waits):
 #    a. the old anchor's end date (7.2, revision 8; N12). On a PKI with a root, a CA file that holds a self-signed certificate with the
 #       issuing key (the key of pki/ca.crt) is a CA file of an open transition (7.4). The start refuses when that certificate's end date has
-#       passed or is less than 30 days (2592000 seconds) ahead. The line names the file, the date and the way out.
+#       passed or is less than 30 days (2592000 seconds) ahead. The line names the file, the date and the way out. On a master the way out names
+#       the server certificate and Confirm too, when pki/server-renewal.json says that the server's previous certificate is one of the counted
+#       (transition_confirm). That record chooses words only: whether the start waits is decided before it is read.
 #    b. two certificates of one subject (7.2, revision 8). OpenVPN 2.7.10-r0 and 2.6.23-r1 do not load a CA file in which two certificates
 #       carry one subject: "Cannot load CA certificate file ... (entry 3 did not validate)", then "Exiting due to fatal error" (table X of the
 #       design, row X14; the logs are rev7-evidence/shape-6b-2710-r2.log and rev7-evidence/shape-6b-2623-r2.log). The daemon compares names
@@ -124,10 +126,19 @@ transition_ends_within() {
   return 2
 }
 
-# transition_count <pki>: the count of 7.4 into transition_n. 0 counted, 2 cannot tell (transition_why says why).
+# transition_serial <serial>: a serial of index.txt or of the panel's records in one form (upper case, no leading zeros), into transition_id.
+transition_serial() {
+  transition_id=${1^^}
+  transition_id=${transition_id#"${transition_id%%[!0]*}"}
+  transition_id=${transition_id:-0}
+}
+
+# transition_count <pki>: the count of 7.4 into transition_n, and the serials it counted into transition_serials (each between two spaces).
+# 0 counted, 2 cannot tell (transition_why says why).
 transition_count() {
   local pki=$1 line rest flag serial f rc
   transition_n=0
+  transition_serials=" "
   transition_why=""
   rc=0
   transition_ends_within "${pki}/legacy-ca.crt" 0 || rc=$?
@@ -174,7 +185,11 @@ transition_count() {
     rc=0
     transition_verify "${f}" -no_check_time -CAfile "${pki}/legacy-ca.crt" || rc=$?
     case ${rc} in
-      0) transition_n=$((transition_n + 1)) ;;
+      0)
+        transition_n=$((transition_n + 1))
+        transition_serial "${serial}"
+        transition_serials+="${transition_id} "
+        ;;
       1) ;; # chains to neither: not a certificate of this transition
       *) return 2 ;;
     esac
@@ -314,9 +329,55 @@ transition_close() {
   return 0
 }
 
+# transition_renewal_read: prints what the panel's record of the last renewal of the server certificate says (the file is its argument;
+# cert_lifecycle.go, serverRenewalState): "none" when there is no record or nothing is pending, "pending <previousSerial>" while the renewal waits
+# for Confirm. Any other end is a record that cannot be read or does not parse.
+transition_renewal_read='
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        st = json.load(f)
+except FileNotFoundError:
+    print("none")
+    sys.exit(0)
+pending = st.get("restartPending", False)
+if pending is False:
+    print("none")
+elif pending is True and re.fullmatch("[0-9A-Fa-f]+", st["previousSerial"]):
+    print("pending", st["previousSerial"])
+else:
+    sys.exit(1)
+'
+
+# transition_confirm <pki>: may the refusal of a master name the server certificate and Confirm? Until Confirm in the panel the server's previous
+# certificate is a valid certificate from before the root, and no work on the users ends the wait (7.2; 11.1 step 10). Into transition_server:
+#   fact    a renewal is pending and its previousSerial is one of the serials counted
+#   maybe   it cannot be told, and transition_why says why: the record cannot be read or does not parse, or it is pending and there is no count
+#   (empty) no record, nothing pending (Confirm would refuse), or the previous certificate is not one of the counted
+# It chooses words and decides nothing: it is asked once the start is known to wait, and always returns 0.
+transition_confirm() {
+  local out rc=0 bound=()
+  transition_server=""
+  ! command -v timeout >/dev/null 2>&1 || bound=(timeout -s KILL "${transition_call_limit}")
+  out=$("${bound[@]}" python3 -I -c "${transition_renewal_read}" "$1/server-renewal.json" 2>/dev/null </dev/null) || rc=$?
+  if [ "${rc}" = 0 ] && [ "${out}" = none ]; then
+    return 0
+  elif [ "${rc}" != 0 ] || [[ ${out} != "pending "* ]]; then
+    transition_server=maybe
+    transition_why="pki/server-renewal.json, which would say so, cannot be read"
+  elif [ -z "${transition_serials}" ]; then
+    transition_server=maybe
+    transition_why="they could not be counted"
+  else
+    transition_serial "${out#pending }"
+    [[ ${transition_serials} != *" ${transition_id} "* ]] || transition_server=fact
+  fi
+  return 0
+}
+
 # transition_cafile <pki> <role>: the checks of pki/ca-chain.crt. 0 pass, 1 refuse (transition_line says why).
 transition_cafile() {
-  local pki=$1 role=$2 old i j out rc hashes=() now left way
+  local pki=$1 role=$2 old i j out rc hashes=() now left way which
   transition_line=""
   transition_read_blocks "${pki}/ca-chain.crt" || return 0 # the CRL set check refuses it, with its own line
   [ "${#transition_blocks[@]}" -gt 0 ] || return 0         # left to the CRL set check
@@ -366,10 +427,16 @@ transition_cafile() {
     now=$(printf '%(%s)T' -1)
     if [ "${role}" = slave ]; then
       way="Close the transition on the master first: renew there, in the panel (Users, Renew), each certificate issued before the root that is still valid and let its grace end, or revoke it; the master's next start then closes the transition, and this slave goes on by itself once the sync has brought the new CA file (docs/ROOT-CA.md)."
-    elif [ -n "${transition_counted:-}" ]; then
-      way="Close the transition first: renew in the panel (Users, Renew) each of the ${transition_counted} certificate(s) issued before the root that are still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md)."
     else
-      way="Close the transition first: renew in the panel (Users, Renew) each certificate issued before the root that is still valid and let its grace end, or revoke it; once none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md)."
+      which="certificate issued before the root that is still valid"
+      [ -z "${transition_counted}" ] || which="of the ${transition_counted} certificate(s) issued before the root that are still valid"
+      transition_confirm "${pki}"
+      case ${transition_server} in
+        fact) way="Close the transition first: one ${which} is the server's previous certificate: confirm the server certificate in the panel (Server certificate, Confirm) while this start waits, which revokes that one. Renew there (Users, Renew) each other one, if any, and let its grace end, or revoke it; once" ;;
+        maybe) way="Close the transition first: renew in the panel (Users, Renew) each ${which} and let its grace end, or revoke it. One of them may be the server's previous certificate (${transition_why}): if it is, confirm the server certificate in the panel (Server certificate, Confirm) while this start waits. Once" ;;
+        *) way="Close the transition first: renew in the panel (Users, Renew) each ${which} and let its grace end, or revoke it; once" ;;
+      esac
+      way+=" none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md)."
     fi
     if [ "${rc}" = 0 ]; then
       left=""
@@ -499,10 +566,12 @@ transition_eval() {
   transition_line=""
   transition_note=""
   transition_counted=""
+  transition_serials="" # empty: no count was made
   if [ "${role}" != slave ] && transition_rooted "${pki}" && { [ -e "${pki}/legacy-ca.crt" ] || [ -L "${pki}/legacy-ca.crt" ]; }; then
     rc=0
     transition_count "${pki}" || rc=$?
     if [ "${rc}" != 0 ]; then
+      transition_serials=""
       transition_note="WARNING: the certificates issued before the root could not be counted (${transition_why}): the transition stays open (SPEC.md 7.4, D22)."
     elif [ "${transition_n}" = 0 ]; then
       why="no certificate issued before the root is still valid"

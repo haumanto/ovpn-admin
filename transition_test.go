@@ -30,6 +30,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -1278,6 +1279,361 @@ func TestTransition_Item5AFreshSlaveAsksItOfWhatTheFirstSyncBrings(t *testing.T)
 				t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
 			}
 		})
+	}
+}
+
+// ---- v0.7.0: the way out a waiting master prints names the server certificate and Confirm (SPEC.md 7.2, 11.1 step 10). The record of the
+// renewal, pki/server-renewal.json, chooses the words and nothing else: pending, with a previousSerial that is one of the counted, says it as a
+// fact; no record, or nothing pending, or a serial that is not counted, gives the users' way out only; a record that cannot be read or does not
+// parse, or a count that could not be made beside a pending one, says it as a possibility.
+
+const (
+	trWayEnd        = "nce none is left, this start closes the transition by itself and goes on (docs/ROOT-CA.md)."
+	trWhyRecord     = "pki/server-renewal.json, which would say so, cannot be read"
+	trWhyNotCounted = "they could not be counted"
+)
+
+func trWayUsers(n int) string {
+	return fmt.Sprintf("Close the transition first: renew in the panel (Users, Renew) each of the %d certificate(s) issued before the root that are still valid and let its grace end, or revoke it; o", n) + trWayEnd
+}
+
+func trWayFact(n int) string {
+	return fmt.Sprintf("Close the transition first: one of the %d certificate(s) issued before the root that are still valid is the server's previous certificate: confirm the server certificate in the panel (Server certificate, Confirm) while this start waits, which revokes that one. Renew there (Users, Renew) each other one, if any, and let its grace end, or revoke it; o", n) + trWayEnd
+}
+
+func trWayMaybe(which, why string) string {
+	return "Close the transition first: renew in the panel (Users, Renew) each " + which + " and let its grace end, or revoke it. One of them may be the server's previous certificate (" + why + "): if it is, confirm the server certificate in the panel (Server certificate, Confirm) while this start waits. O" + trWayEnd
+}
+
+func trWhich(n int) string {
+	return fmt.Sprintf("of the %d certificate(s) issued before the root that are still valid", n)
+}
+
+const trWhichNotCounted = "certificate issued before the root that is still valid"
+
+func trEndsLine(p *trPKI, way string) string {
+	return "ERROR: pki/legacy-ca.crt ends on " + trEndText(p.legacy) + " (10 days). This server validates every client against it, and from that date every client is refused. It is not started. " + way
+}
+
+const trNear = 10*24*time.Hour + time.Hour // the end of legacy-ca.crt in these rows: inside the 30 days
+
+// trPrevServer adds the server's previous certificate: issued before the root, still valid. Its serial is 2F in the record (serialHex) and 002F
+// in the index.txt of these tests.
+func trPrevServer(t *testing.T, p *trPKI) {
+	t.Helper()
+	now := time.Now()
+	tmpl := trLeaf("server", 0x2F, now.AddDate(-1, 0, 0), now.AddDate(1, 0, 0), x509.ExtKeyUsageServerAuth)
+	tmpl.ExtraExtensions = []pkix.Extension{trAKIWithSerial(t, p.legacy.c.SubjectKeyId, p.legacy.c.RawSubject, p.legacy.c.SerialNumber)}
+	p.pre = append(p.pre, trSign(t, tmpl, p.legacy.c, &trKey(t).PublicKey, p.issKey))
+}
+
+func trRenewalPath(e string) string { return filepath.Join(e, "pki", "server-renewal.json") }
+
+// trRecordState writes the record as saveServerRenewal does (cert_lifecycle.go): the same type, indented, mode 0600.
+func trRecordState(st serverRenewalState) func(t *testing.T, path string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+		b, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func trRecordText(s string) func(t *testing.T, path string) {
+	return func(t *testing.T, path string) { t.Helper(); trWriteFile(t, path, []byte(s)) }
+}
+
+// trWaitRecord is the record start-wait of a run with o.whole, once it holds want, or after 20 seconds.
+func trWaitRecord(e, want string) string {
+	var s string
+	for i := 0; i < 100; i++ {
+		b, _ := os.ReadFile(trRecord(e))
+		if s = string(b); strings.Contains(s, want) {
+			return s
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return s
+}
+
+type trRecordCase struct {
+	name string
+	put  func(t *testing.T, path string)
+	way  string
+}
+
+// trRecordCases are the states of the record beside two certificates from before the root, a user's and the server's previous one (2F).
+func trRecordCases() []trRecordCase {
+	pending := serverRenewalState{RestartPending: true, PreviousSerial: "2F", PreviousBackupDir: "server-backup-1", NewSerial: "5555"}
+	with := func(f func(st *serverRenewalState)) serverRenewalState { st := pending; f(&st); return st }
+	return []trRecordCase{
+		{"pending, the previous serial is counted", trRecordState(pending), trWayFact(2)},
+		{"pending, the previous serial is not counted", trRecordState(with(func(st *serverRenewalState) { st.PreviousSerial = "7001" })), trWayUsers(2)},
+		{"pending, the previous serial is a part of a counted one", trRecordState(with(func(st *serverRenewalState) { st.PreviousSerial = "F" })), trWayUsers(2)},
+		{"missing", func(t *testing.T, path string) {}, trWayUsers(2)},
+		{"nothing pending, confirmed", trRecordState(with(func(st *serverRenewalState) { st.RestartPending, st.ConfirmedAt = false, "2026-12-23T00:00:00Z" })), trWayUsers(2)},
+		// a directory: it cannot be read by root either, which these tests may run as
+		{"cannot be read", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, trWayMaybe(trWhich(2), trWhyRecord)},
+		{"does not parse", trRecordText("{\n  \"restartPending\": true,\n  \"previousSerial\": \"2F\",\n"), trWayMaybe(trWhich(2), trWhyRecord)},
+		{"empty", trRecordText(""), trWayMaybe(trWhich(2), trWhyRecord)},
+		{"no object", trRecordText("[]\n"), trWayMaybe(trWhich(2), trWhyRecord)},
+		{"restartPending is no boolean", trRecordText(`{"restartPending":"true","previousSerial":"2F"}`), trWayMaybe(trWhich(2), trWhyRecord)},
+		{"pending without a previous serial", trRecordText(`{"restartPending":true,"newSerial":"5555"}`), trWayMaybe(trWhich(2), trWhyRecord)},
+	}
+}
+
+// Every state of the record: one line with the words of that state, the same line in the record start-wait, and the same wait: the start does not go
+// on while the two are valid, and closes and goes on by itself once both are revoked in index.txt, whatever the record still says.
+func TestTransition_TheRecordOfTheServerRenewalChoosesTheWordsOfTheWayOut(t *testing.T) {
+	for _, c := range trRecordCases() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := trOpts{legacyEnds: trNear, pre: []time.Duration{300 * 24 * time.Hour}, post: []time.Duration{700 * 24 * time.Hour}}
+			p := trMake(t, o)
+			trPrevServer(t, p)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			c.put(t, trRenewalPath(e))
+			var early bool
+			var record string
+			r := trStart(t, e, trStartOpts{whole: true, replace: map[string]string{"transition_retry=5": "transition_retry=1"}, hold: 40 * time.Second, onLine: func(r *gateRun) {
+				time.Sleep(2500 * time.Millisecond) // two more looks: it still waits
+				early = r.reached()
+				b, _ := os.ReadFile(trRecord(e))
+				record = string(b)
+				index := filepath.Join(e, "pki", "index.txt")
+				s := string(rtRead(t, index))
+				for _, x := range p.pre {
+					s = strings.Replace(s, trIndexLine(x, "V"), trIndexLine(x, "R"), 1)
+				}
+				trWriteFile(t, index, []byte(s))
+			}})
+			want := trEndsLine(p, c.way)
+			if errs := r.errors(); len(errs) != 1 || errs[0].text != want {
+				t.Errorf("lines %v\nwant exactly one\n  %q\nstderr:\n%s", errs, want, r.stderrText())
+			}
+			if record != "transition "+want+"\n" {
+				t.Errorf("the record start-wait is %q, want the state transition and the line", record)
+			}
+			if early {
+				t.Error("the start went on (REACHED) while two certificates from before the root were valid")
+			}
+			trWantClosed(t, e, p, r, "no certificate issued before the root is still valid")
+			if !r.exited || r.code != 0 || !r.reached() {
+				t.Errorf("after the way out the start did not go on: exited=%v code=%d reached=%v", r.exited, r.code, r.reached())
+			}
+		})
+	}
+}
+
+// The other side of the decision: with legacy-ca.crt 31 days from its end the start goes on, silent, in every state of the record.
+func TestTransition_TheRecordOfTheServerRenewalNeverMakesAStartWait(t *testing.T) {
+	for _, c := range trRecordCases() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			o := trOpts{legacyEnds: 31*24*time.Hour + time.Hour, pre: []time.Duration{300 * 24 * time.Hour}}
+			p := trMake(t, o)
+			trPrevServer(t, p)
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			c.put(t, trRenewalPath(e))
+			r := trStart(t, e, trStartOpts{whole: true, hold: 2 * time.Second})
+			trWantReachedSilently(t, r)
+			trWantOpen(t, e, p, r)
+		})
+	}
+}
+
+// The last one left is the server's: the operator who has done every user is told whose it is.
+func TestTransition_TheLastCertificateLeftIsTheServersAndTheLineSaysSo(t *testing.T) {
+	o := trOpts{legacyEnds: trNear, post: []time.Duration{700 * 24 * time.Hour}}
+	p := trMake(t, o)
+	trPrevServer(t, p)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trRecordState(serverRenewalState{RestartPending: true, PreviousSerial: "2F", NewSerial: "5555"})(t, trRenewalPath(e))
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	want := trEndsLine(p, trWayFact(1))
+	if errs := r.errors(); r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+}
+
+// Confirm first, the user later: once the server's previous certificate is revoked and the record says that nothing is pending, the same wait goes on
+// with the users' way out alone, and Confirm (which would now refuse) is not named any more.
+func TestTransition_AfterConfirmTheWaitNamesTheUsersOnly(t *testing.T) {
+	o := trOpts{legacyEnds: trNear, pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	trPrevServer(t, p)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	st := serverRenewalState{RestartPending: true, PreviousSerial: "2F", NewSerial: "5555"}
+	trRecordState(st)(t, trRenewalPath(e))
+	var record string
+	r := trStart(t, e, trStartOpts{whole: true, replace: map[string]string{"transition_retry=5": "transition_retry=1"}, hold: time.Second, onLine: func(r *gateRun) {
+		index := filepath.Join(e, "pki", "index.txt")
+		trWriteFile(t, index, []byte(strings.Replace(string(rtRead(t, index)), trIndexLine(p.pre[1], "V"), trIndexLine(p.pre[1], "R"), 1)))
+		st.RestartPending = false
+		trRecordState(st)(t, trRenewalPath(e))
+		record = trWaitRecord(e, trWayUsers(1))
+	}})
+	if want := trEndsLine(p, trWayFact(2)); len(r.errors()) == 0 || r.errors()[0].text != want {
+		t.Errorf("lines %v\nwant first\n  %q", r.errors(), want)
+	}
+	if want := "transition " + trEndsLine(p, trWayUsers(1)) + "\n"; record != want {
+		t.Errorf("after Confirm the record start-wait is\n  %q\nwant\n  %q", record, want)
+	}
+	if r.reached() {
+		t.Error("the start went on (REACHED) while the user's certificate was valid")
+	}
+}
+
+// The count could not be made (a valid line whose certificate is not in certs_by_serial/): nothing is known to be counted, so a pending record gives
+// the possibility and never the fact; without a record the line is the users' way out.
+func TestTransition_WithoutACountThePreviousServerCertificateIsAPossibility(t *testing.T) {
+	pending := trRecordState(serverRenewalState{RestartPending: true, PreviousSerial: "2F", NewSerial: "5555"})
+	for _, c := range []trRecordCase{
+		{"pending", pending, trWayMaybe(trWhichNotCounted, trWhyNotCounted)},
+		{"missing", func(t *testing.T, path string) {}, "Close the transition first: renew in the panel (Users, Renew) each " + trWhichNotCounted + " and let its grace end, or revoke it; o" + trWayEnd},
+		{"does not parse", trRecordText("{"), trWayMaybe(trWhichNotCounted, trWhyRecord)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := trOpts{legacyEnds: trNear, pre: []time.Duration{300 * 24 * time.Hour}, post: []time.Duration{700 * 24 * time.Hour}}
+			p := trMake(t, o)
+			trPrevServer(t, p) // before the line that cannot be counted, in index.txt: the count has seen it when it stops
+			e := t.TempDir()
+			trWrite(t, e, p, o)
+			c.put(t, trRenewalPath(e))
+			if err := os.Remove(filepath.Join(e, "pki", "certs_by_serial", trSerial(p.post[0])+".pem")); err != nil {
+				t.Fatal(err)
+			}
+			r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+			want := trEndsLine(p, c.way)
+			errs := r.errors()
+			if r.reached() || len(errs) != 2 || !strings.HasPrefix(errs[0].text, "WARNING: the certificates issued before the root could not be counted (") || errs[1].text != want {
+				t.Fatalf("reached=%v, lines %v\nwant the WARNING of the count, then\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+			}
+		})
+	}
+}
+
+// A reader that fails (no python3, or one that ends with an error) is a record that cannot be read: the possibility, and the same wait.
+func TestTransition_AReaderOfTheRecordThatFailsIsAPossibility(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\necho none\nexit 127\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	o := trOpts{legacyEnds: trNear, pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	trPrevServer(t, p)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trRecordState(serverRenewalState{RestartPending: true, PreviousSerial: "2F", NewSerial: "5555"})(t, trRenewalPath(e))
+	r := trStart(t, e, trStartOpts{hold: 2 * time.Second})
+	want := trEndsLine(p, trWayMaybe(trWhich(2), trWhyRecord))
+	if errs := r.errors(); r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+}
+
+// A slave prints its own line whatever record lies in its pki/: Confirm is on the master.
+func TestTransition_TheRecordOfTheServerRenewalDoesNotChangeTheLineOfASlave(t *testing.T) {
+	o := trOpts{legacyEnds: trNear, pre: []time.Duration{300 * 24 * time.Hour}}
+	p := trMake(t, o)
+	trPrevServer(t, p)
+	e := t.TempDir()
+	trWrite(t, e, p, o)
+	trSlaveFiles(t, e, trCat(p.root.pem(), p.legacy.pem()), p)
+	trRecordState(serverRenewalState{RestartPending: true, PreviousSerial: "2F", NewSerial: "5555"})(t, trRenewalPath(e))
+	r := trStart(t, e, trStartOpts{role: "slave", hold: 2 * time.Second})
+	want := trEndsLine(p, "Close the transition on the master first: renew there, in the panel (Users, Renew), each certificate issued before the root that is still valid and let its grace end, or revoke it; the master's next start then closes the transition, and this slave goes on by itself once the sync has brought the new CA file (docs/ROOT-CA.md).")
+	if errs := r.errors(); r.reached() || len(errs) != 1 || errs[0].text != want {
+		t.Fatalf("reached=%v, lines %v\nwant\n  %q\nstderr:\n%s", r.reached(), errs, want, r.stderrText())
+	}
+}
+
+// The real files: a v0.5.1 install made by easy-rsa whose old CA certificate ends in 10 days, upgraded by the installer, which renews the server
+// certificate and writes the record itself. The start waits and says that one of the two is the server's. olduser is revoked: one is left, and the
+// record start-wait says whose. Then the panel's own Confirm (serverConfirmRenew) while the start waits: the start closes the transition by itself
+// and goes on. No OpenVPN runs here: this is the start script and the panel's routine over one pki/, not the two containers (P25). A host without
+// easy-rsa skips this row.
+func TestTransition_ARealInstallWaitsNamesTheServersCertificateAndGoesOnAfterConfirm(t *testing.T) {
+	e := rootV051(t)
+	pki := filepath.Join(e, "pki")
+	// the same key, name, serial and key identifier; the end date alone is another
+	out, err := rootRun(t, e, nil, "", "bash", "-ec", `serial=$(openssl x509 -noout -serial -in pki/ca.crt | cut -d= -f2)
+printf 'basicConstraints=CA:TRUE\nsubjectKeyIdentifier=hash\nkeyUsage=cRLSign,keyCertSign\n' >ext
+openssl x509 -x509toreq -copy_extensions none -in pki/ca.crt -signkey pki/private/ca.key -out req
+openssl x509 -req -in req -signkey pki/private/ca.key -set_serial "0x$serial" -days 10 -extfile ext -out pki/ca.crt
+rm ext req`)
+	if err != nil {
+		t.Fatalf("the old CA certificate with 10 days left: %v\n%s", err, out)
+	}
+	rootInstallOK(t, e, rootSharedBundle(t))
+	setFlag(t, easyrsaDirPath, e)
+	setFlag(t, easyrsaBinPath, "easyrsa")
+	setFlag(t, indexTxtPath, filepath.Join(pki, "index.txt"))
+	setFlag(t, storageBackend, "filesystem")
+	st, err := loadServerRenewal()
+	if err != nil || !st.RestartPending || st.PreviousSerial == "" {
+		t.Fatalf("the installer left no pending server renewal: %+v %v", st, err)
+	}
+	oAdmin := &OvpnAdmin{createUserMutex: &sync.Mutex{}}
+	var early bool
+	r := trStart(t, e, trStartOpts{whole: true, replace: map[string]string{"transition_retry=5": "transition_retry=1"}, hold: 60 * time.Second, limit: 120 * time.Second, onLine: func(r *gateRun) {
+		if out, err := rootRun(t, e, []string{"EASYRSA_BATCH=1"}, "", "easyrsa", "revoke", "olduser"); err != nil {
+			t.Errorf("easyrsa revoke olduser: %v\n%s", err, out)
+		}
+		if s := trWaitRecord(e, trWayFact(1)); !strings.Contains(s, trWayFact(1)) {
+			t.Errorf("with olduser revoked the record start-wait is %q\nwant it to say\n  %q", s, trWayFact(1))
+		}
+		early = r.reached()
+		if _, err := oAdmin.serverConfirmRenew(); err != nil {
+			t.Errorf("Confirm beside the waiting start: %v", err)
+		}
+	}})
+	if errs := r.errors(); len(errs) == 0 || !strings.HasSuffix(errs[0].text, trWayFact(2)) {
+		t.Errorf("lines %v\nwant the refusal to end with\n  %q\nstderr:\n%s", errs, trWayFact(2), r.stderrText())
+	}
+	if early {
+		t.Error("the start went on (REACHED) before Confirm")
+	}
+	if l := trCloseLines(r); len(l) != 1 || !r.exited || r.code != 0 || !r.reached() {
+		t.Fatalf("after Confirm the start did not close and go on: close lines %q exited=%v code=%d reached=%v; stderr:\n%s", l, r.exited, r.code, r.reached(), r.stderrText())
+	}
+}
+
+// The two texts of scripts/upgrade.sh that say to confirm once a client has been seen to connect carry the exception of SPEC.md 11.1 step 10: --help,
+// and the end of an install of the root.
+func TestTransition_UpgradeShSaysTheExceptionOfConfirmWhereItSaysConfirm(t *testing.T) {
+	needBash(t)
+	help, err := exec.Command("bash", "scripts/upgrade.sh", "--help").CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, end, stderr, _ := newRootRig(t).run(rootEnv(), append([]string{"--yes"}, rootInstallArgs...)...)
+	if rc != 0 {
+		t.Fatalf("the install of the root: rc %d\n%s", rc, stderr)
+	}
+	const exception = "while a start waits on the end date of the old CA certificate (pki/legacy-ca.crt), no client can connect, and the wait cannot end before this Confirm. There, confirm the server certificate in the panel of the master (Server certificate, Confirm) while the start waits."
+	for name, text := range map[string]string{"--help": string(help), "the end of an install": end} {
+		flat := strings.Join(strings.Fields(text), " ")
+		sight := strings.Index(flat, "in the panel once you have seen a client connect")
+		if at := strings.Index(flat, exception); sight < 0 || at < sight {
+			t.Errorf("%s: the sentence \"once you have seen a client connect\" is at %d, the exception at %d (want it after the sentence):\n%s", name, sight, at, text)
+		}
+		if a, b := strings.Count(flat, "once you have seen a client connect"), strings.Count(flat, exception); a != b {
+			t.Errorf("%s: %d sentences and %d exceptions", name, a, b)
+		}
 	}
 }
 

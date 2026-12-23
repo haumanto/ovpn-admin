@@ -149,6 +149,9 @@ v0.6.0, the offline root (UPGRADING.md, v0.5.0 to v0.6.0; docs/ROOT-CA.md). Two 
   start refuses, and the VPN does not serve, when the old CA certificate (pki/legacy-ca.crt) ends in less than 30 days:
   renew or revoke the users from before the root well before that date. The renewal of the server certificate that
   the installer made is closed by step 10 of the note: Confirm it in the panel once you have seen a client connect.
+  One exception: while a start waits on the end date of the old CA certificate (pki/legacy-ca.crt), no client can
+  connect, and the wait cannot end before this Confirm. There, confirm the server certificate in the panel of the
+  master (Server certificate, Confirm) while the start waits.
 
 Environment:
   ALPINE_VERSION          optional; the Alpine base of the openvpn image, passed to the build as
@@ -1328,6 +1331,9 @@ main() {
     log "Upgrade to ${TARGET_VERSION} finished: the root is installed and the stack runs on the new images. Backup kept at: $BACKUP_FILE"
     log "Next (UPGRADING.md, v0.5.0 to v0.6.0): step 10, Confirm the server certificate in the panel once you have seen a client"
     log "connect (the installer renewed it); step 11, upgrade every slave the same day, after this master."
+    log "One exception to step 10: while a start waits on the end date of the old CA certificate (pki/legacy-ca.crt), no client can"
+    log "connect, and the wait cannot end before this Confirm. There, confirm the server certificate in the panel of the master"
+    log "(Server certificate, Confirm) while the start waits."
     if [[ $ADDR_CONFLICTS -gt 0 ]]; then
       log "Reminder (D4): ${ADDR_CONFLICTS} fixed address(es) inside the automatic range were named above. No address was changed; each user keeps it."
     elif [[ $ADDR_CONFLICTS -lt 0 ]]; then
