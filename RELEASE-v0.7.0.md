@@ -100,7 +100,7 @@ The limits of v0.6.0 stand, apart from point 5 of its list "Before a tag" (the o
 
 ## Checked before the tag
 
-- **The documents, read against the tree by QA** (cards `t_6ac70fa5` and `t_8778053f`; `QA-CARD7-REPORT.md`, `QA-CARD9-REPORT.md`): a pass with findings, then a pass on the commit that fixed them. The last commit, which made this text final, came after these reads. It changes labels only: the title, the status, the line on the images and this list here, two lines of UPGRADING.md and one of README.md.
+- **The documents, read against the tree by QA** (cards `t_6ac70fa5` and `t_8778053f`; `QA-CARD7-REPORT.md`, `QA-CARD9-REPORT.md`): a pass with findings, then a pass on the commit that fixed them. The label commits, which made the text final, came after these two reads. They change documents only: in this note the title, the status, the line on the images and this list; in UPGRADING.md the table of contents and the status of the v0.7.0 section; the status of `docs/ROOT-CA.md`; and the latest release in README.md. They change no product file, and the product files in the tag are those of `ea8c8f8`.
 - **The images, run by QA** at `ea8c8f8` (card `t_4bdbbc8d`; `QA-CARD4-REPORT.md`): a pass with findings. The results are under "What ran".
 - **The security reads** (`AUDIT-v0.7.0-DIFF.md`, `AUDIT-v0.7.0-REREAD.md`, `AUDIT-v0.7.0-REREAD2.md`, `AUDIT-v0.7.0-REREAD3.md`): the first three held the sign-off. The fourth gave it, with findings, at `ea8c8f8`, for the part it read again: the wait of a slave's start. The limits that stay are under "Limits" (`[A L1]` to `[A L4]`, `[A F1]`).
 

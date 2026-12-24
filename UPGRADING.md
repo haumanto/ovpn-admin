@@ -644,7 +644,7 @@ Run the last line only after the management probe of H10 answers. Then run H10. 
 
 ## v0.6.x → v0.7.0: the start reads the transition from the CA file
 
-**Status: final text for v0.7.0, tagged as `v0.7.0`.** The commands below that name `v0.7.0` use that tag. `RELEASE-v0.7.0.md` has the full list of changes and limits.
+**Status: final text for v0.7.0, tagged as `v0.7.0`.** The `git checkout` of step 1 uses that tag. The `--target-version` value of step 2 is only a label: the script prints it and puts it in the backup's file name, and never checks it out. `RELEASE-v0.7.0.md` has the full list of changes and limits.
 
 **What changes for you.** Only the start of the `openvpn` container changes. There is no ceremony, no new file for any user, and no change to your compose files, your `openvpn.conf` or your data. The upgrade recreates the containers, so each connected tunnel drops once.
 
