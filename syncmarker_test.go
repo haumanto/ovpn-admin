@@ -16,8 +16,8 @@ import (
 )
 
 func TestVersionIsTheReleaseTheMarkerSends(t *testing.T) {
-	if version != "0.5.0" {
-		t.Errorf("version = %q, want 0.5.0: the marker a slave sends is this constant", version)
+	if version != "0.7.2" {
+		t.Errorf("version = %q, want 0.7.2: the marker a slave sends is this constant", version)
 	}
 	h := syncRequestHeader("tok")
 	if h.Get("X-OVPN-Token") != "tok" || h.Get("X-OVPN-Release") != version {
