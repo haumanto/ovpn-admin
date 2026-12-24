@@ -66,13 +66,13 @@ The UI is compiled at build time and embedded in the binary. There is no Node.js
 | Component | Version | Where it comes from | How to bump |
 |---|---|---|---|
 | Vue | 3.5.44 | npm package `vue` (runtime dependency) | `cd frontend && npm install vue@<version>` (updates `package.json` and `package-lock.json`) |
-| axios | 1.20.0 | npm package `axios` (runtime dependency) | `cd frontend && npm install axios@<version>` |
+| axios | 1.23.0 | npm package `axios` (runtime dependency) | `cd frontend && npm install axios@<version>` |
 | bootstrap | 5.3.8 | npm package `bootstrap` (runtime dependency) | `cd frontend && npm install bootstrap@<version>` |
 | vue-good-table-next | 0.2.2 | npm package (runtime dependency) | `cd frontend && npm install vue-good-table-next@<version>` |
 | @kyvg/vue3-notification | 3.4.2 | npm package (runtime dependency) | `cd frontend && npm install @kyvg/vue3-notification@<version>` |
 | normalize.css | 8.0.1 | npm package (runtime dependency) | `cd frontend && npm install normalize.css@<version>` |
 | Build toolchain (webpack 5.111.1, babel, loaders) | see `frontend/package.json` | npm devDependencies, not shipped in the image | `cd frontend && npm update` (or Dependabot) |
-| npm packages at build time | 470 in `package-lock.json` (62 production, 408 dev) | `npm ci` in the build stage | `cd frontend && npm update`, commit `package-lock.json` |
+| npm packages at build time | 469 in `package-lock.json` (61 production, 408 dev) | `npm ci` in the build stage | `cd frontend && npm update`, commit `package-lock.json` |
 
 ## Image `openvpn` (`Dockerfile.openvpn`)
 
