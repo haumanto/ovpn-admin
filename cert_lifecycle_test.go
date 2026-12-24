@@ -926,7 +926,7 @@ func pkiState(t *testing.T, dir string) map[string]string {
 		switch {
 		case rel == ".":
 			return nil
-		case strings.HasPrefix(rel, "crl.pem"), strings.HasPrefix(rel, "crl.der"), strings.HasPrefix(rel, "index.txt.attr"), strings.HasPrefix(rel, "index.txt.old"),
+		case strings.HasPrefix(rel, "crl.pem"), strings.HasPrefix(rel, "crl-bundle.pem"), strings.HasPrefix(rel, "crl.der"), strings.HasPrefix(rel, "index.txt.attr"), strings.HasPrefix(rel, "index.txt.old"),
 			strings.HasPrefix(rel, "serial"), strings.HasPrefix(rel, "safessl"), strings.HasPrefix(rel, "extensions"),
 			strings.HasPrefix(rel, "openssl"), strings.HasPrefix(rel, "inline"), strings.HasPrefix(rel, "tmp"),
 			strings.HasPrefix(rel, "cert-notify-state"), strings.HasPrefix(rel, "ecparams"), strings.HasPrefix(rel, "x509-types"):
