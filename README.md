@@ -2,7 +2,7 @@
 
 A web panel and API to manage OpenVPN users and certificates, shipped with an OpenVPN container that bans abusive sources. Go backend, Vue frontend, Docker Compose deployment.
 
-**Status:** v0.4.2 (current release, [release notes](RELEASE-v0.4.2.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
+**Status:** v0.7.2 (current release, [release notes](RELEASE-v0.7.2.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
 
 ## What it does
 
