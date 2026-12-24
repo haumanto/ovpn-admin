@@ -57,7 +57,7 @@ The Go suite has red tests. QA ran it on this code and on v0.7.1, 1,353 top-leve
 | Run on this release's Go code | Pass | Fail | Skip |
 |---|---|---|---|
 | QA's image | 1,283 | 25 | 45 |
-| Platform's image, with easy-rsa | 1,351 | 2 | 8 |
+| Platform's image, with easy-rsa | 1,343 | 2 | 8 |
 
 Of QA's 25 failures, 23 belong to QA's own image. The other two are the same two that fail in Platform's run, and they fail on v0.7.1 there too. They are named below.
 
