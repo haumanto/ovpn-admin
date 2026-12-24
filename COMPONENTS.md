@@ -72,7 +72,7 @@ The UI is compiled at build time and embedded in the binary. There is no Node.js
 | @kyvg/vue3-notification | 3.4.2 | npm package (runtime dependency) | `cd frontend && npm install @kyvg/vue3-notification@<version>` |
 | normalize.css | 8.0.1 | npm package (runtime dependency) | `cd frontend && npm install normalize.css@<version>` |
 | Build toolchain (webpack 5.111.1, babel, loaders) | see `frontend/package.json` | npm devDependencies, not shipped in the image | `cd frontend && npm update` (or Dependabot) |
-| npm packages at build time | 469 in `package-lock.json` (61 production, 408 dev) | `npm ci` in the build stage | `cd frontend && npm update`, commit `package-lock.json` |
+| npm packages at build time | 468 in `package-lock.json` (61 production, 407 dev) | `npm ci` in the build stage | `cd frontend && npm update`, commit `package-lock.json` |
 
 ## Image `openvpn` (`Dockerfile.openvpn`)
 
