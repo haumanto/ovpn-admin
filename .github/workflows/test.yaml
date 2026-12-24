@@ -9,12 +9,17 @@ name: Test (Go suite)
 # containers); a "container:" job has root but no docker CLI and no socket, so it goes green only by SKIPPING the whole upgrade
 # guard suite. The hosted runner has passwordless sudo and its own daemon, so only the one step that needs root uses sudo.
 #
-# Runner facts the suite depends on (ubuntu-24.04 ships all of them; nothing is installed by this job):
+# Runner facts the suite depends on (ubuntu-24.04 ships all of them; the only thing this job installs is easy-rsa, below):
 #   - Docker client and daemon: the upgrade guard tests create real, inert containers (alpine:3, pulled from Docker Hub)
 #     and delete them again. They SKIP without a docker CLI and FAIL with a CLI and no daemon.
 #   - bash, python3, sqlite3, openssl, flock, setsid, setpriv, passwordless sudo.
-# What the runner does NOT have: easy-rsa. Tests that need easy-rsa skip on their own. Nothing is disabled, filtered or skipped
-# by this file. Read the SKIP lines of "go test -v" to see what did not run: a green job does not mean every test ran.
+# What the runner does NOT have is easy-rsa, so a step installs it: the release that Dockerfile.ovpn-admin pins, version and sha256
+# read from that file. NOT Ubuntu's package: 24.04 has easy-rsa 3.1.7, under the 3.2.5 floor of the panel image, and the renewal
+# and root rows FAIL with it. Without any easy-rsa those rows skip on their own and the job is green without having run them.
+# Nothing is disabled, filtered or skipped by this file. What still skips: opt-in rows that need an environment variable
+# (OVPN_SECCOMP_CHECK, OVPN_REAL_ACL_ROOT, OVPN_AUDIT_REAL_DIR), rows about unreadable files, which root can always read, and
+# TestFakeEasyrsa, which is a helper process of other tests and not a test.
+# Read the SKIP lines in the log ("go test -v") to see what did not run: a green job does not mean every test ran.
 
 on:
   push:
@@ -34,9 +39,10 @@ concurrency:
 jobs:
   go-test:
     runs-on: ubuntu-24.04
-    # Measured on a 6 core host, cold caches, ubuntu 24.04 stand-in: 1138 s of tests plus about 130 s of module download and
-    # compile. The go test timeout below is 25 minutes, the job gets 30. A 4 core runner can be slower: watch the first runs.
-    timeout-minutes: 30
+    # Measured on this runner without easy-rsa, the four runs of 2026-12-24: 1270 to 1434 s of tests. The rows that need easy-rsa
+    # add about 127 s (146 s with it, 19 s without, on a 6 core host): 1434 + 127 = 1561 s, over the 1500 s this file had. The
+    # go test timeout below is 2700 s (45 minutes); the job gets 55, for the setup, a cold module download and the compile.
+    timeout-minutes: 55
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -66,6 +72,24 @@ jobs:
           restore-keys: |
             go-${{ runner.os }}-
 
+      # The same files in the same places as in the panel image (/usr/share/easy-rsa, easyrsa on PATH). The version and the sha256
+      # are set in Dockerfile.ovpn-admin and nowhere else; a wrong checksum, a missing file or another version fails the job here.
+      - name: Install easy-rsa (the release Dockerfile.ovpn-admin pins)
+        run: |
+          version=$(sed -n 's/^ARG EASYRSA_VERSION=//p' Dockerfile.ovpn-admin)
+          sha256=$(sed -n 's/^ARG EASYRSA_SHA256=//p' Dockerfile.ovpn-admin)
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o easyrsa.tgz "https://github.com/OpenVPN/easy-rsa/releases/download/v${version}/EasyRSA-${version}.tgz"
+          echo "${sha256}  easyrsa.tgz" | sha256sum -c -
+          tar -xzf easyrsa.tgz
+          cd "EasyRSA-${version}"
+          sudo mkdir -p /usr/share/easy-rsa
+          sudo cp -R easyrsa openssl-easyrsa.cnf vars.example x509-types /usr/share/easy-rsa/
+          sudo chmod 0755 /usr/share/easy-rsa/easyrsa
+          sudo ln -s /usr/share/easy-rsa/easyrsa /usr/local/bin/easyrsa
+          test -f /usr/share/easy-rsa/x509-types/server
+          easyrsa --version | grep -E "^Version:[[:space:]]+${version}\$"
+
       # Two upgrade guard rows run upgrade.sh as root WITHOUT the capabilities that let root ignore file modes (setpriv, to prove
       # "stat said: Permission denied"). Such a root is "other" to a directory owned by the runner user, and the runner user's home
       # may be mode 750, so the script under the checkout cannot be opened ("bash: .../scripts/upgrade.sh: Permission denied")
@@ -81,7 +105,7 @@ jobs:
         env:
           GOMODCACHE: ${{ steps.gocache.outputs.modcache }}
           GOCACHE: ${{ steps.gocache.outputs.buildcache }}
-        run: sudo env "PATH=$PATH" HOME=/root "GOMODCACHE=$GOMODCACHE" "GOCACHE=$GOCACHE" go test -count=1 -timeout 1500s ./
+        run: sudo env "PATH=$PATH" HOME=/root "GOMODCACHE=$GOMODCACHE" "GOCACHE=$GOCACHE" go test -count=1 -timeout 2700s -v ./
 
       # The test step wrote into the cache directories as root; give them back to the runner user so the cache step's save
       # (which runs as that user, after the job) owns and can read every file. Runs even when the tests failed.
