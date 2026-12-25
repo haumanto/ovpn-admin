@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -386,10 +387,21 @@ func startBanWatcher(t *testing.T, r *banRig, extraEnv ...string) func(banContro
 	}
 	cmd := exec.Command("python3", watcher, ctl)
 	cmd.Env = append(append(append([]string{}, r.env...), "OVPN_BAN_TOOL="+r.script, "OVPN_BAN_CONTROL_POLL=0.05", "OVPN_BAN_SWEEP_SECONDS=1"), extraEnv...)
+	// The watcher runs the ban tool as a child, and a row can end in the middle of a sweep. Killing the watcher alone leaves that child
+	// writing into the rig while the temp dir is removed, so the watcher leads a process group and the cleanup kills the whole group. Wait
+	// covers the watcher only: the others are gone when the group is (bounded, a zombie nobody reaps keeps the group but writes nothing).
+	// This runs before the temp dir is removed: cleanups run last in, first out, and newBanRig made the dir.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		for end := time.Now().Add(2 * time.Second); syscall.Kill(-cmd.Process.Pid, 0) == nil && time.Now().Before(end); {
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 	return func(req banControlRequest) banControlResult {
 		t.Helper()
 		res, err := submitBanControlRequest(context.Background(), ctl, req, 20*time.Second)
