@@ -21,7 +21,7 @@ func (oUser *OpenvpnUser) InitDb() {
 	fmt.Println("Database initialized")
 }
 
-// LOCAL PATCH (ovpn-admin), first of two local modifications to the upstream Go source, see third_party/openvpn-user/README.md.
+// LOCAL PATCH (ovpn-admin), first of eight local modifications to the upstream Go source, see third_party/openvpn-user/README.md.
 // bcrypt only hashes the first 72 bytes and golang.org/x/crypto/bcrypt returns an error for a longer password; upstream
 // ignores that error (hash, _ :=), so create and change-password reported success while storing an empty hash.
 // The guard below refuses a password over 72 bytes with a non-zero exit before anything is written.
