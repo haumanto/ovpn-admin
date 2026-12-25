@@ -731,7 +731,9 @@ func TestRoot_RevocationThroughBothAuthorities(t *testing.T) {
 		t.Errorf("the second CRL of the published bundle is not the root's CRL (D8)")
 	}
 	chain, crl := filepath.Join(pki, "ca-chain.crt"), filepath.Join(pki, "crl-bundle.pem")
-	revoked := func(u string) string { return filepath.Join(pki, "revoked", "certs_by_serial", rootSerialFileOf(t, pki, u)+".crt") }
+	revoked := func(u string) string {
+		return filepath.Join(pki, "revoked", "certs_by_serial", rootSerialFileOf(t, pki, u)+".crt")
+	}
 	rootWantVerify(t, "the client from before the root, revoked by the issuing CA", revoked("olduser"), "certificate revoked", "-crl_check_all", "-CAfile", chain, "-CRLfile", crl)
 	rootWantVerify(t, "the client after the root, revoked by the issuing CA", revoked("newuser"), "certificate revoked", "-crl_check_all", "-CAfile", chain, "-CRLfile", crl)
 	rootWantVerify(t, "the server certificate, not revoked", filepath.Join(pki, "issued", "server.crt"), ": OK", "-crl_check_all", "-CAfile", chain, "-CRLfile", crl)
