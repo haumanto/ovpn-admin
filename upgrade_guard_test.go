@@ -51,6 +51,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // the wrapper in front of the real docker: it records the whole argv, then execs the real binary. Nothing is answered by the wrapper.
@@ -92,6 +93,9 @@ exit 99
 `
 
 const guardOwnerLabel = "guardsh.owner"
+
+// how long checkDockerOrder waits for "docker ps" to show the state the row created
+const dockerSettle = 10 * time.Second
 
 // a container of a row, in the order the row creates it. docker lists the NEWEST first, so the last one created is the first line of a read.
 type guardContainer struct {
@@ -320,6 +324,11 @@ func (l *guardLab) listServices(all bool) []string {
 
 // the premise of every row, measured and not assumed: real docker lists the newest container first. If this docker does not, the row would
 // not be testing the order it claims to, so the row stops here.
+//
+// Both reads are repeated for at most dockerSettle: "docker stop" can return before the daemon has committed the stop to the view that
+// "docker ps" reads (docker 28.0 does not wait for it), so a container that was just stopped may still be listed as running. The wait is on
+// "docker ps" and not on "docker inspect", because inspect reads the live state and says "stopped" while ps does not yet. What is expected
+// does not change: a list that is still wrong at the deadline fails the row.
 func (l *guardLab) checkDockerOrder() {
 	l.t.Helper()
 	var all, running []string
@@ -333,10 +342,20 @@ func (l *guardLab) checkDockerOrder() {
 			running = append(running, m.service)
 		}
 	}
-	if got := l.listServices(true); !reflect.DeepEqual(got, all) {
+	deadline := time.Now().Add(dockerSettle)
+	settled := func(all bool, want []string) []string {
+		l.t.Helper()
+		got := l.listServices(all)
+		for !reflect.DeepEqual(got, want) && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+			got = l.listServices(all)
+		}
+		return got
+	}
+	if got := settled(true, all); !reflect.DeepEqual(got, all) {
 		l.t.Fatalf("docker ps -a does not list the project newest first: want %v, got %v", all, got)
 	}
-	if got := l.listServices(false); !reflect.DeepEqual(got, running) {
+	if got := settled(false, running); !reflect.DeepEqual(got, running) {
 		l.t.Fatalf("docker ps does not list the running containers of the project newest first: want %v, got %v", running, got)
 	}
 }
