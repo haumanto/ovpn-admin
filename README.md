@@ -32,7 +32,7 @@ A web panel and API to manage OpenVPN users and certificates, shipped with an Op
 
 ## Quick start
 
-You need Docker with Compose v2 (`docker compose`). The example network has IPv6 enabled, so the Docker host must support it (no IPv6: that is a separate setup, see [No IPv6 on the Docker host](#no-ipv6-on-the-docker-host) under Other setups).
+You need Docker with the Docker Compose plugin (`docker compose`) v2.22.0 or newer; the standalone `docker-compose` (V1) is not supported. The example network has IPv6 enabled, so the Docker host must support it (no IPv6: that is a separate setup, see [No IPv6 on the Docker host](#no-ipv6-on-the-docker-host) under Other setups).
 
 ```bash
 git clone https://github.com/haumanto/ovpn-admin.git
