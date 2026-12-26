@@ -1256,6 +1256,9 @@ func TestRenewFailuresLeaveTheOldCertificateLive(t *testing.T) {
 			if crlLists(t, oldSerial) {
 				t.Error("the CRL lists the old certificate")
 			}
+			if bundleLists(t, filepath.Join(dir, "pki"), oldSerial) {
+				t.Error("pki/crl-bundle.pem, the file OpenVPN reads, lists the old certificate after the failed renewal")
+			}
 			assertPKIState(t, before, pkiState(t, dir))
 			if got := identities(oAdmin); strings.Join(got, ",") != "alice" {
 				t.Errorf("users %v", got)
@@ -1266,6 +1269,10 @@ func TestRenewFailuresLeaveTheOldCertificateLive(t *testing.T) {
 			}
 			if rec := renew(oAdmin, "alice", tc.grace); rec.Code != http.StatusOK {
 				t.Errorf("the retry: %d %s", rec.Code, rec.Body.String())
+			}
+			// no grace: OpenVPN refuses the old certificate now; with a grace it still admits it
+			if listed, want := bundleLists(t, filepath.Join(dir, "pki"), oldSerial), tc.grace == "0"; listed != want {
+				t.Errorf("after the retry with grace_hours=%s: the old certificate in pki/crl-bundle.pem, the file OpenVPN reads: %v, want %v", tc.grace, listed, want)
 			}
 		})
 	}
@@ -1600,6 +1607,9 @@ func TestServerConfirmFailureKeepsThePreviousCertificateAndCanBeRepeated(t *test
 	if f := flagOfSerial(t, oldSerial); f != "V" || crlLists(t, oldSerial) {
 		t.Errorf("the previous certificate is %s, in CRL %v; want valid", f, crlLists(t, oldSerial))
 	}
+	if bundleLists(t, filepath.Join(dir, "pki"), oldSerial) {
+		t.Error("pki/crl-bundle.pem, the file OpenVPN reads, lists the previous certificate after the failed confirm")
+	}
 	assertPKIState(t, before, pkiState(t, dir))
 	if st, _ := loadServerRenewal(); !st.RestartPending {
 		t.Error("restartPending was cleared by a failed confirm")
@@ -1609,6 +1619,9 @@ func TestServerConfirmFailureKeepsThePreviousCertificateAndCanBeRepeated(t *test
 	}
 	if f := flagOfSerial(t, oldSerial); f != "R" || !crlLists(t, oldSerial) {
 		t.Errorf("after the repeat: %s, in CRL %v", f, crlLists(t, oldSerial))
+	}
+	if !bundleLists(t, filepath.Join(dir, "pki"), oldSerial) {
+		t.Error("pki/crl-bundle.pem, the file OpenVPN reads, does not list the previous certificate after the repeat")
 	}
 }
 
