@@ -736,7 +736,7 @@ docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recre
 
 **Upgrade the master.**
 
-1. Note your version (`git describe --tags --always`), then `git fetch --tags && git checkout v0.7.4` (once that tag exists).
+1. Note your version (`git describe --tags --always`), then `git fetch --tags && git checkout v0.7.4`. [RELEASE-v0.7.4.md](RELEASE-v0.7.4.md) has the full list of changes and limits.
 2. **A master that runs the sync proxy:** name both files, in the order the stack was started with. First the dry run, then the real run:
 
    ```bash

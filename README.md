@@ -2,7 +2,7 @@
 
 A web panel and API to manage OpenVPN users and certificates, shipped with an OpenVPN container that bans abusive sources. Go backend, Vue frontend, Docker Compose deployment.
 
-**Status:** v0.7.3 (current release, [release notes](RELEASE-v0.7.3.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
+**Status:** v0.7.4 (current release, [release notes](RELEASE-v0.7.4.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
 
 ## What it does
 
@@ -268,7 +268,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
-- Latest release: [RELEASE-v0.7.3.md](RELEASE-v0.7.3.md).
+- Latest release: [RELEASE-v0.7.4.md](RELEASE-v0.7.4.md).
 
 ## Known limits
 
