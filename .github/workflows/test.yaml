@@ -106,6 +106,8 @@ jobs:
       # The six tests that hold the 7 rows root skips (a file or directory without permission bits stops every user but root). No
       # sudo here. BEFORE the root step: that step then reuses this build, and the caches do not hold root's files yet. A skipped
       # row exits 0 in go test, so the step looks for SKIP lines itself. The list is by name: add a new row that skips under root.
+      # A name that matches no test (renamed or removed) exits 0 too, so every name in the list must also have its own PASS line;
+      # the " (" after the name is where Go puts the time, so a longer name or a subtest does not count for it.
       # "shell: bash" is what turns pipefail on, so the exit code of go test is not lost behind tee.
       - name: Go test (not root, the unreadable-file rows that root cannot check)
         shell: bash
@@ -114,13 +116,32 @@ jobs:
           GOCACHE: ${{ steps.gocache.outputs.buildcache }}
         run: |
           log="$RUNNER_TEMP/go-test-nonroot.log"
+          tests=(
+            TestAuditT8_AFifoALinkAndADirectoryInPlaceOfTheRecordAreNotValidAndDoNotHoldTheReader
+            TestDeleteNeverRewritesAnIndexItCannotRead
+            TestArchiveFailsClosedWhenTheCaKeyCannotBeRead
+            TestAdminAuditStartupFailsOnAReadOnlyFile
+            TestCRLSetUnreadableFiles
+            TestBanScriptUserNameEdges
+          )
+          pattern="^($(IFS='|'; echo "${tests[*]}"))\$"
           rc=0
-          go test -count=1 -v -run '^(TestAuditT8_AFifoALinkAndADirectoryInPlaceOfTheRecordAreNotValidAndDoNotHoldTheReader|TestDeleteNeverRewritesAnIndexItCannotRead|TestArchiveFailsClosedWhenTheCaKeyCannotBeRead|TestAdminAuditStartupFailsOnAReadOnlyFile|TestCRLSetUnreadableFiles|TestBanScriptUserNameEdges)$' ./ 2>&1 | tee "$log" || rc=$?
+          go test -count=1 -v -run "$pattern" ./ 2>&1 | tee "$log" || rc=$?
           if grep -e '--- SKIP' "$log" > "$log.skips"; then
             sed 's/^ */::error::skipped, but it must run in this step: /' "$log.skips"
             exit 1
           fi
-          exit "$rc"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          missing=0
+          for name in "${tests[@]}"; do
+            if ! grep -qF -e "--- PASS: $name (" "$log"; then
+              echo "::error::no PASS line, but it must run in this step (renamed or removed?): $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       # Root, with the runner user's PATH (so go and openssl are found) and the runner user's Go cache directories (so the cache
       # restored above is the one used and the one saved afterwards). HOME is root's own.
