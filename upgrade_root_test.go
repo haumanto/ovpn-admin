@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -26,12 +27,14 @@ if [ "$1" = "ps" ]; then
   esac
   exit 0
 fi
-verb="$6"
+# the live mounts of the openvpn container (several compose files only): none, or a docker that cannot tell
+[ "$1" = "inspect" ] && { [ -z "$SHIM_INSPECT_FAIL" ] || { echo "Error: inspect stand-in failed" >&2; exit 1; }; exit 0; }
+` + shimSkipFiles + `
 case "$verb" in
   config)
-    case "$7" in
+    case "$2" in
       -q) exit 0 ;;
-      --services) printf 'openvpn\novpn-admin\n'; exit 0 ;;
+      --services) ` + shimServices + `; exit 0 ;;
     esac
     printf 'services:\n  openvpn:\n    image: x\n'; exit 0 ;;
   build) exit 0 ;;
@@ -358,5 +361,517 @@ func TestUpgradeSh_TheHelpSaysWhatTheRootUpgradeDoesForClientsAndWhenItIsFinishe
 		if strings.Contains(strings.ToLower(out), bad) {
 			t.Errorf("--help promises %q", bad)
 		}
+	}
+}
+
+// ---- v0.7.4: a master that runs the sync proxy, and a stack started from several compose files. The rig is the one above with a second compose
+// file: the shipped docker-compose.sync-proxy.yaml, read from this repository, with its two required variables in .env. What these rows pin is
+// the argv: which command, with which files, in which order. That a container really ends up in the new network namespace is not visible here.
+
+var proxyFiles = []string{"docker-compose.yaml", "docker-compose.sync-proxy.yaml"}
+
+// withFiles names every compose file, in order, in front of the other arguments
+func withFiles(files []string, args ...string) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, "--compose-file", f)
+	}
+	return append(out, args...)
+}
+
+// hasRoot: the master was given its root already (the path of every release); without it the root modes start from here
+func newProxyRig(t *testing.T, hasRoot bool) *upRig {
+	t.Helper()
+	r := newRootRig(t)
+	overlay, err := os.ReadFile("docker-compose.sync-proxy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.write("docker-compose.sync-proxy.yaml", string(overlay))
+	r.write(".env", "OVPN_SYNC_PROXY_CONF=/srv/proxy/ovpn-sync.conf\nOVPN_SYNC_TLS_DIR=/srv/proxy/tls\n")
+	if hasRoot {
+		r.write("easyrsa_master/pki/root-ca.crt", "ROOT")
+	}
+	return r
+}
+
+// write puts a file into the project dir
+func (r *upRig) write(name, content string) {
+	r.t.Helper()
+	p := filepath.Join(r.proj, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func proxyEnv(extra ...string) []string {
+	return rootEnv(append([]string{"SHIM_SERVICES=openvpn ovpn-admin sync-proxy", "SHIM_CONFIG_SERVICES=openvpn ovpn-admin sync-proxy"}, extra...)...)
+}
+
+// the words every compose call of a run starts with
+func composeWords(project string, files ...string) string {
+	return "docker compose -p " + project + " -f " + strings.Join(files, " -f ") + " "
+}
+
+// assertEveryComposeCallCarriesTheList: every recorded compose call except "compose version" has -p PROJECT and one -f per file, in order, and
+// nothing between them and the verb
+func assertEveryComposeCallCarriesTheList(t *testing.T, calls []string, project string, files ...string) {
+	t.Helper()
+	want, n := composeWords(project, files...), 0
+	for _, c := range calls {
+		if !isComposeCall(c) || c == "docker compose version" {
+			continue
+		}
+		n++
+		if !strings.HasPrefix(c, want) || strings.HasPrefix(c, want+"-f ") {
+			t.Errorf("a compose call does not carry %q: %q", strings.TrimSpace(want), c)
+		}
+	}
+	if n == 0 {
+		t.Errorf("no compose call was recorded: %v", calls)
+	}
+}
+
+// the same for every command line that the run printed (plan, dry run, rollback and resume text)
+func assertEveryPrintedCommandCarriesTheList(t *testing.T, text, project string, files ...string) {
+	t.Helper()
+	want := strings.TrimSpace(composeWords(project, files...))
+	got := regexp.MustCompile(`docker compose -p `+regexp.QuoteMeta(project)+`(?: -f \S+)*`).FindAllString(text, -1)
+	if len(got) == 0 {
+		t.Errorf("no compose command was printed:\n%s", text)
+	}
+	for _, g := range got {
+		if g != want {
+			t.Errorf("a printed command names %q, want %q", g, want)
+		}
+	}
+}
+
+// callsWith returns the recorded calls that contain the text
+func callsWith(calls []string, text string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.Contains(c, text) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Every mode, and in every mode every command: the list of files is in each call and in each printed line. "sites" are the verbs that the row
+// must have reached, so that a row that stops early does not pass for want of calls.
+func TestUpgradeSh_EveryComposeCallCarriesEveryFileInOrder(t *testing.T) {
+	bundle := append([]string{"--yes"}, rootInstallArgs...)
+	type row struct {
+		root    bool // the master has its root
+		noKey   bool // the tls-crypt-v2 server key has to be made: the init command runs
+		journal bool // an interrupted install
+		third   bool // a third compose file
+		env     []string
+		args    []string
+		fails   bool
+		sites   []string
+		printed []string
+	}
+	for name, rw := range map[string]row{
+		"main": {root: true, noKey: true, args: []string{"--yes", "--accept-client-reissue"},
+			sites: []string{"config -q", "config --services", "build --pull", "pull sync-proxy", "run --rm --no-deps --entrypoint", "up -d --no-deps openvpn", "exec -T openvpn", "up -d --no-deps --force-recreate ovpn-admin sync-proxy", "ps"}},
+		"main, three files": {root: true, third: true, args: []string{"--yes"}, sites: []string{"build --pull", "up -d --no-deps openvpn"}},
+		"main, dry run":     {root: true, args: []string{"--dry-run"}, sites: []string{"config --services"}, printed: []string{"exec -T openvpn"}},
+		"backup only":       {root: true, args: []string{"--yes", "--backup-only"}, sites: []string{"config --services"}},
+		"root request":      {args: []string{"--yes", "--root-request"}, sites: []string{"build --pull", "pull sync-proxy", "--root-request"}},
+		"root bundle": {args: bundle,
+			sites: []string{"--root-check", "stop ovpn-admin", "--root-install=", "up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy", "exec -T openvpn"}},
+		"root bundle, dry run": {args: append([]string{"--dry-run"}, rootInstallArgs...), sites: []string{"config --services"}, printed: []string{"--root-check", "stop ovpn-admin"}},
+		"start first": {journal: true, env: []string{"SHIM_VPN_DOWN=1"}, args: bundle,
+			sites: []string{"up -d --no-build --no-deps openvpn", "--root-check", "up -d --no-build --no-deps --force-recreate ovpn-admin sync-proxy"}},
+		"failed wait": {root: true, env: []string{"SHIM_EXEC_FAIL=1"}, args: []string{"--yes", "--mgmt-timeout", "2"}, fails: true,
+			sites: []string{"ps -a -q openvpn", "logs --no-color", "ps -a"}, printed: []string{" stop\n", "--force-recreate openvpn ovpn-admin sync-proxy"}},
+		"failed wait, root bundle": {env: []string{"SHIM_EXEC_FAIL=1"}, args: append([]string{"--mgmt-timeout", "2"}, bundle...), fails: true,
+			sites: []string{"logs --no-color"}, printed: []string{" logs openvpn)", " up -d openvpn\n", " up -d --no-deps --force-recreate ovpn-admin sync-proxy\n"}},
+		"failed install": {env: []string{"SHIM_INSTALL_RC=1"}, args: bundle, fails: true, sites: []string{"--root-install="},
+			printed: []string{" --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.6.0 --root-bundle "}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, files := newProxyRig(t, rw.root), proxyFiles
+			if rw.noKey {
+				if err := os.Remove(filepath.Join(r.easy, "pki", "tls-crypt-v2-server.key")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rw.journal {
+				r.write("easyrsa_master/root-install.journal", "ovpn-admin root-install journal 1\n")
+			}
+			if rw.third {
+				files = append(append([]string{}, files...), "docker-compose.extra.yaml")
+				r.write("docker-compose.extra.yaml", "services:\n  openvpn:\n    environment:\n      LOG: x\n")
+			}
+			rc, stdout, stderr, calls := r.run(proxyEnv(rw.env...), withFiles(files, rw.args...)...)
+			if (rc != 0) != rw.fails {
+				t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+			}
+			assertEveryComposeCallCarriesTheList(t, calls, "uptest", files...)
+			if name != "backup only" { // it prints no compose command
+				assertEveryPrintedCommandCarriesTheList(t, stdout+stderr, "uptest", files...)
+			}
+			for _, s := range rw.sites {
+				if len(callsWith(calls, composeWords("uptest", files...)+s)) == 0 && len(callsWith(calls, s)) == 0 {
+					t.Errorf("the row did not reach the command %q:\n%s", s, strings.Join(calls, "\n"))
+				}
+			}
+			for _, p := range rw.printed {
+				if !strings.Contains(stdout+stderr, p) {
+					t.Errorf("the run did not print %q:\n%s\n%s", p, stdout, stderr)
+				}
+			}
+		})
+	}
+}
+
+// Several files and no service sync-proxy: only the list of files is new, the commands are those of every release
+func TestUpgradeSh_WithoutAProxyTheStartCommandsAreUnchanged(t *testing.T) {
+	for name, second := range map[string]string{
+		"an overlay of another name": "docker-compose.extra.yaml",
+		// the name of the shipped proxy file proves nothing: this one defines no proxy
+		"an overlay that is called like the proxy file": "docker-compose.sync-proxy.yaml",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, files := newProxyRig(t, true), []string{"docker-compose.yaml", second}
+			r.write(second, "services:\n  openvpn:\n    environment:\n      LOG: x\n")
+			rc, stdout, stderr, calls := r.run(rootEnv(), withFiles(files, "--yes")...)
+			if rc != 0 {
+				t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+			}
+			ups := callsWith(calls, " up ")
+			want := []string{composeWords("uptest", files...) + "up -d --no-deps openvpn", composeWords("uptest", files...) + "up -d --no-deps ovpn-admin"}
+			if strings.Join(ups, "\n") != strings.Join(want, "\n") {
+				t.Errorf("the start commands are\n%s\nwant\n%s", strings.Join(ups, "\n"), strings.Join(want, "\n"))
+			}
+			noCall(t, calls, name, "--force-recreate", " pull")
+			if strings.Contains(stdout, "sync proxy:") || !strings.Contains(stdout, "compose files: docker-compose.yaml, "+second+" (merged in this order)\n") {
+				t.Errorf("the plan:\n%s", stdout)
+			}
+		})
+	}
+}
+
+// The panel and the proxy start after the management interface has answered. It does not answer here: after the fetch no command names the proxy
+// or starts the panel, and the rollback text brings all three back in one command, with both files.
+func TestUpgradeSh_TheProxyIsNotTouchedBeforeTheManagementInterfaceAnswers(t *testing.T) {
+	r := newProxyRig(t, true)
+	rc, stdout, stderr, calls := r.run(proxyEnv("SHIM_EXEC_FAIL=1"), withFiles(proxyFiles, "--yes", "--mgmt-timeout", "2")...)
+	if rc == 0 {
+		t.Fatalf("exit 0 although the management interface never answered\n%s", stdout)
+	}
+	fetched := callIndex(calls, "pull sync-proxy")
+	vpn := callIndex(calls, "up -d --no-deps openvpn")
+	if fetched < 0 || vpn < 0 || fetched > vpn {
+		t.Fatalf("fetch %d, start of openvpn %d:\n%s", fetched, vpn, strings.Join(calls, "\n"))
+	}
+	for _, c := range calls[fetched+1:] {
+		words := strings.TrimPrefix(c, composeWords("uptest", proxyFiles...))
+		if callHasWord(words, "sync-proxy") || (callHasWord(words, "up") && callHasWord(words, "ovpn-admin")) {
+			t.Errorf("a dependant was touched before the management interface answered: %q", c)
+		}
+	}
+	dc := composeWords("uptest", proxyFiles...)
+	for _, w := range []string{"  " + dc + "stop\n", "  " + dc + "build\n  " + dc + "up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy\n"} {
+		if !strings.Contains(stderr, w) {
+			t.Errorf("the rollback text lacks %q:\n%s", w, stderr)
+		}
+	}
+	// a stack of registry images is pulled, not built
+	r = newProxyRig(t, true)
+	b, err := os.ReadFile(filepath.Join(r.proj, "docker-compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.write("docker-compose.yaml", strings.Replace(string(b), "    build:\n      context: .\n", "    image: x\n", 1))
+	rc, _, stderr, calls = r.run(proxyEnv("SHIM_EXEC_FAIL=1"), withFiles(proxyFiles, "--yes", "--mgmt-timeout", "2")...)
+	if w := "  " + dc + "pull\n  " + dc + "up -d --force-recreate openvpn ovpn-admin sync-proxy\n"; rc == 0 || !strings.Contains(stderr, w) {
+		t.Errorf("rc %d, the rollback text of a pull stack lacks %q:\n%s", rc, w, stderr)
+	}
+	if got := callsWith(calls, " pull"); len(got) != 1 || !strings.HasSuffix(got[0], " pull") {
+		t.Errorf("a pull stack is fetched with one pull of everything: %v", got)
+	}
+}
+
+func TestUpgradeSh_RootRequestOnAProxyMasterRecreatesNothing(t *testing.T) {
+	r := newProxyRig(t, false)
+	args := withFiles(proxyFiles, "--target-version", "v0.6.0", "--root-request")
+	rc, stdout, stderr, calls := r.run(proxyEnv(), append([]string{"--yes"}, args...)...)
+	if rc != 0 {
+		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	dc := composeWords("uptest", proxyFiles...)
+	build, pull, req := callIndex(calls, dc+"build --pull"), callIndex(calls, dc+"pull sync-proxy"), callIndex(calls, dc+"run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-request")
+	if build < 0 || !(build < pull && pull < req) {
+		t.Errorf("order: build %d, pull %d, request %d\n%s", build, pull, req, strings.Join(calls, "\n"))
+	}
+	for _, c := range calls {
+		if isComposeCall(c) && callHasWord(strings.TrimPrefix(c, dc), "up", "stop", "restart", "start", "down", "exec") {
+			t.Errorf("--root-request touched the stack: %q", c)
+		}
+	}
+	if len(r.backups()) != 0 {
+		t.Errorf("--root-request took a backup")
+	}
+	if !strings.Contains(stdout, "1. build:      "+dc+"build --pull\n               "+dc+"pull sync-proxy\n") {
+		t.Errorf("the plan does not show the fetch of the proxy image:\n%s", stdout)
+	}
+}
+
+func TestUpgradeSh_RootBundleOnAProxyMasterRecreatesAllThreeInOneCommand(t *testing.T) {
+	r := newProxyRig(t, false)
+	rc, stdout, stderr, calls := r.run(proxyEnv(), withFiles(proxyFiles, append([]string{"--yes"}, rootInstallArgs...)...)...)
+	if rc != 0 {
+		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	dc := composeWords("uptest", proxyFiles...)
+	recreate := dc + "up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy"
+	last := -1
+	for _, w := range []string{"--root-check", dc + "stop ovpn-admin", "--root-install=/mnt/easyrsa/root-in/root-bundle --root-fingerprint=", recreate, "exec -T openvpn sh -c (printf"} {
+		i := callIndex(calls, w)
+		if i <= last {
+			t.Errorf("%q is call %d, after call %d:\n%s", w, i, last, strings.Join(calls, "\n"))
+		}
+		last = i
+	}
+	if ups := callsWith(calls, " up "); len(ups) != 1 || ups[0] != recreate {
+		t.Errorf("want one up, %q: %v", recreate, ups)
+	}
+	if stops := callsWith(calls, " stop"); len(stops) != 1 || stops[0] != dc+"stop ovpn-admin" {
+		t.Errorf("the stop names the panel only: %v", stops)
+	}
+	// the backup is between the check and the stop
+	check, backup, stop := strings.Index(stdout, "The bundle verifies"), strings.Index(stdout, "backup archive:"), strings.Index(stdout, "+ "+dc+"stop ovpn-admin")
+	if check < 0 || !(check < backup && backup < stop) || len(r.backups()) != 1 {
+		t.Errorf("order: check %d, backup %d, stop %d, %d archives\n%s", check, backup, stop, len(r.backups()), stdout)
+	}
+	for _, w := range []string{"stop ovpn-admin   (the VPN and the sync proxy keep running; slaves get 502 until step 5)\n", "5. recreate:   " + recreate + "   (every tunnel drops once)\n"} {
+		if !strings.Contains(stdout, w) {
+			t.Errorf("the plan lacks %q:\n%s", w, stdout)
+		}
+	}
+}
+
+func TestUpgradeSh_RootBundleStartFirstOnAProxyMasterDoesNotRecreateOpenvpn(t *testing.T) {
+	r := newProxyRig(t, false)
+	r.write("easyrsa_master/root-install.journal", "ovpn-admin root-install journal 1\n")
+	rc, stdout, stderr, calls := r.run(proxyEnv("SHIM_VPN_DOWN=1"), withFiles(proxyFiles, append([]string{"--yes"}, rootInstallArgs...)...)...)
+	if rc != 0 {
+		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	dc := composeWords("uptest", proxyFiles...)
+	want := []string{dc + "up -d --no-build --no-deps openvpn", dc + "up -d --no-build --no-deps --force-recreate ovpn-admin sync-proxy"}
+	if ups := callsWith(calls, " up "); strings.Join(ups, "\n") != strings.Join(want, "\n") {
+		t.Errorf("the up commands are\n%s\nwant\n%s", strings.Join(ups, "\n"), strings.Join(want, "\n"))
+	}
+	// the panel and the proxy after the wait for the openvpn that was started first
+	if probe, deps := callIndex(calls, "exec -T openvpn sh -c (printf"), callIndex(calls, want[1]); probe < 0 || probe > deps {
+		t.Errorf("the management interface was asked at %d, the dependants started at %d", probe, deps)
+	}
+	noCall(t, calls, "start first", "--force-recreate openvpn")
+	if !strings.Contains(stdout, "5. panel:      "+want[1]+"   (after the wait below") {
+		t.Errorf("the plan:\n%s", stdout)
+	}
+}
+
+// ---- the backup and the variables, read from all the files
+
+const movedPKI = "alternate-pki.yaml"
+
+func overlayMounts(vpn, panel []string) string {
+	block := func(ms []string) string {
+		if len(ms) == 0 {
+			return "    environment:\n      LOG: x\n"
+		}
+		return "    volumes:\n      - " + strings.Join(ms, "\n      - ") + "\n"
+	}
+	return "services:\n  openvpn:\n" + block(vpn) + "  ovpn-admin:\n" + block(panel)
+}
+
+// an overlay that moves the PKI: the later file wins per target, so the archive holds the directory the stack uses, and the key check looks there
+func TestUpgradeSh_TheBackupFollowsTheLaterFile(t *testing.T) {
+	overlay := overlayMounts([]string{"./alternate-pki:/etc/openvpn/easyrsa"}, []string{"./alternate-pki:/mnt/easyrsa"})
+	for name, body := range map[string]string{
+		"the overlay":                          overlay,
+		"the overlay without a last line feed": strings.TrimSuffix(overlay, "\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newProxyRig(t, true)
+			r.write(movedPKI, body)
+			for _, f := range []string{"ca.crt", "issued/server.crt", "root-ca.crt", "tls-crypt-v2-server.key"} {
+				r.write("alternate-pki/pki/"+f, "MOVED")
+			}
+			// the base file's directory would be refused for its missing key, if the script looked there
+			if err := os.Remove(filepath.Join(r.easy, "pki", "tls-crypt-v2-server.key")); err != nil {
+				t.Fatal(err)
+			}
+			rc, stdout, stderr, _ := r.run(rootEnv(), withFiles([]string{"docker-compose.yaml", movedPKI}, "--yes", "--backup-only")...)
+			if rc != 0 || len(r.backups()) != 1 {
+				t.Fatalf("rc %d, backups %v\n%s\n%s", rc, r.backups(), stdout, stderr)
+			}
+			if !strings.Contains(stdout, "found "+filepath.Join(r.proj, "alternate-pki", "pki", "tls-crypt-v2-server.key")) {
+				t.Errorf("the key check did not read alternate-pki/pki:\n%s", stdout)
+			}
+			b, err := exec.Command("tar", "-tzf", r.backups()[0]).Output()
+			list := string(b)
+			if err != nil || !strings.Contains(list, "alternate-pki/pki/ca.crt") || !strings.Contains(list, "ccd_master/") || strings.Contains(list, "easyrsa_master") {
+				t.Errorf("the archive must hold alternate-pki and ccd_master and not easyrsa_master: %v\n%s", err, list)
+			}
+		})
+	}
+}
+
+// assertStoppedInPreflight: refused by a check of the files, after the guard: nothing but reads ran, no plan, no backup, no file written
+func assertStoppedInPreflight(t *testing.T, r *upRig, before []string, rc int, stdout, stderr string, calls []string, want ...string) {
+	t.Helper()
+	if rc != 1 {
+		t.Errorf("rc %d, want 1\n%s\n%s", rc, stdout, stderr)
+	}
+	for _, w := range append(want, "Nothing was changed.", "No backup was taken and nothing was changed") {
+		if !strings.Contains(stderr, w) {
+			t.Errorf("the refusal lacks %q:\n%s", w, stderr)
+		}
+	}
+	if strings.Contains(stdout, "== Plan") {
+		t.Errorf("the plan was printed before the refusal:\n%s", stdout)
+	}
+	noCall(t, calls, "refused", " build", " pull", " run ", " up ", " exec ", " stop", " down", " rm", " create", " start")
+	if after := gateTreeState(t, r.proj); strings.Join(after, "\n") != strings.Join(before, "\n") {
+		t.Errorf("the refusal changed the project:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+func TestUpgradeSh_AnOverlayThatMovesOnlyOneSideOfThePKIIsRefused(t *testing.T) {
+	for name, rw := range map[string]struct{ body, want string }{
+		"the PKI of openvpn only":       {overlayMounts([]string{"./other:/etc/openvpn/easyrsa"}, nil), "two different easy-rsa directories, {proj}/other into openvpn and {proj}/easyrsa_master into ovpn-admin"},
+		"the PKI of the panel only":     {overlayMounts(nil, []string{"./other:/mnt/easyrsa"}), "two different easy-rsa directories, {proj}/easyrsa_master into openvpn and {proj}/other into ovpn-admin"},
+		"the ccd directory of one side": {overlayMounts([]string{"./other:/etc/openvpn/ccd"}, nil), "two different ccd directories, {proj}/other into openvpn and {proj}/ccd_master into ovpn-admin"},
+	} {
+		for _, mode := range [][]string{{"--yes"}, {"--yes", "--backup-only"}, {"--dry-run"}} {
+			t.Run(name+" "+strings.Join(mode, " "), func(t *testing.T) {
+				r := newProxyRig(t, true)
+				r.write(movedPKI, rw.body)
+				r.write("other/x", "x")
+				before := gateTreeState(t, r.proj)
+				rc, stdout, stderr, calls := r.run(rootEnv(), withFiles([]string{"docker-compose.yaml", movedPKI}, mode...)...)
+				assertStoppedInPreflight(t, r, before, rc, stdout, stderr, calls, "the compose files (docker-compose.yaml, alternate-pki.yaml) mount "+strings.ReplaceAll(rw.want, "{proj}", r.proj))
+			})
+		}
+	}
+}
+
+func TestUpgradeSh_ALongFormMountInAMultiFileRunIsRefused(t *testing.T) {
+	long := func(target string) string {
+		return "services:\n  openvpn:\n    volumes:\n      - type: bind\n        source: ./other\n        " + target
+	}
+	for name, rw := range map[string]struct{ body, target string }{
+		"plain":               {long("target: /etc/openvpn/easyrsa\n"), "/etc/openvpn/easyrsa"},
+		"quoted":              {long("target: \"/etc/openvpn/ccd\"\n"), "/etc/openvpn/ccd"},
+		"with a comment":      {long("target: '/etc/openvpn/audit' # login history\n"), "/etc/openvpn/audit"},
+		"the panel's":         {long("target: /mnt/easyrsa\n"), "/mnt/easyrsa"},
+		"no last line feed":   {long("target: /mnt/ccd"), "/mnt/ccd"},
+		"target as first key": {"services:\n  openvpn:\n    volumes:\n      - target: /mnt/audit\n        source: ./other\n        type: bind\n", "/mnt/audit"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newProxyRig(t, true)
+			r.write(movedPKI, rw.body)
+			before := gateTreeState(t, r.proj)
+			rc, stdout, stderr, calls := r.run(rootEnv(), withFiles([]string{"docker-compose.yaml", movedPKI}, "--yes")...)
+			assertStoppedInPreflight(t, r, before, rc, stdout, stderr, calls, "alternate-pki.yaml mounts "+rw.target+" in the long form (type/source/target)", "- SOURCE:TARGET")
+		})
+	}
+	// a long-form mount of anything else is not the script's business
+	r := newProxyRig(t, true)
+	r.write(movedPKI, long("target: /etc/openvpn/easyrsa-extra\n"))
+	if rc, stdout, stderr, _ := r.run(rootEnv(), withFiles([]string{"docker-compose.yaml", movedPKI}, "--yes")...); rc != 0 {
+		t.Errorf("a long-form mount of another target: rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+}
+
+func TestUpgradeSh_RequiredVariablesOfEveryFileAreChecked(t *testing.T) {
+	r := newProxyRig(t, true)
+	r.write(".env", "OVPN_SYNC_PROXY_CONF=/srv/proxy/ovpn-sync.conf\n")
+	rc, stdout, stderr, calls := r.run(proxyEnv(), withFiles(proxyFiles, "--yes")...)
+	if want := "requires these variables and they are not set in the environment or in " + r.proj + "/.env: OVPN_SYNC_TLS_DIR (see UPGRADING.md)"; rc != 1 || !strings.Contains(stderr, want) {
+		t.Errorf("rc %d, stderr lacks %q:\n%s", rc, want, stderr)
+	}
+	if strings.Contains(stdout, "== Plan") || len(r.backups()) != 0 || len(callsWith(calls, "docker compose -p")) != 0 {
+		t.Errorf("the run went on without the variable: %v\n%s", calls, stdout)
+	}
+	// set in .env (the first run changed nothing) or in the environment: the run goes on
+	if rc, stdout, stderr, _ := r.run(proxyEnv("OVPN_SYNC_TLS_DIR=/srv/proxy/tls"), withFiles(proxyFiles, "--yes", "--backup-only")...); rc != 0 {
+		t.Errorf("the variable in the environment: rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+	r = newProxyRig(t, true)
+	if rc, stdout, stderr, _ := r.run(proxyEnv(), withFiles(proxyFiles, "--yes")...); rc != 0 {
+		t.Errorf("both variables in .env: rc %d\n%s\n%s", rc, stdout, stderr)
+	}
+}
+
+// several files and a docker that cannot tell the live mounts: the script does not guess that the backup is the right one
+func TestUpgradeSh_WhenTheMountsOfOpenvpnCannotBeReadAMultiFileRunStops(t *testing.T) {
+	r := newProxyRig(t, true)
+	before := gateTreeState(t, r.proj)
+	rc, stdout, stderr, calls := r.run(proxyEnv("SHIM_INSPECT_FAIL=1"), withFiles(proxyFiles, "--yes")...)
+	assertStoppedInPreflight(t, r, before, rc, stdout, stderr, calls, "could not read the mounts of the openvpn container")
+	// one file: the mounts are not asked for, as before
+	r = newProxyRig(t, true)
+	rc, stdout, stderr, calls = r.run(rootEnv("SHIM_INSPECT_FAIL=1"), "--yes")
+	if rc != 0 || callIndex(calls, "docker inspect") >= 0 {
+		t.Errorf("one file: rc %d, calls %v\n%s\n%s", rc, calls, stdout, stderr)
+	}
+}
+
+// a project with no container and files that define the proxy: nothing proves the list, and the warning says what will be started
+func TestUpgradeSh_AnEmptyProjectWithTheProxyFilesIsWarnedThatNothingProvesTheList(t *testing.T) {
+	r := newProxyRig(t, true)
+	rc, stdout, stderr, _ := r.run(proxyEnv("SHIM_SERVICES="), withFiles(proxyFiles, "--dry-run")...)
+	want := "The consequence: no container of the project 'uptest' exists, so nothing proves that these compose files are the ones your stack was started from, " +
+		"and it will back up easyrsa_master ccd_master and then build and start openvpn, ovpn-admin and sync-proxy under the name 'uptest'.\n"
+	if rc != 0 || !strings.Contains(stderr, want) {
+		t.Errorf("rc %d, the warning lacks %q:\n%s", rc, want, stderr)
+	}
+	if !strings.Contains(stdout, "no running sync-proxy container was found: this run creates and starts it") {
+		t.Errorf("the plan does not say that the proxy is created:\n%s", stdout)
+	}
+}
+
+// the names given with --compose-file, checked before docker is asked
+func TestUpgradeSh_ComposeFileNamesAreChecked(t *testing.T) {
+	for name, rw := range map[string]struct {
+		files []string
+		want  string
+	}{
+		"a path":                {[]string{"docker-compose.yaml", "sub/x.yaml"}, "--compose-file is a file name inside the project dir, not a path"},
+		"a comma":               {[]string{"docker-compose.yaml", "a,b.yaml"}, "--compose-file 'a,b.yaml' has a comma in it: Compose records the files of a stack as a comma separated list, so this script could not compare it. Rename the file, or upgrade by hand (UPGRADING.md)."},
+		"a comma, one file":     {[]string{"a,b.yaml"}, "--compose-file 'a,b.yaml' has a comma in it"},
+		"the same name twice":   {[]string{"docker-compose.yaml", "x.yaml", "docker-compose.yaml"}, "--compose-file 'docker-compose.yaml' is given twice: name each compose file once, in the order the stack was started with"},
+		"two names of one file": {[]string{"docker-compose.yaml", "link.yaml"}, "--compose-file 'link.yaml' (the same file as 'docker-compose.yaml') is given twice: name each compose file once, in the order the stack was started with"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newProxyRig(t, true)
+			if err := os.Symlink("docker-compose.yaml", filepath.Join(r.proj, "link.yaml")); err != nil {
+				t.Fatal(err)
+			}
+			rc, _, stderr, calls := r.run(rootEnv(), withFiles(rw.files, "--yes")...)
+			if rc != 1 || !strings.Contains(stderr, "ERROR: "+rw.want) {
+				t.Errorf("rc %d, want %q:\n%s", rc, rw.want, stderr)
+			}
+			if len(calls) != 0 || len(r.backups()) != 0 {
+				t.Errorf("docker was asked or a backup taken: %v", calls)
+			}
+		})
+	}
+	// a file that does not exist is named by the preflight, each file on its own, after the guard
+	r := newProxyRig(t, true)
+	rc, _, stderr, calls := r.run(rootEnv(), withFiles([]string{"docker-compose.yaml", "missing.yaml"}, "--yes")...)
+	if rc != 1 || !strings.Contains(stderr, "ERROR: compose file does not exist: "+filepath.Join(r.proj, "missing.yaml")+"\n") || callIndex(calls, "docker ps -a") != 0 {
+		t.Errorf("rc %d, calls %v:\n%s", rc, calls, stderr)
 	}
 }

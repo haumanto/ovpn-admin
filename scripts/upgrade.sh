@@ -9,6 +9,13 @@
 # runs "down", never touches volumes, never deletes anything and never rolls back by itself: on a
 # failure it prints the rollback steps.
 #
+# v0.7.4: the stack may be started from several compose files, and it may run the TLS sync proxy (docker-compose.sync-proxy.yaml).
+#   --compose-file is given once per file, in the order the stack was started with. The operator names the list, the script never picks it:
+#   it compares the list with the one Compose recorded on the containers and refuses, with nothing changed, when they differ. Every compose
+#   command below gets every file (F_ARGS). When the files define the service sync-proxy (WITH_PROXY), ovpn-admin and sync-proxy are recreated
+#   together after openvpn answers, because both live in its network namespace. The backup is read from all the files (detect_sources); the
+#   proxy's configuration file and TLS directory are not in it.
+#
 # v0.5.0 (UPGRADING.md, v0.4.4 to v0.5.0): the upgrade makes the tls-crypt-v2 server key, and from the first start of the new openvpn container
 # every client config issued before is refused. So on a data directory that has a PKI and no pki/tls-crypt-v2-server.key the script stops
 # BEFORE the backup unless --accept-client-reissue is given (--yes does not stand in for it); with it, the script runs the init command itself
@@ -20,9 +27,9 @@
 #   --root-bundle DIR --root-fingerprint HEX
 #                    installs the bundle of the ceremony, in this order: the installer's --root-check (nothing changes when it refuses), the
 #                    backup, the panel stopped, the installer's --root-install while the VPN of the old version still runs, then openvpn and
-#                    ovpn-admin recreated together, the management interface and /ping. The installer (rootca.go, SPEC.md 7.3) keeps the
-#                    journal, the backup directory of the server renewal and the step-3 test; this script adds no step of its own between
-#                    them. A stop at any point is finished by running the same command again; the one exception, a stop inside step 3, is
+#                    ovpn-admin (and sync-proxy, when the files define it) recreated together, the management interface and /ping.
+#                    The installer (rootca.go, SPEC.md 7.3) keeps the journal, the backup directory of the server renewal and the step-3
+#                    test; this script adds no step of its own between them. A stop at any point is finished by running the same command again; the one exception, a stop inside step 3, is
 #                    refused by the installer with the backup directory named, and the restore it names is done by hand (SPEC.md 7.3, D13).
 #
 # Environment (optional): ALPINE_VERSION pins the Alpine base of the openvpn image (Dockerfile.openvpn ARG ALPINE_VERSION, default 3.24).
@@ -37,7 +44,18 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 TARGET_VERSION="v0.1.3"
 
 PROJECT_DIR=""
-COMPOSE_FILE="docker-compose.yaml"
+# the compose files of this run, in the order Compose merges them; the first --compose-file replaces the default, each later one is added.
+# Set from it once the arguments are read: N_FILES, F_ARGS and F_STR (the -f arguments, for a command and for a printed line), FILES_LIST
+# ("a, b"), FILES_TXT (how a message names them: the one name, or "the compose files (a, b)"), WANT (absolute, resolved) and WANT_LIST.
+COMPOSE_FILES=("docker-compose.yaml")
+COMPOSE_FILES_GIVEN=0
+N_FILES=1
+F_ARGS=()
+F_STR=""
+FILES_LIST=""
+FILES_TXT=""
+WANT=()
+WANT_LIST=""
 PROJECT_NAME="openvpn-master"
 BACKUP_DIR=""
 HEALTH_URL="http://127.0.0.1:8080/ping"
@@ -73,12 +91,31 @@ SOURCES=()
 # the ccd mount (the fixed addresses of the users live there): CCD_RAW as written in the compose file, CCD_DIR absolute; read by the D4 check only
 CCD_RAW=""
 CCD_DIR=""
+PANEL_CCD_RAW=""
+OVPN_CCD_RAW=""
 # result of the D4 check (check_address_conflicts): the number of users with a fixed address inside the automatic range, -1 = not checked
 ADDR_CONFLICTS=-1
 # audit mount: AUDIT_SRC is the (relative) source of the shared audit directory, created 0755 when missing
 AUDIT_SRC=""
 AUDIT_MISSING_DIR=0
+# the audit directory of the openvpn service that the backup holds, absolute; empty = none (read by check_live_mounts only)
+AUDIT_DIR=""
 HAS_BUILD=0
+# the sync proxy. PROXY_SEEN: a container of the project is the service sync-proxy (the guard's read). PROXY_RUNNING: yes, no or unknown.
+# WITH_PROXY: the compose files of this run define the service (compose config --services); this alone decides what is recreated.
+SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
+SYNC_PROXY_SERVICE="sync-proxy"
+PROXY_SEEN=0
+PROXY_RUNNING=no
+WITH_PROXY=0
+# the compose commands that start the panel (and the proxy), used by the plan and by the run, so that the two cannot differ; use_proxy adds
+# the proxy. DEPS_UP: the main path, after openvpn answered. ROOT_UP: the root path. ROOT_DEPS_UP: the root path after root_vpn_first.
+DEPS_UP=(up -d --no-deps ovpn-admin)
+ROOT_UP=(up -d --no-build --force-recreate openvpn ovpn-admin)
+ROOT_DEPS_UP=(up -d --no-build --no-deps ovpn-admin)
+DEPS_TXT="ovpn-admin"
+# the separator of the fields in a docker --format (not whitespace, so an empty field stays an empty field)
+FIELD_SEP=$'\x1f'
 # compose command, set by detect_compose(): (docker compose) for V2, (docker-compose) for V1 >= 1.25
 COMPOSE_CMD=(docker compose)
 COMPOSE_STR="docker compose"
@@ -99,7 +136,7 @@ Options:
                           audit_master/ bind mounts (required)
   --target-version VER    version you are upgrading to, used only in messages, the backup file name
                           and the rollback text (default: $TARGET_VERSION)
-  --compose-file NAME     compose file inside the project dir (default: docker-compose.yaml)
+  --compose-file NAME     compose file inside the project dir; give it once per file, in the order the stack was started with (default: docker-compose.yaml)
   --project-name NAME     compose project name (default: openvpn-master, as in start.sh)
   --backup-dir DIR        where the backup archive is written (default: <project-dir>/backups)
   --health-url URL        URL that must answer 2xx after the upgrade (default: $HEALTH_URL)
@@ -174,7 +211,20 @@ run() {
 }
 
 compose() {
-  "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
+  "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "$@"
+}
+
+# the first word when one compose file is named, the second when there are several ("has"/"have" after FILES_TXT)
+one_or_many() {
+  if [[ $N_FILES -eq 1 ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+# in_list WORD ITEM...: is WORD one of the items
+in_list() {
+  local w=$1 i
+  shift
+  for i in "$@"; do [[ "$i" != "$w" ]] || return 0; done
+  return 1
 }
 
 # the build argument of the Alpine pin as printed in a command line: " --build-arg ALPINE_VERSION=3.23", or nothing when no pin is set
@@ -236,7 +286,7 @@ Run these steps by hand, in the project dir:
 
   cd ${PROJECT_DIR}
   # 1. stop the stack (no "down -v", volumes stay)
-  ${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} stop
+  ${COMPOSE_STR} -p ${PROJECT_NAME} ${F_STR} stop
 EOF
   if [[ $keep_data -eq 1 ]]; then
     cat >&2 <<EOF
@@ -259,15 +309,19 @@ EOF
   git checkout ${prev}
   # 4. start the previous version
 EOF
-  if [[ $HAS_BUILD -eq 1 && -n "$ALPINE_PIN" ]]; then
+  local dc="$COMPOSE_STR -p $PROJECT_NAME $F_STR"
+  if [[ $WITH_PROXY -eq 1 && $HAS_BUILD -eq 1 ]]; then
+    # the panel and the proxy live in the network namespace of openvpn: all three are recreated in one command, so that none is left behind
+    printf '  %s build%s\n  %s up -d --no-build --force-recreate openvpn ovpn-admin %s\n' "$dc" "$(pin_text)" "$dc" "$SYNC_PROXY_SERVICE" >&2
+  elif [[ $WITH_PROXY -eq 1 ]]; then
+    printf '  %s pull\n  %s up -d --force-recreate openvpn ovpn-admin %s\n' "$dc" "$dc" "$SYNC_PROXY_SERVICE" >&2
+  elif [[ $HAS_BUILD -eq 1 && -n "$ALPINE_PIN" ]]; then
     # "up -d --build" would build on the default Alpine and undo the pin: build with it first, then start without --build
-    printf '  %s -p %s -f %s build%s\n  %s -p %s -f %s up -d\n' \
-      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$(pin_text)" "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" >&2
+    printf '  %s build%s\n  %s up -d\n' "$dc" "$(pin_text)" "$dc" >&2
   elif [[ $HAS_BUILD -eq 1 ]]; then
-    printf '  %s -p %s -f %s up -d --build\n' "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" >&2
+    printf '  %s up -d --build\n' "$dc" >&2
   else
-    printf '  %s -p %s -f %s pull\n  %s -p %s -f %s up -d\n' \
-      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" >&2
+    printf '  %s pull\n  %s up -d\n' "$dc" "$dc" >&2
   fi
   cat >&2 <<EOF
   # 5. check that it answers
@@ -315,7 +369,13 @@ need_value() { [[ $# -ge 2 && -n "$2" ]] || die "$1 needs a value"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project-dir)    need_value "$@"; PROJECT_DIR=$2; shift 2 ;;
-    --compose-file)   need_value "$@"; COMPOSE_FILE=$2; shift 2 ;;
+    --compose-file)
+      need_value "$@"
+      [[ $COMPOSE_FILES_GIVEN -eq 1 ]] || COMPOSE_FILES=()
+      COMPOSE_FILES_GIVEN=1
+      COMPOSE_FILES+=("$2")
+      shift 2
+      ;;
     --project-name)   need_value "$@"; PROJECT_NAME=$2; shift 2 ;;
     --target-version) need_value "$@"; TARGET_VERSION=$2; shift 2 ;;
     --backup-dir)     need_value "$@"; BACKUP_DIR=$2; shift 2 ;;
@@ -340,7 +400,18 @@ done
 [[ "$MGMT_TIMEOUT" =~ ^[0-9]+$ ]] || die "--mgmt-timeout must be a number of seconds"
 [[ "$TARGET_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--target-version may only contain letters, digits, . _ and -"
 [[ "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--project-name must be lowercase letters, digits, - or _"
-[[ "$COMPOSE_FILE" != */* ]] || die "--compose-file is a file name inside the project dir, not a path"
+N_FILES=${#COMPOSE_FILES[@]}
+seen_files=("")
+for f in "${COMPOSE_FILES[@]}"; do
+  [[ "$f" != */* ]] || die "--compose-file is a file name inside the project dir, not a path"
+  [[ "$f" != *,* ]] || die "--compose-file '$f' has a comma in it: Compose records the files of a stack as a comma separated list, so this script could not compare it. Rename the file, or upgrade by hand (UPGRADING.md)."
+  ! in_list "$f" "${seen_files[@]}" || die "--compose-file '$f' is given twice: name each compose file once, in the order the stack was started with"
+  seen_files+=("$f")
+  F_ARGS+=(-f "$f")
+  F_STR+="${F_STR:+ }-f $f"
+  FILES_LIST+="${FILES_LIST:+, }$f"
+done
+FILES_TXT=$(one_or_many "$FILES_LIST" "the compose files ($FILES_LIST)")
 
 # v0.6.0 modes: one of them per run, each with its own arguments; checked before anything is read from docker
 if [[ $MODE_REQ -eq 1 && -n "$ROOT_BUNDLE_ARG" ]]; then
@@ -364,61 +435,57 @@ fi
 
 [[ -d "$PROJECT_DIR" ]] || die "project dir does not exist: $PROJECT_DIR"
 PROJECT_DIR=$(realpath "$PROJECT_DIR")
+# the files as absolute paths, resolved: what the guard compares with the paths Compose recorded. Two names of one file are one file.
+for f in "${COMPOSE_FILES[@]}"; do
+  want=$(realpath -m -- "$PROJECT_DIR/$f")
+  for i in "${!WANT[@]}"; do
+    [[ "${WANT[i]}" != "$want" ]] || die "--compose-file '$f' (the same file as '${COMPOSE_FILES[i]}') is given twice: name each compose file once, in the order the stack was started with"
+  done
+  WANT+=("$want")
+  WANT_LIST+="${WANT_LIST:+,}$want"
+done
 
-# A master that runs the TLS sync proxy is started from two compose files (docker-compose.yaml plus docker-compose.sync-proxy.yaml), and
-# this script names one. Recreating openvpn from the base file alone drops the 8443 publish and OVPN_ADMIN_FENCE_EXTRA_PORTS=8443 and leaves
-# the panel and the proxy in the old network namespace with only lo: the slave is refused and the panel's self-test still says PASS.
-# A multi-file upgrade is not in this version, so the script refuses before it runs any compose command, stops or recreates anything,
-# or writes a backup.
+# The guard: whose containers are these, and from which files were they started? It decides from the RUNNING STACK, not from a file in the
+# project dir, and it stays ONE read: one docker ps -a of the project's containers, with the service name and the two labels in which Compose
+# records where it started a container (com.docker.compose.project.working_dir and com.docker.compose.project.config_files). No compose command
+# may run here: compose reads files, and would give back the answer of the files. docker installed but not answering is not "no containers":
+# the script then stops. Every refusal here comes before any compose command, backup or file written. With no container of the project there is
+# nothing to compare: the list of files is then the operator's word, and preflight() warns.
 #
-# The decision is about the RUNNING STACK, not about a file. The first form of this guard refused whenever docker-compose.sync-proxy.yaml
-# existed in the project dir, and the message said "this master runs the sync proxy". That file is tracked in this repository, so every git
-# checkout of it (the documented deployment: git clone, then ./start.sh) has it, and every such master was refused as a proxy master although
-# it usually runs none; a master started from a copy of the file kept outside the project dir was not refused at all. What the guard must
-# prevent is recreating openvpn under a running sync-proxy service, so it asks the project's own containers, read-only (docker ps, Compose
-# labels): the stack runs the proxy when a container of the project has the service name sync-proxy. No compose command may run here:
-# compose reads files, and would give back the answer of the file test. With no container of the project there is no proxy to drop, and
-# preflight() warns about that. docker installed but not answering is not "no containers": the guard then stops, changing nothing.
+# What it accepts is what it can PROVE is this checkout, and it does not guess:
 #
-# The same read answers a second question, WHOSE containers they are (the wrong-target guard). A --project-name that names another stack (or a
-# mistyped one that happens to exist; the default is the name start.sh uses) would otherwise be upgraded with THIS checkout's compose file and
-# bind mounts: a backup, then "up -d" on the other stack's openvpn. Compose records where it started every container, in the labels
-# com.docker.compose.project.working_dir and com.docker.compose.project.config_files, and one --format asks for them together with the service,
-# in the one docker ps -a (no second call, nothing but a read). The script refuses, before any backup, build or compose command, only when a
-# container of the project carries one of those labels and the label NAMES something else than this run uses: the directory (both sides
-# through realpath, so a trailing slash, a relative --project-dir or a symlink is the same directory) or the compose file. A label that is
-# missing or empty (a container that was not started by Compose, an old Compose) or a single entry that is not an absolute path says nothing
-# about the target and never refuses: the script goes on as before. A project with no container at all is the fresh start that preflight()
-# warns about, also unchanged.
+# 1. The directory. A container whose working_dir label is an absolute path that is not this project dir (both through realpath, so a trailing
+#    slash, a relative --project-dir or a symlink is the same directory) belongs to another stack: a mistyped --project-name would otherwise be
+#    upgraded with THIS checkout's files and bind mounts.
 #
-# What the guard accepts is what it can PROVE is this checkout, and it does not guess. Two consequences:
+# 2. The files, by EQUALITY: the recorded list must be this run's list (WANT), the same files in the same order. Compose merges the files in
+#    order, so a run with one file less, one more, or another order would recreate the stack without some bind mounts, ports and settings (for
+#    the proxy overlay: without the 8443 publish and its fence, with the panel and the proxy left in the old network namespace), and the backup
+#    would be read from the wrong files. A list that shares no file with this run is the wrong target of point 1; any other difference is
+#    the list refusal, which names the --compose-file arguments that match. The list is never adopted from the label: the operator names it.
 #
-# 1. The compose file list is compared by EQUALITY, not membership. compose() passes ONE -f, so a stack started from several files (a base file
-#    plus an overlay that binds another PKI, or the proxy overlay) would be recreated from the base file alone, without the overlay's bind
-#    mounts, ports and settings, and the backup would be taken from the one file, so what only the overlay mounts would not be in it. The
-#    recorded list must therefore be exactly this run's one file; a list that names more files is refused (a list without this run's file is
-#    the wrong-target refusal above). The sync-proxy refusal below comes first for a proxy master, because it explains that case.
+# 3. A label that is missing or empty (a container that was not started by Compose, an old Compose), or a single entry that is not an absolute
+#    path in a one-file run, says nothing about the target and never refuses. In a list of several, or when this run names several, a relative
+#    entry is taken from the recorded directory (docker-compose V1 may record them so).
 #
-# 2. A checkout that was moved, renamed or restored from a copy is refused too, because its containers name the old directory, and the labels
+# 4. A checkout that was moved, renamed or restored from a copy is refused too, because its containers name the old directory, and the labels
 #    cannot tell that old directory's stack from this one once the directory is gone: there is nothing left to compare, and a file of the
 #    same name in another checkout proves nothing. There is no flag, variable or option that waves it through. The refusal teaches the two
 #    deliberate routes instead: the old path put back as a symlink to this checkout (the operator saying "this is the same place": both
 #    paths resolve to one directory and the run goes on with no flag), or the old containers removed (no container of the project, and
 #    preflight() warns about that). A directory that cannot be checked (stat fails for a reason other than "no such file") is not called
 #    gone either.
-SYNC_PROXY_FILE="docker-compose.sync-proxy.yaml"
-SYNC_PROXY_SERVICE="sync-proxy"
+#
+# The sync proxy is not refused here any more. The guard only remembers whether a container of the project is the service sync-proxy
+# (PROXY_SEEN). Whether the files of this run define that service is a question only Compose can answer (a file name proves nothing: the tracked
+# docker-compose.sync-proxy.yaml is in every checkout, and a self-contained file may have that name), so preflight() asks it.
 if command -v docker >/dev/null 2>&1; then
-  # fields are separated by the unit separator (not whitespace, so an empty label stays an empty field): service, working_dir, config_files
-  FIELD_SEP=$'\x1f'
   PS_FORMAT='{{.Label "com.docker.compose.service"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.working_dir"}}'"$FIELD_SEP"'{{.Label "com.docker.compose.project.config_files"}}'
-  # Always asked, whatever the compose file is called: a file name proves nothing about the stack (a self-contained file may be named
-  # docker-compose.sync-proxy.yaml), so no name skips this read or the proxy checks below.
   PROJECT_ROWS=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format "$PS_FORMAT") \
     || die "could not read the containers of the compose project '$PROJECT_NAME' (docker ps -a failed, see the message above), so the script cannot tell whether this master runs the sync proxy. Nothing was changed. Check that docker answers and the user may use it, then run it again."
   PROJECT_SERVICES=$(cut -d "$FIELD_SEP" -f 1 <<<"$PROJECT_ROWS")
+  if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then PROXY_SEEN=1; fi
 
-  WANT_COMPOSE_PATH=$(realpath -m -- "$PROJECT_DIR/$COMPOSE_FILE")
   # gone | exists | unknown. "gone" is ONLY what stat reports as "No such file or directory": a directory that stat cannot look at (no
   # search permission on a parent, a symlink loop, an I/O error) is unknown, and is never called gone.
   path_state() {
@@ -431,34 +498,71 @@ if command -v docker >/dev/null 2>&1; then
       echo "unknown:${err##*: }"
     fi
   }
-  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0 MULTI=0 MULTI_FILES=""
+  # row_list ROW_DIR ROW_FILES: the recorded files of one container, in REC: absolute entries resolved like this run's files, a repeated entry
+  # once, relative entries taken from the recorded directory when a list is compared (point 3 above). REC_KNOWN: how many are resolved.
+  REC=() REC_KNOWN=0
+  row_list() {
+    local f r i entries=()
+    REC=() REC_KNOWN=0
+    IFS=',' read -r -a entries <<<"$2"
+    # the +"${arr[@]}" form keeps empty arrays safe under set -u on Bash < 4.4
+    for f in "${entries[@]+"${entries[@]}"}"; do
+      [[ -n "$f" ]] || continue
+      if [[ "$f" == /* ]]; then r=$(realpath -m -- "$f" 2>/dev/null) || r=$f; f=$r; fi
+      in_list "$f" "${REC[@]+"${REC[@]}"}" || REC+=("$f")
+    done
+    if [[ ( ${#REC[@]} -gt 1 || $N_FILES -gt 1 ) && "$1" == /* ]]; then
+      for i in "${!REC[@]}"; do
+        [[ "${REC[i]}" != /* ]] || continue
+        r=$(realpath -m -- "$1/${REC[i]}" 2>/dev/null) || r="$1/${REC[i]}"
+        REC[i]=$r
+      done
+    fi
+    for f in "${REC[@]+"${REC[@]}"}"; do
+      [[ "$f" != /* ]] || REC_KNOWN=$((REC_KNOWN + 1))
+    done
+  }
+  # is REC this run's list: the same files, the same order (an unresolved entry is never equal, WANT holds absolute paths only)
+  rec_is_want() {
+    local i
+    [[ ${#REC[@]} -eq $N_FILES ]] || return 1
+    for i in "${!REC[@]}"; do [[ "${REC[i]}" == "${WANT[i]}" ]] || return 1; done
+  }
+  # does REC name one of this run's files
+  rec_meets_want() {
+    local f
+    for f in "${REC[@]}"; do ! in_list "$f" "${WANT[@]}" || return 0; done
+    return 1
+  }
+  # what to name instead: the arguments that match REC, or, when a recorded file cannot be named to this script, the by-hand procedure
+  suggest_files() {
+    local f args=""
+    for f in "${REC[@]}"; do
+      if [[ "$f" != /* || "${f%/*}" != "${PROJECT_DIR%/}" ]]; then
+        printf '%s' " (a recorded file that is not directly inside '$PROJECT_DIR' cannot be named to this script: upgrade this stack by hand, UPGRADING.md, \"By-hand upgrade of a multi-file master\")"
+        return 0
+      fi
+      args+=" --compose-file ${f##*/}"
+    done
+    printf ':%s' "$args"
+  }
+
+  FOREIGN_DIR="" FOREIGN_FILES="" FOREIGN=0 LIST_DIFFERS=0 LIST_FILES="" LIST_SUGGEST=""
   while IFS="$FIELD_SEP" read -r _ row_dir row_files; do
     if [[ "$row_dir" == /* ]] && [[ "$(realpath -m -- "$row_dir" 2>/dev/null)" != "$PROJECT_DIR" ]]; then
       FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
       break
     fi
-    # the recorded files, each resolved like this run's file; distinct = how many different files the stack was started from
-    file_known=0 file_same=0 file_distinct=0 file_seen=$'\n'
-    IFS=',' read -r -a row_file_list <<<"$row_files"
-    for f in "${row_file_list[@]}"; do
-      [[ -n "$f" ]] || continue
-      if [[ "$f" == /* ]]; then
-        file_known=1
-        f=$(realpath -m -- "$f" 2>/dev/null) || f=$f
-        [[ "$f" != "$WANT_COMPOSE_PATH" ]] || file_same=1
-      fi
-      if [[ "$file_seen" != *$'\n'"$f"$'\n'* ]]; then
-        file_seen+="$f"$'\n'
-        file_distinct=$((file_distinct + 1))
-      fi
-    done
-    if [[ $file_known -eq 1 && $file_same -eq 0 ]]; then
+    row_list "$row_dir" "$row_files"
+    # nothing recorded, or one entry that cannot be resolved: this container says nothing
+    [[ ${#REC[@]} -gt 1 || $REC_KNOWN -gt 0 ]] || continue
+    if [[ $REC_KNOWN -gt 0 ]] && ! rec_meets_want; then
       FOREIGN=1; FOREIGN_DIR=$row_dir; FOREIGN_FILES=$row_files
       break
     fi
-    # more than one file: equality, not membership. Remembered, not refused here: the sync-proxy refusal below explains a proxy master
-    if [[ $file_distinct -gt 1 && $MULTI -eq 0 ]]; then
-      MULTI=1; MULTI_FILES=$row_files
+    # another list: remembered, not refused here, because a container of another stack further down is the more important thing to say
+    if [[ $LIST_DIFFERS -eq 0 ]] && ! rec_is_want; then
+      LIST_DIFFERS=1; LIST_FILES=$row_files; LIST_SUGGEST=$(suggest_files)
     fi
   done <<<"$PROJECT_ROWS"
   if [[ $FOREIGN -eq 1 ]]; then
@@ -468,7 +572,7 @@ if command -v docker >/dev/null 2>&1; then
       DIR_STATE=$(path_state "$FOREIGN_DIR")
       case "$DIR_STATE" in
         gone)
-          DIR_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host. That can be a checkout that was moved, renamed or restored from a copy, but the labels cannot prove it: once the directory is gone there is nothing left to compare, and a compose file of the same name in this checkout proves nothing, so this script does not guess and has no flag for it. Two deliberate routes. (1) Put the old path back as a symlink to this checkout (ln -s '$PROJECT_DIR' '${FOREIGN_DIR%/}'; the parent of the old path must exist), then run the script again with the same arguments: both paths resolve to one directory, and the link is you saying that this is the same place. (2) Stop and remove the old containers yourself (docker ps -a --filter label=com.docker.compose.project=$PROJECT_NAME lists them), then run the script again: with no container of the project it goes on, and preflight warns that none exists. A running container keeps its bind mounts even when the directory it was started from is gone, so a moved checkout whose containers are still up is a live stack: stop it deliberately first, never assume it is stale. Either route clears only a wrong directory: --compose-file must still be the file the stack was started from."
+          DIR_ADVICE=" The directory '$FOREIGN_DIR' no longer exists on this host. That can be a checkout that was moved, renamed or restored from a copy, but the labels cannot prove it: once the directory is gone there is nothing left to compare, and a compose file of the same name in this checkout proves nothing, so this script does not guess and has no flag for it. Two deliberate routes. (1) Put the old path back as a symlink to this checkout (ln -s '$PROJECT_DIR' '${FOREIGN_DIR%/}'; the parent of the old path must exist), then run the script again with the same arguments: both paths resolve to one directory, and the link is you saying that this is the same place. (2) Stop and remove the old containers yourself (docker ps -a --filter label=com.docker.compose.project=$PROJECT_NAME lists them), then run the script again: with no container of the project it goes on, and preflight warns that none exists. A running container keeps its bind mounts even when the directory it was started from is gone, so a moved checkout whose containers are still up is a live stack: stop it deliberately first, never assume it is stale. Either route clears only a wrong directory: --compose-file must still $(one_or_many "be the file the stack was started from." "name the files the stack was started from, in order.")"
           ;;
         exists)
           # the same directory with another compose file is not "another stack in another directory"
@@ -481,36 +585,73 @@ if command -v docker >/dev/null 2>&1; then
           ;;
       esac
     fi
-    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose file '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose file '$WANT_COMPOSE_PATH'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file.${DIR_ADVICE} Nothing was changed."
+    die "the containers of the compose project '$PROJECT_NAME' were not started from this checkout, so this script will not upgrade them. They were started from the directory '${FOREIGN_DIR:-(not recorded)}' with the compose $(one_or_many file files) '${FOREIGN_FILES:-(not recorded)}' (Compose labels com.docker.compose.project.working_dir and com.docker.compose.project.config_files), and this run would use the directory '$PROJECT_DIR' and the compose $(one_or_many file files) '$WANT_LIST'. Recreating them from these files and bind mounts would be an upgrade of the wrong deployment. Check --project-name (a mistyped name can reach another stack), --project-dir and --compose-file.${DIR_ADVICE} Nothing was changed."
   fi
-fi
-if command -v docker >/dev/null 2>&1; then
-  if grep -qx "$SYNC_PROXY_SERVICE" <<<"$PROJECT_SERVICES"; then
-    # A STOPPED proxy container is refused too (-a above): "docker compose up" on the base file would leave it behind, and a later start of
-    # it would come back in the old namespace. Say so only when every proxy container of the project is stopped (none is in the running
-    # list, a second read-only docker ps without -a); a running proxy is refused for a real reason and is never to be removed on this advice.
-    STOPPED_HINT=""
-    if RUNNING_SERVICES=$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null) \
-      && ! grep -qx "$SYNC_PROXY_SERVICE" <<<"$RUNNING_SERVICES"; then
-      STOPPED_HINT=" The $SYNC_PROXY_SERVICE container of this project is stopped, and that stopped container is what stopped this script: once you are sure you no longer need the sync proxy, 'docker rm' on it clears this refusal."
-    fi
-    die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files ($SYNC_PROXY_FILE and the base file), and this script names only $COMPOSE_FILE. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace.${STOPPED_HINT} Nothing was changed. Follow README.md under \"Upgrading\" by hand."
-  fi
-  # a stack started from several compose files: this script passes one -f
-  if [[ $MULTI -eq 1 ]]; then
-    die "the containers of the compose project '$PROJECT_NAME' were started from several compose files, '$MULTI_FILES' (Compose label com.docker.compose.project.config_files), and this script passes only one -f ('$WANT_COMPOSE_PATH'). Recreating them from that one file would recreate the stack without the others: the bind mounts, ports and settings that only the other files set would be dropped, and the backup would be taken from the one file, so what only the others mount would not be in it. This script cannot upgrade a stack started from several compose files in this version. Nothing was changed. Follow README.md under \"Upgrading\" by hand."
+  if [[ $LIST_DIFFERS -eq 1 ]]; then
+    die "the containers of the compose project '$PROJECT_NAME' were started from the compose files '$LIST_FILES' (Compose label com.docker.compose.project.config_files, in that order), and this run names '$WANT_LIST'. The two lists must be the same files in the same order: Compose merges the files in order, so recreating the stack from another list would drop or change the bind mounts, ports and settings that the other files set, and the backup would be read from the wrong files. Name every file the stack was started from, in that order, one --compose-file for each${LIST_SUGGEST}. Nothing was changed."
   fi
   # The claim "this stack does not use it" is true only when the stack exists: at least one container of the project, none of them the proxy.
   # With no container at all the script cannot know, and preflight() says so (the one voice about an empty project). Not said when the proxy
-  # file is the one named: the line would call the file in use "not in use" (the checks above ran whatever the file is called).
-  if [[ -n "$PROJECT_SERVICES" && "$COMPOSE_FILE" != "$SYNC_PROXY_FILE" ]] && [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
-    log "note: $SYNC_PROXY_FILE is in the project dir, but no container of the project '$PROJECT_NAME' is the $SYNC_PROXY_SERVICE service, so this stack does not use it: the script goes on, and $COMPOSE_FILE is the file the stack uses."
+  # file is one of the named ones: the line would call a file in use "not in use".
+  if [[ -n "$PROJECT_SERVICES" && $PROXY_SEEN -eq 0 ]] && ! in_list "$SYNC_PROXY_FILE" "${COMPOSE_FILES[@]}" \
+    && [[ -e "$PROJECT_DIR/$SYNC_PROXY_FILE" || -L "$PROJECT_DIR/$SYNC_PROXY_FILE" ]]; then
+    log "note: $SYNC_PROXY_FILE is in the project dir, but no container of the project '$PROJECT_NAME' is the $SYNC_PROXY_SERVICE service, so this stack does not use it: the script goes on, and $FILES_TXT $(one_or_many "is the file" "are the files") the stack uses."
   fi
 fi
 [[ -n "$BACKUP_DIR" ]] || BACKUP_DIR="$PROJECT_DIR/backups"
 BACKUP_DIR=$(realpath -m "$BACKUP_DIR")
 
 # ---------------------------------------------------------------- preflight
+# PROXY_RUNNING, when a container of the project is the proxy: a second read-only docker ps, without -a. A read that fails is "unknown".
+read_proxy_state() {
+  local running
+  [[ $PROXY_SEEN -eq 1 ]] || return 0
+  if ! running=$(docker ps --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null); then
+    PROXY_RUNNING=unknown
+  elif grep -qx "$SYNC_PROXY_SERVICE" <<<"$running"; then
+    PROXY_RUNNING=yes
+  fi
+}
+
+# the compose files define the sync proxy: it is recreated with the panel, always forced. A plain "up" leaves a container whose own
+# configuration did not change alone on a Compose that does not notice that openvpn was replaced, and it would stay in the old namespace.
+use_proxy() {
+  WITH_PROXY=1
+  DEPS_UP=(up -d --no-deps --force-recreate ovpn-admin "$SYNC_PROXY_SERVICE")
+  ROOT_UP=(up -d --no-build --force-recreate openvpn ovpn-admin "$SYNC_PROXY_SERVICE")
+  ROOT_DEPS_UP=(up -d --no-build --no-deps --force-recreate ovpn-admin "$SYNC_PROXY_SERVICE")
+  DEPS_TXT="ovpn-admin and $SYNC_PROXY_SERVICE"
+}
+
+# a proxy container exists and the files of this run define no such service: recreating openvpn from them would strand it
+refuse_unnamed_proxy() {
+  local hint=""
+  # said only when every proxy container is stopped; a running proxy is refused for a real reason and is never to be removed on this advice
+  if [[ $PROXY_RUNNING == no ]]; then
+    hint=" The $SYNC_PROXY_SERVICE container of this project is stopped, and that stopped container is what stopped this script: once you are sure you no longer need the sync proxy, 'docker rm' on it clears this refusal."
+  fi
+  die "found a container of the compose project '$PROJECT_NAME' for the service '$SYNC_PROXY_SERVICE' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, and the compose files of this run ($FILES_LIST) define no service '$SYNC_PROXY_SERVICE'. Recreating openvpn without the file that defines the proxy would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Name every compose file the stack was started from, in order, one --compose-file for each (the shipped files: --compose-file docker-compose.yaml --compose-file $SYNC_PROXY_FILE).${hint} Nothing was changed."
+}
+
+# several files only: a service of another file that shares the network namespace of openvpn would be left in the old one, because this script
+# recreates openvpn, ovpn-admin and sync-proxy and names no other service
+check_third_services() {
+  [[ $N_FILES -gt 1 ]] || return 0
+  local name
+  RENDERED=$(compose config 2>/dev/null) || die "$COMPOSE_STR config failed for $FILES_TXT, so the script cannot tell which services share the network namespace of openvpn. Nothing was changed."
+  name=$(awk '
+    /^services:/ { ins = 1; next }
+    /^[^[:space:]]/ { ins = 0 }
+    ins && /^  [^[:space:]].*:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); gsub(/["\047]/, "", svc); next }
+    ins && /^    network_mode:/ {
+      v = $2; gsub(/["\047]/, "", v)
+      if (v == "service:openvpn" && svc != "ovpn-admin" && svc != "sync-proxy") { print svc; exit }
+    }
+  ' <<<"$RENDERED")
+  RENDERED=""
+  [[ -z "$name" ]] || die "the service '$name' shares the network namespace of openvpn (network_mode: service:openvpn), and this script recreates only openvpn, ovpn-admin and sync-proxy: '$name' would be left in the old namespace. Upgrade this stack by hand (UPGRADING.md, \"By-hand upgrade of a multi-file master\"). Nothing was changed."
+}
+
 preflight() {
   log "== Preflight"
   command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
@@ -519,15 +660,21 @@ preflight() {
   command -v sha256sum >/dev/null 2>&1 || die "sha256sum is not installed"
   command -v curl >/dev/null 2>&1 || die "curl is not installed (needed for the health check)"
 
-  [[ -f "$PROJECT_DIR/$COMPOSE_FILE" ]] || die "compose file does not exist: $PROJECT_DIR/$COMPOSE_FILE"
+  local f
+  for f in "${COMPOSE_FILES[@]}"; do
+    [[ -f "$PROJECT_DIR/$f" ]] || die "compose file does not exist: $PROJECT_DIR/$f"
+  done
   cd "$PROJECT_DIR"
 
   # the upstream registry images would be pulled again and nothing would be upgraded
-  if grep -Eq 'ghcr\.io/palark/' "$COMPOSE_FILE"; then
-    die "$COMPOSE_FILE still references the upstream images ghcr.io/palark/...; replace it with the docker-compose.yaml of ${TARGET_VERSION} first (see UPGRADING.md)"
-  fi
+  for f in "${COMPOSE_FILES[@]}"; do
+    if grep -Eq 'ghcr\.io/palark/' "$f"; then
+      die "$f still references the upstream images ghcr.io/palark/...; replace it with the docker-compose.yaml of ${TARGET_VERSION} first (see UPGRADING.md)"
+    fi
+  done
 
-  if grep -Eq '^[[:space:]]+build:' "$COMPOSE_FILE"; then
+  # one file with a build: section is enough
+  if grep -Eq '^[[:space:]]+build:' "${COMPOSE_FILES[@]}"; then
     HAS_BUILD=1
     log "compose file builds locally (build: section found): the images will be built with --pull"
   else
@@ -535,17 +682,23 @@ preflight() {
   fi
 
   detect_sources
+  check_live_mounts
   check_required_variables
 
   # compose validates the file; -q prints nothing, so no interpolated secret reaches the terminal
-  compose config -q || die "$COMPOSE_STR config failed for $COMPOSE_FILE, see the message above"
+  compose config -q || die "$COMPOSE_STR config failed for $FILES_TXT, see the message above"
 
   # the ordered start names both services; a compose file without them (the slave file, for one) is not for this script
   local svc
-  svc=$(compose config --services) || die "$COMPOSE_STR config --services failed for $COMPOSE_FILE"
+  svc=$(compose config --services) || die "$COMPOSE_STR config --services failed for $FILES_TXT"
+  # what the files define, not what a file is called, decides whether this is a proxy master
+  if grep -qx "$SYNC_PROXY_SERVICE" <<<"$svc"; then use_proxy; fi
+  read_proxy_state
+  [[ $PROXY_SEEN -eq 0 || $WITH_PROXY -eq 1 ]] || refuse_unnamed_proxy
   if ! { grep -qx 'openvpn' <<<"$svc" && grep -qx 'ovpn-admin' <<<"$svc"; }; then
-    die "$COMPOSE_FILE has no 'openvpn' and 'ovpn-admin' services (found: $(tr '\n' ' ' <<<"$svc")). This script upgrades the master stack; a slave is upgraded by hand, see UPGRADING.md"
+    die "$FILES_TXT $(one_or_many has have) no 'openvpn' and 'ovpn-admin' services (found: $(tr '\n' ' ' <<<"$svc")). This script upgrades the master stack; a slave is upgraded by hand, see UPGRADING.md"
   fi
+  check_third_services
 
   if docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" -q 2>/dev/null | grep -q .; then
     log "project '${PROJECT_NAME}': existing containers found"
@@ -553,33 +706,53 @@ preflight() {
     # one message, before the backup: what is wrong and what the script will do anyway (a stopped stack legitimately has no container, so no refusal)
     local fetch=pull
     [[ $HAS_BUILD -eq 1 ]] && fetch=build
-    warn "no containers belong to the compose project '${PROJECT_NAME}' (or docker is not reachable). This would be a fresh start, not an upgrade. Check --project-name. The consequence: no container of the project '${PROJECT_NAME}' exists, so this script cannot tell whether the stack you mean runs the sync proxy, and it will back up ${SOURCES[*]} and then ${fetch} and start the project under the name '${PROJECT_NAME}'."
+    local consequence="so this script cannot tell whether the stack you mean runs the sync proxy, and it will back up ${SOURCES[*]} and then ${fetch} and start the project"
+    [[ $WITH_PROXY -eq 0 ]] || consequence="so nothing proves that these compose files are the ones your stack was started from, and it will back up ${SOURCES[*]} and then ${fetch} and start openvpn, ovpn-admin and ${SYNC_PROXY_SERVICE}"
+    warn "no containers belong to the compose project '${PROJECT_NAME}' (or docker is not reachable). This would be a fresh start, not an upgrade. Check --project-name. The consequence: no container of the project '${PROJECT_NAME}' exists, ${consequence} under the name '${PROJECT_NAME}'."
   fi
 }
 
-# bind-mount sources of the easyrsa and ccd directories, from "- ./src:/target" lines of the compose file
+# bind-mount sources of the easyrsa and ccd directories, from "- ./src:/target" lines of the compose files, read in order. Per target the
+# later file wins, as in Compose, which merges the volumes of a service by target: the sources that earlier files gave for a target are dropped
+# when a later file names it. Not a union: with an overlay that moves the PKI, a union would back up the old directory too, or stop on it when
+# it is gone. Within one file every line counts.
 detect_sources() {
-  local line src tgt have_easyrsa=0 have_ccd=0 s seen audit_raw=""
+  local line src tgt have_easyrsa=0 have_ccd=0 s seen audit_raw="" ovpn_audit_raw="" i k
+  local -a read_src=() read_tgt=() read_file=()
+  local -A last_file=()
   local re='^[[:space:]]*-[[:space:]]*["'"'"']?([^:"'"'"'[:space:]]+):(/[^:"'"'"'[:space:]]+)'
-  while IFS= read -r line; do
-    [[ "$line" =~ $re ]] || continue
-    src=${BASH_REMATCH[1]}
-    tgt=${BASH_REMATCH[2]}
-    [[ "$src" == .* || "$src" == /* ]] || continue # named volume
+  [[ $N_FILES -eq 1 ]] || refuse_long_form_mounts
+  for i in "${!COMPOSE_FILES[@]}"; do
+    # a last line without a newline is read too when there are several files (one file: read as in every earlier release)
+    while IFS= read -r line || [[ $N_FILES -gt 1 && -n "$line" ]]; do
+      [[ "$line" =~ $re ]] || continue
+      src=${BASH_REMATCH[1]}
+      tgt=${BASH_REMATCH[2]}
+      [[ "$src" == .* || "$src" == /* ]] || continue # named volume
+      case "$tgt" in
+        /etc/openvpn/easyrsa|/mnt/easyrsa|/etc/openvpn/ccd|/mnt/ccd|/etc/openvpn/audit|/mnt/audit) ;;
+        *) continue ;;
+      esac
+      [[ "$src" != *'$'* ]] || die "bind-mount source '$src' contains a variable; cannot decide what to back up"
+      read_src+=("$src") read_tgt+=("$tgt") read_file+=("$i")
+      last_file[$tgt]=$i
+    done < "${COMPOSE_FILES[i]}"
+  done
+  for ((k = 0; k < ${#read_src[@]}; k++)); do
+    src=${read_src[k]} tgt=${read_tgt[k]}
+    [[ ${read_file[k]} -eq ${last_file[$tgt]} ]] || continue # a later file names this target
     case "$tgt" in
       /etc/openvpn/easyrsa|/mnt/easyrsa) have_easyrsa=1; EASYRSA_RAW=$src; [[ "$tgt" != "$PANEL_EASYRSA_TARGET" ]] || PANEL_EASYRSA_RAW=$src; [[ "$tgt" != /etc/openvpn/easyrsa ]] || OVPN_EASYRSA_RAW=$src ;;
-      /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1; CCD_RAW=$src ;;
-      /etc/openvpn/audit|/mnt/audit)     audit_raw=$src ;;
-      *) continue ;;
+      /etc/openvpn/ccd|/mnt/ccd)         have_ccd=1; CCD_RAW=$src; if [[ "$tgt" == /mnt/ccd ]]; then PANEL_CCD_RAW=$src; else OVPN_CCD_RAW=$src; fi ;;
+      *)                                 audit_raw=$src; [[ "$tgt" != /etc/openvpn/audit ]] || ovpn_audit_raw=$src ;;
     esac
-    [[ "$src" != *'$'* ]] || die "bind-mount source '$src' contains a variable; cannot decide what to back up"
     seen=0
     # the +"${arr[@]}" form keeps empty arrays safe under set -u on Bash < 4.4
     for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do [[ "$s" == "$src" ]] && seen=1; done
     [[ $seen -eq 1 ]] || SOURCES+=("$src")
-  done < "$COMPOSE_FILE"
-  [[ $have_easyrsa -eq 1 ]] || { warn "no easyrsa bind mount found in $COMPOSE_FILE, assuming ./easyrsa_master"; SOURCES+=("./easyrsa_master"); }
-  [[ $have_ccd -eq 1 ]] || { warn "no ccd bind mount found in $COMPOSE_FILE, assuming ./ccd_master"; SOURCES+=("./ccd_master"); CCD_RAW="./ccd_master"; }
+  done
+  [[ $have_easyrsa -eq 1 ]] || { warn "no easyrsa bind mount found in $FILES_TXT, assuming ./easyrsa_master"; SOURCES+=("./easyrsa_master"); }
+  [[ $have_ccd -eq 1 ]] || { warn "no ccd bind mount found in $FILES_TXT, assuming ./ccd_master"; SOURCES+=("./ccd_master"); CCD_RAW="./ccd_master"; }
 
   # the audit directory (v0.1.1+) is optional: a v0.1.0 or upstream compose file has no such mount
   if [[ -n "$audit_raw" ]]; then
@@ -587,13 +760,14 @@ detect_sources() {
     # the +"${arr[@]}" form keeps empty arrays safe under set -u on Bash < 4.4
     for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do [[ "$s" == "$audit_raw" ]] && seen=1; done
     [[ $seen -eq 1 ]] || SOURCES+=("$audit_raw")
-  elif grep -Eq '^[[:space:]]*[^#[:space:]].*OVPN_AUDIT_PATH' "$COMPOSE_FILE"; then
-    warn "$COMPOSE_FILE sets OVPN_AUDIT_PATH but the audit directory is not a bind mount of /etc/openvpn/audit or /mnt/audit; it is NOT part of the backup, back it up yourself"
+  elif grep -Eq '^[[:space:]]*[^#[:space:]].*OVPN_AUDIT_PATH' "${COMPOSE_FILES[@]}"; then
+    warn "$FILES_TXT $(one_or_many sets set) OVPN_AUDIT_PATH but the audit directory is not a bind mount of /etc/openvpn/audit or /mnt/audit; it is NOT part of the backup, back it up yourself"
   else
-    warn "$COMPOSE_FILE has no audit mount (/etc/openvpn/audit or OVPN_AUDIT_PATH): login history will not persist until the ${TARGET_VERSION} docker-compose.yaml is used (see UPGRADING.md). The compose file is not edited."
+    warn "$FILES_TXT $(one_or_many has have) no audit mount (/etc/openvpn/audit or OVPN_AUDIT_PATH): login history will not persist until the ${TARGET_VERSION} docker-compose.yaml is used (see UPGRADING.md). The compose file is not edited."
     # an audit directory left by an earlier v0.1.1 compose file is still worth keeping in the backup
     if [[ -d "$PROJECT_DIR/audit_master" ]]; then
       SOURCES+=("./audit_master")
+      AUDIT_DIR=$(realpath -m "$PROJECT_DIR/audit_master")
       log "found ./audit_master on disk: it is included in the backup"
     fi
   fi
@@ -608,6 +782,7 @@ detect_sources() {
     if [[ -n "$audit_raw" && "$(realpath -m "$PROJECT_DIR/$audit_raw")" == "$abs" ]]; then
       # created by backup() with mode 0755 so the first start does not leave a root-owned surprise
       AUDIT_SRC=$rel
+      AUDIT_DIR=$abs
       [[ -d "$abs" ]] || AUDIT_MISSING_DIR=1
     else
       [[ -d "$abs" ]] || die "bind-mount source directory does not exist: $abs (wrong --project-dir?)"
@@ -618,10 +793,65 @@ detect_sources() {
   CCD_DIR=$(realpath -m "$PROJECT_DIR/$CCD_RAW")
   [[ -n "$EASYRSA_RAW" ]] || EASYRSA_RAW="./easyrsa_master"
   EASYRSA_DIR=$(realpath -m "$PROJECT_DIR/$EASYRSA_RAW")
+  [[ -z "$ovpn_audit_raw" ]] || AUDIT_DIR=$(realpath -m "$PROJECT_DIR/$ovpn_audit_raw")
+  [[ $N_FILES -eq 1 ]] || check_both_sides
   log "data directories to back up: ${SOURCES[*]}"
 }
 
-# ${VAR:?...} variables of the compose file must be set in the environment or in .env; only names are printed
+# several files only: a long-form mount (type/source/target) of one of the six targets is not read above, and in an overlay it replaces the
+# short-form mount of the base file, so the backup would silently hold the wrong directory
+refuse_long_form_mounts() {
+  local f line
+  local re='^[[:space:]]*(-[[:space:]]+)?["'"'"']?target["'"'"']?:[[:space:]]*["'"'"']?(/etc/openvpn/easyrsa|/mnt/easyrsa|/etc/openvpn/ccd|/mnt/ccd|/etc/openvpn/audit|/mnt/audit)["'"'"']?[[:space:]]*(#.*)?$'
+  for f in "${COMPOSE_FILES[@]}"; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ ! "$line" =~ $re ]] || die "$f mounts ${BASH_REMATCH[2]} in the long form (type/source/target), which this script does not read: it could not tell what to back up. Write that mount in the short form (- SOURCE:TARGET), or upgrade by hand (UPGRADING.md). Nothing was changed."
+    done < "$f"
+  done
+}
+
+# the two services must mount one easy-rsa directory and one ccd directory
+two_easyrsa_dirs() {
+  die "$FILES_TXT $(one_or_many mounts mount) two different easy-rsa directories, $1 into openvpn and $2 into ovpn-admin; the installer would write the one the VPN server does not read. Nothing was changed."
+}
+
+# several files only, in every mode (check_root_mode asks the first half for one file): an overlay that moves the mount of one service leaves
+# the other one on the directory of the base file
+check_both_sides() {
+  local a b
+  if [[ -n "$OVPN_EASYRSA_RAW" && -n "$PANEL_EASYRSA_RAW" ]]; then
+    a=$(realpath -m "$PROJECT_DIR/$OVPN_EASYRSA_RAW") b=$(realpath -m "$PROJECT_DIR/$PANEL_EASYRSA_RAW")
+    [[ "$a" == "$b" ]] || two_easyrsa_dirs "$a" "$b"
+  fi
+  if [[ -n "$OVPN_CCD_RAW" && -n "$PANEL_CCD_RAW" ]]; then
+    a=$(realpath -m "$PROJECT_DIR/$OVPN_CCD_RAW") b=$(realpath -m "$PROJECT_DIR/$PANEL_CCD_RAW")
+    [[ "$a" == "$b" ]] || die "$FILES_TXT $(one_or_many mounts mount) two different ccd directories, $a into openvpn and $b into ovpn-admin; the panel would write the one the VPN server does not read. Nothing was changed."
+  fi
+}
+
+# several files only: the directories that the backup will hold must be the ones the openvpn container has mounted. It closes what the line
+# reader above cannot see (a mount written in another form, a file or a variable changed since the start). Reads only.
+check_live_mounts() {
+  [[ $N_FILES -gt 1 ]] || return 0
+  local ids mounts target live derived
+  local -a id_list
+  local failed="could not read the mounts of the openvpn container of the compose project '$PROJECT_NAME' (see the message above), so the script cannot tell whether the backup would hold the data the stack uses. Nothing was changed."
+  ids=$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --filter "label=com.docker.compose.service=openvpn" --format '{{.ID}}') || die "$failed"
+  [[ -n "$ids" ]] || return 0
+  mapfile -t id_list <<<"$ids"
+  mounts=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Destination}}'"$FIELD_SEP"'{{.Source}}{{println}}{{end}}{{end}}' "${id_list[@]}") || die "$failed"
+  while IFS="$FIELD_SEP" read -r target live; do
+    case "$target" in
+      /etc/openvpn/easyrsa) derived=$EASYRSA_DIR ;;
+      /etc/openvpn/ccd)     derived=$CCD_DIR ;;
+      /etc/openvpn/audit)   derived=$AUDIT_DIR ;;
+      *) continue ;;
+    esac
+    [[ "$(realpath -m -- "$live" 2>/dev/null)" == "$derived" ]] || die "the running openvpn container mounts '$live' at $target, and the compose files of this run give '${derived:-(no such mount)}'. The backup would not hold the data the stack uses. A compose file or a variable was changed since the stack was started, or a mount is written in a form this script does not read. Upgrade by hand (UPGRADING.md, \"By-hand upgrade of a multi-file master\", part A). Nothing was changed."
+  done <<<"$mounts"
+}
+
+# ${VAR:?...} variables of the compose files must be set in the environment or in .env; only names are printed
 check_required_variables() {
   local missing=() name
   while IFS= read -r name; do
@@ -629,7 +859,7 @@ check_required_variables() {
     if [[ -n "${!name:-}" ]]; then continue; fi
     if [[ -f .env ]] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?${name}=.+" .env; then continue; fi
     missing+=("$name")
-  done < <(grep -Eo '\$\{[A-Za-z_][A-Za-z0-9_]*:\?' "$COMPOSE_FILE" | sed -E 's/^\$\{//; s/:\?$//' | sort -u)
+  done < <(grep -Eoh '\$\{[A-Za-z_][A-Za-z0-9_]*:\?' "${COMPOSE_FILES[@]}" | sed -E 's/^\$\{//; s/:\?$//' | sort -u)
   if [[ -n "${missing[*]-}" ]]; then
     die "the compose file requires these variables and they are not set in the environment or in $PROJECT_DIR/.env: ${missing[*]} (see UPGRADING.md)"
   fi
@@ -669,7 +899,7 @@ check_client_reissue() {
 make_server_key() {
   [[ $KEY_TO_MAKE -eq 1 ]] || return 0
   STAGE="create the tls-crypt-v2 server key"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn
 }
 
 # ---------------------------------------------------------------- D4 address check
@@ -760,7 +990,7 @@ check_master_root() {
   [[ -z "$MODE" && $BACKUP_ONLY -eq 0 ]] || return 0
   STAGE="root check of the master"
   local role pki f
-  RENDERED=$(compose config 2>/dev/null) || die "$COMPOSE_STR config failed for $COMPOSE_FILE, so the script cannot tell whether this stack is a master or a slave. Nothing was changed."
+  RENDERED=$(compose config 2>/dev/null) || die "$COMPOSE_STR config failed for $FILES_TXT, so the script cannot tell whether this stack is a master or a slave. Nothing was changed."
   role=$(rendered_env OVPN_ROLE)
   RENDERED=""
   if [[ "$role" == slave ]]; then
@@ -797,11 +1027,11 @@ check_root_mode() {
   [[ -n "$MODE" ]] || return 0
   STAGE="root upgrade check"
   local pki panel_dir ovpn_dir b rel
-  [[ -n "$PANEL_EASYRSA_RAW" ]] || die "$COMPOSE_FILE does not mount the easy-rsa directory into the ovpn-admin service at $PANEL_EASYRSA_TARGET, where the panel binary runs the installer. Use the docker-compose.yaml of ${TARGET_VERSION}. Nothing was changed."
+  [[ -n "$PANEL_EASYRSA_RAW" ]] || die "$FILES_TXT $(one_or_many does do) not mount the easy-rsa directory into the ovpn-admin service at $PANEL_EASYRSA_TARGET, where the panel binary runs the installer. Use the docker-compose.yaml of ${TARGET_VERSION}. Nothing was changed."
   panel_dir=$(realpath -m "$PROJECT_DIR/$PANEL_EASYRSA_RAW")
   if [[ -n "$OVPN_EASYRSA_RAW" ]]; then
     ovpn_dir=$(realpath -m "$PROJECT_DIR/$OVPN_EASYRSA_RAW")
-    [[ "$ovpn_dir" == "$panel_dir" ]] || die "$COMPOSE_FILE mounts two different easy-rsa directories, $ovpn_dir into openvpn and $panel_dir into ovpn-admin; the installer would write the one the VPN server does not read. Nothing was changed."
+    [[ "$ovpn_dir" == "$panel_dir" ]] || two_easyrsa_dirs "$ovpn_dir" "$panel_dir"
   fi
   EASYRSA_DIR=$panel_dir
   pki="$EASYRSA_DIR/pki"
@@ -849,7 +1079,7 @@ root_vpn_first() {
   STAGE="start the openvpn container that the installer runs beside"
   log ""
   log "== The openvpn container is not running and an install was interrupted: start the new openvpn first (it waits, port closed, while the journal is there)"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --no-deps openvpn
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" up -d --no-build --no-deps openvpn
 }
 
 # the panel binary, one-shot, in the panel image of this checkout, beside the running openvpn container (its network namespace: the installer
@@ -860,7 +1090,7 @@ root_request() {
   STAGE="the request (--root-request)"
   log ""
   log "== The request of the issuing key"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin --root-request
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin --root-request
 }
 
 # 11.1 step 8, first: the installer's own check, which reads the bundle and the PKI and writes nothing. It runs while the panel still runs
@@ -869,7 +1099,7 @@ root_check() {
   STAGE="root check (the installer's --root-check, nothing is written)"
   log ""
   log "== Check of the bundle and the PKI"
-  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin \
+  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${PANEL_RUN[@]}" ovpn-admin /app/ovpn-admin \
     "--root-install=$ROOT_BUNDLE_IN" --root-check "--root-fingerprint=$ROOT_FP"; then
     die "the installer's check refused (its message is above). This run changed nothing: it took no backup, stopped nothing and did not touch the VPN. If the message says that --root-install is an unknown flag, the panel image is still the old one: run --root-request first, it builds the new images."
   fi
@@ -879,7 +1109,7 @@ root_stop_panel() {
   STAGE="stop the panel"
   log ""
   log "== Stop the panel (the installer must be the only process that writes the PKI); the VPN keeps running"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" stop ovpn-admin
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" stop ovpn-admin
 }
 
 root_install() {
@@ -893,7 +1123,7 @@ root_install() {
     seam=(-e OVPN_ROOT_INSTALL_PAUSE_AT -e OVPN_ROOT_INSTALL_PAUSE_FILE)
     log "test seam set: the installer pauses at ${OVPN_ROOT_INSTALL_PAUSE_AT} (a test of a stop; not an upgrade)"
   fi
-  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "${PANEL_RUN[@]}" ${seam[@]+"${seam[@]}"} ovpn-admin /app/ovpn-admin \
+  if ! run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${PANEL_RUN[@]}" ${seam[@]+"${seam[@]}"} ovpn-admin /app/ovpn-admin \
     "--root-install=$ROOT_BUNDLE_IN" "--root-fingerprint=$ROOT_FP"; then
     die "the installer did not finish (its message is above). The VPN of the old version was not touched by this script and still runs; the panel stays stopped."
   fi
@@ -905,20 +1135,21 @@ root_install() {
 # When this run started the new openvpn first (root_vpn_first), that container is already the new one, and it goes on by itself as soon as
 # the installer has removed the journal (SPEC.md 7.2, the wait procedure: it reads the table again every 5 seconds). It is not recreated: a
 # recreate can stop it in the middle of its own easy-rsa run, and the easy-rsa lock file left behind stops the next start (measured: the
-# start of the recreated container ended with "ERROR: lock-file exists!"). Only the panel is started then.
+# start of the recreated container ended with "ERROR: lock-file exists!"). Only the panel (and the proxy) is started then.
+# With the sync proxy (WITH_PROXY) it is in the same command as the panel: both live in the network namespace of openvpn.
 root_recreate() {
-  STAGE="recreate openvpn and ovpn-admin"
+  STAGE="recreate openvpn and $DEPS_TXT"
   local served=0 wm=0
   log ""
   if [[ $VPN_START_FIRST -eq 1 ]]; then
     # the openvpn of step 0 finishes its start first (its own gen-crl among it), then the panel, as the ordered start of every release does
-    log "== The new openvpn, started first by this run, goes on by itself now that the journal is gone; then ovpn-admin on the new image"
+    log "== The new openvpn, started first by this run, goes on by itself now that the journal is gone; then $DEPS_TXT on the new $(if [[ $WITH_PROXY -eq 1 ]]; then echo images; else echo image; fi)"
     wait_management || wm=$?
-    STAGE="start ovpn-admin"
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --no-deps ovpn-admin
+    STAGE="start $DEPS_TXT"
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${ROOT_DEPS_UP[@]}"
   else
-    log "== Recreate openvpn and ovpn-admin on the new images (every tunnel drops once here and reconnects)"
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build --force-recreate openvpn ovpn-admin
+    log "== Recreate openvpn and $DEPS_TXT on the new images (every tunnel drops once here and reconnects)"
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${ROOT_UP[@]}"
     wait_management || wm=$?
   fi
   [[ $wm -ne 0 ]] || served=1
@@ -935,16 +1166,19 @@ root_recreate() {
 
 # what to do after a stop of the root install, printed by on_exit (11.1 step 8 and step 14, in their words)
 print_root_resume() {
-  local cmd
-  cmd="$PROG --project-dir $PROJECT_DIR --project-name $PROJECT_NAME --compose-file $COMPOSE_FILE --target-version $TARGET_VERSION --root-bundle $ROOT_BUNDLE_ARG --root-fingerprint <yours>"
+  local cmd f files="" dc="$COMPOSE_STR -p $PROJECT_NAME $F_STR" start
+  for f in "${COMPOSE_FILES[@]}"; do files+=" --compose-file $f"; done
+  start="  $dc up -d openvpn ovpn-admin"
+  [[ $WITH_PROXY -eq 0 ]] || start="  $dc up -d openvpn"$'\n'"  $dc ${DEPS_UP[*]}"
+  cmd="$PROG --project-dir $PROJECT_DIR --project-name $PROJECT_NAME$files --target-version $TARGET_VERSION --root-bundle $ROOT_BUNDLE_ARG --root-fingerprint <yours>"
   if [[ $ROOT_INSTALLED -eq 1 ]]; then
     cat >&2 <<EOF
 
 ================ THE ROOT IS INSTALLED; THE START DID NOT FINISH ================
 The installer ended with status 0. What failed is the start of the new containers (stage above).
 The backup of this run is: ${BACKUP_FILE}
-Read the openvpn log (${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} logs openvpn), fix what it names, then start it:
-  ${COMPOSE_STR} -p ${PROJECT_NAME} -f ${COMPOSE_FILE} up -d openvpn ovpn-admin
+Read the openvpn log (${dc} logs openvpn), fix what it names, then start it:
+${start}
 To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14.
 =================================================================================
 EOF
@@ -971,7 +1205,11 @@ print_plan() {
   log "== Plan"
   [[ $DRY_RUN -eq 0 ]] || log "(dry run: nothing below is executed)"
   log "project dir:   $PROJECT_DIR"
-  log "compose file:  $COMPOSE_FILE"
+  if [[ $N_FILES -eq 1 ]]; then
+    log "compose file:  $FILES_LIST"
+  else
+    log "compose files: $FILES_LIST (merged in this order)"
+  fi
   log "project name:  $PROJECT_NAME"
   log "target:        ${TARGET_VERSION}"
   if [[ $AUDIT_MISSING_DIR -eq 1 && "$MODE" != root-request ]]; then
@@ -989,11 +1227,12 @@ print_plan() {
   if [[ "$MODE" == root-request ]]; then
     log "mode:          --root-request (UPGRADING.md, v0.5.0 to v0.6.0, step 6). The stack keeps running; no backup, nothing stopped or recreated"
     if [[ $HAS_BUILD -eq 1 ]]; then
-      log "1. build:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE build --pull$(pin_text)"
+      log "1. build:      $COMPOSE_STR -p $PROJECT_NAME $F_STR build --pull$(pin_text)"
+      [[ $WITH_PROXY -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull $SYNC_PROXY_SERVICE"
     else
-      log "1. pull:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE pull"
+      log "1. pull:       $COMPOSE_STR -p $PROJECT_NAME $F_STR pull"
     fi
-    log "2. request:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-request"
+    log "2. request:    $COMPOSE_STR -p $PROJECT_NAME $F_STR ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-request"
     log "               writes ${EASYRSA_DIR}/pki/reqs/ca.req (kept if it is there already for this key) and prints its SHA-256"
     log "never run:     stop, up, down, down -v, volume removal, rm"
     return 0
@@ -1005,20 +1244,22 @@ print_plan() {
     if [[ $VPN_START_FIRST -eq 1 ]]; then
       log "0. openvpn:    not running, and the journal of an interrupted install is there: started first from the new image, where it waits"
       log "               with the VPN port closed while the journal is there (SPEC.md 7.1 S4, D24):"
-      log "               $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --no-deps openvpn"
+      log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR up -d --no-build --no-deps openvpn"
     else
       log "0. openvpn:    running (${VPN_RUNNING}); it keeps serving until step 5"
     fi
-    log "1. check:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-check --root-fingerprint=${ROOT_FP}"
+    log "1. check:      $COMPOSE_STR -p $PROJECT_NAME $F_STR ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-check --root-fingerprint=${ROOT_FP}"
     log "               (writes nothing; a refusal stops here, before the backup)"
     log "2. backup:     $BACKUP_DIR/pre-${TARGET_VERSION}-${TS}.tar.gz  (${SOURCES[*]})"
-    log "3. stop panel: $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE stop ovpn-admin   (the VPN keeps running)"
-    log "4. install:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-fingerprint=${ROOT_FP}"
+    local keeps="(the VPN keeps running)"
+    [[ $WITH_PROXY -eq 0 ]] || keeps="(the VPN and the sync proxy keep running; slaves get 502 until step 5)"
+    log "3. stop panel: $COMPOSE_STR -p $PROJECT_NAME $F_STR stop ovpn-admin   $keeps"
+    log "4. install:    $COMPOSE_STR -p $PROJECT_NAME $F_STR ${PANEL_RUN[*]} ovpn-admin /app/ovpn-admin --root-install=${ROOT_BUNDLE_IN} --root-fingerprint=${ROOT_FP}"
     log "               (the installer keeps its journal at ${EASYRSA_DIR}/root-install.journal; a stop is finished by running this command again)"
     if [[ $VPN_START_FIRST -eq 1 ]]; then
-      log "5. panel:      $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --no-deps ovpn-admin   (after the wait below: openvpn, the new one of step 0, goes on by itself)"
+      log "5. panel:      $COMPOSE_STR -p $PROJECT_NAME $F_STR ${ROOT_DEPS_UP[*]}   (after the wait below: openvpn, the new one of step 0, goes on by itself)"
     else
-      log "5. recreate:   $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-build --force-recreate openvpn ovpn-admin   (every tunnel drops once)"
+      log "5. recreate:   $COMPOSE_STR -p $PROJECT_NAME $F_STR ${ROOT_UP[*]}   (every tunnel drops once)"
     fi
     log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
     log "health:        GET $HEALTH_URL for up to ${HEALTH_TIMEOUT}s"
@@ -1029,17 +1270,22 @@ print_plan() {
     log "stop after the backup (--backup-only)"
   else
     if [[ $HAS_BUILD -eq 1 ]]; then
-      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE build --pull$(pin_text)"
+      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME $F_STR build --pull$(pin_text)"
+      [[ $WITH_PROXY -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull $SYNC_PROXY_SERVICE"
     else
-      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE pull"
+      log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME $F_STR pull"
       [[ -z "$ALPINE_PIN" ]] || warn "ALPINE_VERSION=$ALPINE_PIN is set but the compose file pulls registry images: nothing is built and the pin has no effect"
     fi
     if [[ $KEY_TO_MAKE -eq 1 ]]; then
-      log "server key:    $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn"
+      log "server key:    $COMPOSE_STR -p $PROJECT_NAME $F_STR run --rm --no-deps --entrypoint /etc/openvpn/setup/tls-crypt-v2-init.sh openvpn"
     fi
-    log "start:         $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-deps openvpn"
+    log "start:         $COMPOSE_STR -p $PROJECT_NAME $F_STR up -d --no-deps openvpn"
     log "               wait for the management interface for up to ${MGMT_TIMEOUT}s (probe below)"
-    log "               $COMPOSE_STR -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-deps ovpn-admin"
+    log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR ${DEPS_UP[*]}"
+    if [[ $WITH_PROXY -eq 1 ]]; then
+      log "sync proxy:    ovpn-admin and sync-proxy are recreated together after openvpn, so that both join its new network namespace. Not in the backup: the proxy's configuration file and TLS directory (OVPN_SYNC_PROXY_CONF, OVPN_SYNC_TLS_DIR)"
+      [[ $PROXY_RUNNING != no ]] || log "               no running sync-proxy container was found: this run creates and starts it"
+    fi
     log "health:        GET $HEALTH_URL for up to ${HEALTH_TIMEOUT}s"
   fi
   log "never run:     down, down -v, volume removal, rm"
@@ -1107,10 +1353,12 @@ upgrade() {
   # ordered start: ovpn-admin connects to the management interface of openvpn, which is not listening
   # until openvpn has finished its first-start work (DH parameters take ~20s), so openvpn goes first
   STAGE="start openvpn"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-deps openvpn
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" up -d --no-deps openvpn
   wait_management
-  STAGE="start ovpn-admin"
-  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-deps ovpn-admin
+  # with the sync proxy: ONE command for the panel and the proxy, forced. Since the start of the new openvpn both sit in the old network
+  # namespace, still "running" with only lo; recreating them puts both into the new one
+  STAGE="start $DEPS_TXT"
+  run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${DEPS_UP[@]}"
 }
 
 # the new images: built with --pull from this checkout, or pulled when the compose file names registry images
@@ -1120,9 +1368,11 @@ fetch_images() {
     local -a pin=()
     [[ -z "$ALPINE_PIN" ]] || pin=(--build-arg "ALPINE_VERSION=${ALPINE_PIN}")
     # the +"${arr[@]}" form keeps an empty array safe under set -u on Bash < 4.4: no pin = the same command as before
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build --pull ${pin[@]+"${pin[@]}"}
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" build --pull ${pin[@]+"${pin[@]}"}
+    # the proxy's image is a registry image: here before anything is recreated, not in the middle of the start
+    [[ $WITH_PROXY -eq 0 ]] || run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" pull "$SYNC_PROXY_SERVICE"
   else
-    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" -f "$COMPOSE_FILE" pull
+    run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" pull
   fi
 }
 
@@ -1186,8 +1436,8 @@ wait_management() {
   if [[ $DRY_RUN -eq 1 ]]; then
     local after="ovpn-admin is started only after it passes"
     [[ "$MODE" != root-install ]] || after="in the root upgrade ovpn-admin is started whether or not this passes; it tells whether the VPN serves"
-    printf '+ %s -p %s -f %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; %s)\n' \
-      "$COMPOSE_STR" "$PROJECT_NAME" "$COMPOSE_FILE" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT" "$after"
+    printf '+ %s -p %s %s exec -T openvpn sh -c "%s" | grep -q %s   (every 2s, up to %ss; %s)\n' \
+      "$COMPOSE_STR" "$PROJECT_NAME" "$F_STR" "$MGMT_PROBE" "'OpenVPN Version'" "$MGMT_TIMEOUT" "$after"
     printf '  and on every attempt that does not answer: the state of the openvpn container and its record start-wait (SPEC.md 7.2); a start that has failed ends the wait at once\n'
     return 0
   fi

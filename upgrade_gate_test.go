@@ -39,12 +39,12 @@ if [ "$1" = "ps" ]; then
 fi
 [ "$1" = "inspect" ] && { echo "exited 17"; exit 0; }
 [ "$1" = "logs" ] && { printf '+ easyrsa gen-crl\nEasy-RSA error:\n\nERROR: lock-file exists!\n'; exit 0; }
-verb="$6"
+` + shimSkipFiles + `
 case "$verb" in
   config)
-    case "$7" in
+    case "$2" in
       -q) exit 0 ;;
-      --services) printf 'openvpn\novpn-admin\n'; exit 0 ;;
+      --services) ` + shimServices + `; exit 0 ;;
     esac
     if [ -n "$SHIM_ROLE" ]; then
       printf 'services:\n  openvpn:\n    environment:\n      OVPN_ROLE: %s\n    image: x\n  ovpn-admin:\n    image: y\n' "$SHIM_ROLE"

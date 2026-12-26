@@ -22,6 +22,17 @@ type upRig struct {
 	health string
 }
 
+// the part every stand-in shares: "docker compose -p NAME -f FILE [-f FILE ...] VERB ...". The project and every file are skipped, however many
+// there are, so that the verb is $1 and its first argument $2.
+const shimSkipFiles = `
+[ "$1" = "compose" ] && shift
+while [ "$1" = "-p" ] || [ "$1" = "-f" ]; do shift 2; done
+verb="$1"
+`
+
+// "config --services": SHIM_CONFIG_SERVICES (space separated) is what the compose files define; unset: the two services of a plain master
+const shimServices = `printf '%s\n' ${SHIM_CONFIG_SERVICES:-openvpn ovpn-admin}`
+
 const upShim = `#!/bin/sh
 echo "docker $*" >> "$SHIM_CALLS"
 [ "$1" = "compose" ] && [ "$2" = "version" ] && { echo "Docker Compose version v2.29.0"; exit 0; }
@@ -29,19 +40,19 @@ echo "docker $*" >> "$SHIM_CALLS"
 # names) are the containers of the project SHIM_PROJECT; any other project filter sees none. Unset: no container, as before.
 if [ "$1" = "ps" ]; then
   case "$*" in *"label=com.docker.compose.project=$SHIM_PROJECT"*) ;; *) exit 0 ;; esac
+  case "$*" in *"label=com.docker.compose.service=openvpn"*) case " $SHIM_SERVICES " in *" openvpn "*) echo vpn0123456789 ;; esac; exit 0 ;; esac
   case "$*" in
     *--format*) for s in $SHIM_SERVICES; do printf '%s\n' "$s"; done ;;
     *) [ -z "$SHIM_SERVICES" ] || echo abc123 ;;
   esac
   exit 0
 fi
-# docker compose -p NAME -f FILE VERB ...
-verb="$6"
+` + shimSkipFiles + `
 case "$verb" in
   config)
-    case "$7" in
+    case "$2" in
       -q) exit 0 ;;
-      --services) printf 'openvpn\novpn-admin\n'; exit 0 ;;
+      --services) ` + shimServices + `; exit 0 ;;
     esac
     printf 'services:\n  openvpn:\n    image: x\n'; exit 0 ;;
   build) exit "${SHIM_BUILD_RC:-0}" ;;

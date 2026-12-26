@@ -1,12 +1,12 @@
 package main
 
-// F-C, the upgrade.sh half (QA, report of t_58d6ecef on 9de66cf), and N2 (the guard decides from the running stack, not from a file).
-// scripts/upgrade.sh names one compose file, and a master that runs the sync proxy is started from two. Recreating openvpn from the base
-// file alone drops the proxy port and its fence and leaves the panel and the proxy in the old namespace, so the script refuses before it
-// does anything. N2: the first form of the guard asked whether docker-compose.sync-proxy.yaml EXISTS in the project dir. That file is tracked
-// in the repository, so every git checkout of it (the documented deployment: git clone and ./start.sh) was refused as a proxy master, and a
-// master started from a copy of the file kept elsewhere was not. The guard now asks the project's own containers (Compose labels) whether a
-// service "sync-proxy" exists.
+// The guard of scripts/upgrade.sh: whose containers are these, from which compose files were they started, and do they include the sync proxy?
+// It decides from the running stack (Compose labels), never from a file that lies in the project dir: docker-compose.sync-proxy.yaml is tracked in
+// this repository, so every git checkout has it, and most of them run no proxy (N2).
+//
+// From v0.7.4 the script takes several compose files (--compose-file once per file) and upgrades a master that runs the sync proxy. What it
+// refuses, before it changes anything: a list of files that is not the recorded one, in the recorded order (the guard, from one docker ps -a), and
+// a proxy container whose service none of the named files defines (the preflight, because only Compose can say what the files define).
 //
 // THE GUARD ROWS RUN AGAINST THE REAL DOCKER, NOT A MODEL OF IT. The first harness of this file was a shim that imitated "docker ps". It
 // imitated it wrongly in two ways that mattered, and four weakened guards (QA's B1, B2, B4, C4) passed every row because of it:
@@ -24,19 +24,24 @@ package main
 // The Go test image has no docker: mount the host's CLI and socket (see the card t_ba0c27e4 for the command).
 //
 // "Before any compose command" is a check of the recorded calls: every one of them is a "docker ps", none is a compose subcommand, and not
-// one file was written in the project dir. The rule these rows hold: a change that makes the guard WEAKER, or reads it in a way real docker
+// one file was written in the project dir. The one refusal that comes later, a proxy container that the files do not define, may use three
+// compose commands that only read (version, config -q, config --services), and the rows pin that list. The rule these rows hold: a change that makes the guard WEAKER, or reads it in a way real docker
 // answers differently, turns a row red (the weakened guards QA built are named at the rows that kill them).
 //
 // The second guard in the same read (the wrong-target guard, the rows at the end of this file): the named project's containers must come from
 // THIS checkout (the Compose labels working_dir and config_files), or the script refuses before any backup. Those rows use the same real
-// docker and the same wrapper; the one wrapper with a fault in it (guardFaultSecondReadWrapper) is for the row that needs the second read of
-// the sync-proxy guard to fail.
+// docker and the same wrapper; the one wrapper with a fault in it (guardFaultSecondReadWrapper) is for the row that needs the second read, the
+// one that asks whether the proxy container runs, to fail.
 //
-// Not covered here: a proxy service renamed away from "sync-proxy" is not seen (L5, a known limit of the guard, recorded in the release note).
+// ONE ROW MOUNTS A DIRECTORY of the test into a container (the live mounts of openvpn). In a test container the directory must be one the docker
+// daemon sees under the same path: set TMPDIR to a host directory that is mounted at the same path.
+//
+// Not covered here: with one compose file, a proxy service renamed away from "sync-proxy" is not seen (L5, a known limit of the guard, recorded
+// in the release note). With several files it is refused when it shares the network namespace of openvpn (the row of the third service).
 //
 // t_51640e0a: the guard accepts what it can PROVE is this checkout, and does not guess. The rows at the end of this file hold that: no option
-// waves a moved checkout through (its refusal teaches the symlink route and the remove-the-containers route), a stack started from several
-// compose files is refused (equality, not membership), and a file NAME is no proof, so the proxy checks run whatever the file is called.
+// waves a moved checkout through (its refusal teaches the symlink route and the remove-the-containers route), the recorded list of compose files
+// is compared by equality, not membership, and a file NAME is no proof, so the proxy checks run whatever the file is called.
 
 import (
 	"crypto/rand"
@@ -60,10 +65,10 @@ printf '%s\n' "docker $*" >> "$SHIM_CALLS"
 exec "$GUARD_REAL_DOCKER" "$@"
 `
 
-// the same wrapper for the whole-run rows (upgrade_v050_test.go's rig): "docker ps" is the real docker's, every other call is that rig's
+// the same wrapper for the whole-run rows (upgrade_v050_test.go's rig): "docker ps" and "docker inspect" are the real docker's, every other call is that rig's
 // stand-in (docker.up), which answers the compose calls of the later stages that no guard row is about
 const guardPsPassthrough = `#!/bin/sh
-if [ "$1" = "ps" ]; then
+if [ "$1" = "ps" ] || [ "$1" = "inspect" ]; then
   printf '%s\n' "docker $*" >> "$SHIM_CALLS"
   exec "$GUARD_REAL_DOCKER" "$@"
 fi
@@ -94,6 +99,21 @@ exit 99
 
 const guardOwnerLabel = "guardsh.owner"
 
+// the proxy overlay of the rows: like the shipped file it adds the service and needs the base file
+const guardProxyFile = "services:\n  sync-proxy:\n    image: z\n    network_mode: service:openvpn\n"
+
+// the words of the two refusals that are not the wrong-target one
+const (
+	proxyRefusal = "define no service 'sync-proxy'"
+	listRefusal  = "were started from the compose files '"
+)
+
+// both files of a proxy master, as arguments and as Compose records them
+var (
+	bothFiles  = []string{"--compose-file", "docker-compose.yaml", "--compose-file", "docker-compose.sync-proxy.yaml"}
+	bothLabels = "{proj}/docker-compose.yaml,{proj}/docker-compose.sync-proxy.yaml"
+)
+
 // how long checkDockerOrder waits for "docker ps" to show the state the row created
 const dockerSettle = 10 * time.Second
 
@@ -105,6 +125,8 @@ type guardContainer struct {
 	// the Compose labels that say where the stack was started (com.docker.compose.project.working_dir / .config_files); "" = the label is not
 	// set, as on a container Compose did not start. {proj} is the project dir of the run, {link} a symlink to it (see expandGuardPaths).
 	workingDir, configFiles string
+	// bind mounts, "SOURCE:TARGET" with an absolute SOURCE that exists (docker --mount, so a missing one fails the row and is not created)
+	mounts []string
 }
 
 func up(services ...string) []guardContainer {
@@ -149,17 +171,18 @@ func created(parts ...[]guardContainer) []guardContainer {
 }
 
 type guardOpts struct {
-	proxyFile      bool             // docker-compose.sync-proxy.yaml is in the project dir (every git checkout has it)
-	containers     []guardContainer // created in this order, on the real docker, in the project the script is given
-	psRC           string           // the rc of "docker ps": docker is installed but does not answer (the shim row)
-	noDocker       bool             // docker is not in PATH (the other shim row)
-	failPsWithoutA bool             // fault injection over the REAL docker: "docker ps" WITHOUT -a (the second guard read) exits 1; every other call is the real docker's
-	relDir         bool             // run from the directory above the project dir (so that "./proj" and "proj/" are real relative paths)
-	files          []string         // more files in the project dir (compose files the row names with --compose-file)
-	mkdirs         []string         // directories to create on this host before the run ({proj} and {link} expand): a recorded directory that EXISTS
-	lockDirs       []string         // directories (made by mkdirs) that get mode 000 before the run, restored by t.Cleanup: a recorded directory that stat cannot look at
-	env            []string         // more environment variables for the script (the script gets an otherwise empty one)
-	args           []string         // {proj} and {link} in them are the project dir and a symlink to it
+	proxyFile      bool              // docker-compose.sync-proxy.yaml is in the project dir (every git checkout has it)
+	containers     []guardContainer  // created in this order, on the real docker, in the project the script is given
+	psRC           string            // the rc of "docker ps": docker is installed but does not answer (the shim row)
+	noDocker       bool              // docker is not in PATH (the other shim row)
+	failPsWithoutA bool              // fault injection over the REAL docker: "docker ps" WITHOUT -a (the second guard read) exits 1; every other call is the real docker's
+	relDir         bool              // run from the directory above the project dir (so that "./proj" and "proj/" are real relative paths)
+	files          []string          // more files in the project dir (compose files the row names with --compose-file): a self-contained master
+	bodies         map[string]string // files in the project dir with this content, written last
+	mkdirs         []string          // directories to create on this host before the run ({proj} and {link} expand): a recorded directory that EXISTS
+	lockDirs       []string          // directories (made by mkdirs) that get mode 000 before the run, restored by t.Cleanup: a recorded directory that stat cannot look at
+	env            []string          // more environment variables for the script (the script gets an otherwise empty one)
+	args           []string          // {proj} and {link} in them are the project dir and a symlink to it
 }
 
 type guardRun struct {
@@ -290,6 +313,10 @@ func (l *guardLab) create(c guardContainer) {
 	}
 	if c.configFiles != "" {
 		args = append(args, "--label", "com.docker.compose.project.config_files="+c.configFiles)
+	}
+	for _, m := range c.mounts {
+		src, dst, _ := strings.Cut(m, ":")
+		args = append(args, "--mount", "type=bind,source="+src+",target="+dst)
 	}
 	l.dock(append(args, "alpine:3", "sleep", "600")...)
 	if c.stopped {
@@ -463,6 +490,10 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 		project = lab.project
 		var cs []guardContainer
 		for _, c := range o.containers {
+			// the name of a row is part of its temp dir, and Compose separates the recorded files with commas: a comma there is another label
+			if c.configFiles != "" && strings.Contains(proj, ",") {
+				t.Fatalf("the name of this row puts a comma into the project dir %s: rename the row", proj)
+			}
 			c.workingDir, c.configFiles = expand(c.workingDir), expand(c.configFiles)
 			cs = append(cs, c)
 		}
@@ -479,13 +510,24 @@ func runUpgradeGuard(t *testing.T, o guardOpts) guardRun {
 	if err := os.WriteFile(filepath.Join(proj, "docker-compose.yaml"), []byte("services:\n  openvpn:\n    image: x\n  ovpn-admin:\n    image: y\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// the data directories of the default mounts: a run that is not refused goes on to the plan, and one that the preflight refuses gets there
+	for _, d := range []string{"easyrsa_master", "ccd_master"} {
+		if err := os.Mkdir(filepath.Join(proj, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if o.proxyFile {
-		if err := os.WriteFile(filepath.Join(proj, "docker-compose.sync-proxy.yaml"), []byte("services:\n  sync-proxy:\n    image: z\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(proj, "docker-compose.sync-proxy.yaml"), []byte(guardProxyFile), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, f := range o.files {
 		if err := os.WriteFile(filepath.Join(proj, f), []byte("services:\n  openvpn:\n    image: x\n  ovpn-admin:\n    image: y\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, body := range o.bodies {
+		if err := os.WriteFile(filepath.Join(proj, f), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -597,16 +639,63 @@ func assertGuardReadsAreFormatReads(t *testing.T, calls []string) {
 	}
 }
 
-// assertRefusedBeforeAnyComposeCommand is the invariant of the old zero-docker-calls check, kept in its substance: the only docker calls
-// before the refusal are the read-only label read, no compose subcommand of any kind ran (up, down, stop, start, rm, create, recreate,
-// build, pull, run, and not even version or config), no backup dir exists and no file was written. stoppedHint says whether the
-// refusal must carry the L3 clause (every proxy container of the project is stopped) or must not (a proxy container runs).
-func assertRefusedBeforeAnyComposeCommand(t *testing.T, r guardRun, stoppedHint bool) {
+// the docker ps calls of a run: the guard's read and, when a container is the proxy, the read of the running ones
+func psCalls(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "docker ps ") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// assertRefusedForAProxyThatTheFilesDoNotDefine: a container of the project is the service sync-proxy, and the files of the run (as the message
+// lists them) define none. Before the refusal ran the guard's read, three compose commands that only read, and the read that tells a stopped
+// proxy from a running one; no plan was printed, no backup dir exists and no file was written. stoppedHint says whether the refusal must carry
+// the L3 clause (every proxy container of the project is stopped) or must not (a proxy container runs, or it cannot be told).
+func assertRefusedForAProxyThatTheFilesDoNotDefine(t *testing.T, r guardRun, stoppedHint bool, files string) {
 	t.Helper()
-	assertOnlyReadsBeforeTheRefusal(t, r)
-	for _, want := range []string{"service 'sync-proxy'", "docker-compose.sync-proxy.yaml", "runs the sync proxy", "cannot upgrade a master that runs the sync proxy in this version", `README.md under "Upgrading" by hand`, "Nothing was changed"} {
+	if r.rc != 1 {
+		t.Errorf("exit %d, want 1\n%s\n%s", r.rc, r.stdout, r.stderr)
+	}
+	dc := composeWords(r.project, strings.Split(files, ", ")...)
+	allowed := map[string]bool{"docker compose version": true, dc + "config -q": true, dc + "config --services": true}
+	seen := map[string]bool{}
+	for _, c := range r.calls {
+		if isComposeCall(c) {
+			seen[c] = true
+			if !allowed[c] {
+				t.Errorf("a compose command that is not version, config -q or config --services ran before the refusal: %q", c)
+			}
+		} else if !strings.HasPrefix(c, "docker ps ") || !callHasWord(c, "label=com.docker.compose.project="+r.project) {
+			t.Errorf("a docker call that is not a read of the project's containers ran before the refusal: %q", c)
+		}
+	}
+	if len(seen) != len(allowed) {
+		t.Errorf("the refusal is Compose's answer about the files: want the calls %v, got %v", allowed, r.calls)
+	}
+	ps := psCalls(r.calls)
+	assertGuardReadsAreFormatReads(t, ps)
+	if len(ps) != 2 || !callHasWord(ps[0], "-a", "--all") || callHasWord(ps[len(ps)-1], "-a", "--all") {
+		t.Errorf("want two reads, the project's containers (-a) and then the running ones: %v", ps)
+	}
+	if strings.Contains(r.stdout, "== Plan") {
+		t.Errorf("the plan was printed before the refusal:\n%s", r.stdout)
+	}
+	if !reflect.DeepEqual(r.filesBefore, r.now) {
+		t.Errorf("a file or directory was written in the project dir before the refusal (backups/ included):\nbefore %v\nafter  %v", r.filesBefore, r.now)
+	}
+	for _, want := range []string{"found a container of the compose project '" + r.project + "' for the service 'sync-proxy'", "so this master runs the sync proxy",
+		"the compose files of this run (" + files + ") " + proxyRefusal, "would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace",
+		"--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml", "Nothing was changed."} {
 		if !strings.Contains(r.stderr, want) {
 			t.Errorf("the message does not say %q:\n%s", want, r.stderr)
+		}
+	}
+	for _, bad := range []string{listRefusal, "were not started from this checkout"} {
+		if strings.Contains(r.stderr, bad) {
+			t.Errorf("the refusal is told as another one (%q):\n%s", bad, r.stderr)
 		}
 	}
 	if stoppedHint {
@@ -622,7 +711,7 @@ func assertRefusedBeforeAnyComposeCommand(t *testing.T, r guardRun, stoppedHint 
 	}
 }
 
-// assertOnlyReadsBeforeTheRefusal holds for EVERY refusal of the guard, the sync-proxy one and the wrong-target one: the script stopped
+// assertOnlyReadsBeforeTheRefusal holds for EVERY refusal of the guard, the wrong-target one and the one of the list of files: the script stopped
 // (rc != 0), docker was asked, and everything it asked was the read-only "docker ps" scoped to the project with --format (never a compose
 // subcommand, never a verb that changes a container), and not one file or directory was written in the project dir (backups/ included).
 func assertOnlyReadsBeforeTheRefusal(t *testing.T, r guardRun) {
@@ -682,25 +771,26 @@ func assertRefusedAsAnotherCheckout(t *testing.T, r guardRun, actual ...string) 
 			t.Errorf("the message does not say %q:\n%s", w, r.stderr)
 		}
 	}
-	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("the wrong-target refusal is told as a sync-proxy refusal:\n%s", r.stderr)
+	for _, bad := range []string{proxyRefusal, listRefusal} {
+		if strings.Contains(r.stderr, bad) {
+			t.Errorf("the wrong-target refusal is told as another one (%q):\n%s", bad, r.stderr)
+		}
 	}
 }
 
-// the script went on: no refusal of either guard, and it reached its first compose call
+// the script went on: no refusal of the guard or of the proxy check, and the dry run printed its plan and ended with 0
 func assertNotRefused(t *testing.T, r guardRun, what string) {
 	t.Helper()
-	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("%s: the guard refused:\n%s", what, r.stderr)
-	}
-	if strings.Contains(r.stderr, "were not started from this checkout") {
-		t.Errorf("%s: the wrong-target guard refused:\n%s", what, r.stderr)
-	}
-	if strings.Contains(r.stderr, "were started from several compose files") {
-		t.Errorf("%s: the several-compose-files guard refused:\n%s", what, r.stderr)
+	for _, bad := range []string{proxyRefusal, listRefusal, "were not started from this checkout"} {
+		if strings.Contains(r.stderr, bad) {
+			t.Errorf("%s: refused (%q):\n%s", what, bad, r.stderr)
+		}
 	}
 	if callIndex(r.calls, "compose version") < 0 {
 		t.Errorf("%s: the script never reached its first compose call (compose version): %v\n%s", what, r.calls, r.stderr)
+	}
+	if r.rc != 0 || !strings.Contains(r.stdout, "== Plan") {
+		t.Errorf("%s: the run did not reach the plan, rc %d:\n%s\n%s", what, r.rc, r.stdout, r.stderr)
 	}
 }
 
@@ -791,30 +881,41 @@ func TestUpgradeSh_TheLabRemovesEveryContainerItCreated(t *testing.T) {
 
 // ---- the rows
 
-// row 3
-func TestUpgradeSh_RefusesAMasterThatRunsTheSyncProxyBeforeAnyComposeCommand(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
+// row 3, INVERTED in v0.7.4 (it was ...RefusesAMasterThatRunsTheSyncProxyBeforeAnyComposeCommand): a proxy master with both files named goes on to
+// the plan, and the plan recreates the panel and the proxy together after openvpn
+func TestUpgradeSh_AMasterThatRunsTheSyncProxyIsUpgradedWithBothFiles(t *testing.T) {
+	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: startedFrom("{proj}", bothLabels, up("openvpn", "ovpn-admin", "sync-proxy")), args: bothFiles})
+	assertNotRefused(t, r, "a proxy master, both files named")
+	files := []string{"docker-compose.yaml", "docker-compose.sync-proxy.yaml"}
+	assertEveryComposeCallCarriesTheList(t, r.calls, r.project, files...)
+	assertEveryPrintedCommandCarriesTheList(t, r.stdout, r.project, files...)
+	dc := composeWords(r.project, files...)
+	for _, w := range []string{
+		"compose files: docker-compose.yaml, docker-compose.sync-proxy.yaml (merged in this order)\n",
+		"start:         " + dc + "up -d --no-deps openvpn\n               wait for the management interface for up to 180s (probe below)\n               " +
+			dc + "up -d --no-deps --force-recreate ovpn-admin sync-proxy\nsync proxy:    ovpn-admin and sync-proxy are recreated together after openvpn, so that both join its new network namespace. " +
+			"Not in the backup: the proxy's configuration file and TLS directory (OVPN_SYNC_PROXY_CONF, OVPN_SYNC_TLS_DIR)\n",
+	} {
+		if !strings.Contains(r.stdout, w) {
+			t.Errorf("the plan lacks %q:\n%s", w, r.stdout)
+		}
+	}
+	if strings.Contains(r.stdout, proxyIsCreated) {
+		t.Errorf("a running proxy is told as one that does not run:\n%s", r.stdout)
+	}
+	// the file is in use, so no line calls it unused
+	if strings.Contains(r.stdout, "does not use it") {
+		t.Errorf("the note about an unused proxy file is printed for a run that names it:\n%s", r.stdout)
+	}
 }
 
-// row 4 (N2 point 4): a master started from a copy of the proxy file kept outside the project dir
-func TestUpgradeSh_RefusesARunningSyncProxyEvenWhenTheFileIsNotInTheProjectDir(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: false, containers: up("openvpn", "ovpn-admin", "sync-proxy")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
-}
+// what the plan says when no container of the proxy runs
+const proxyIsCreated = "               no running sync-proxy container was found: this run creates and starts it\n"
 
 // row 1 (N2, the defect): a git checkout has the tracked file, and the master it deploys usually does not run the proxy
 func TestUpgradeSh_ACheckoutWithTheTrackedProxyFileAndNoProxyContainerIsNotRefused(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin")})
-	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("the guard refused a checkout whose stack has no sync-proxy service:\n%s", r.stderr)
-	}
-	if !strings.Contains(r.stdout, "== Preflight") {
-		t.Errorf("the script did not reach the preflight:\nstdout: %s\nstderr: %s", r.stdout, r.stderr)
-	}
-	if callIndex(r.calls, "compose version") < 0 {
-		t.Errorf("the script never reached its first compose call (compose version): %v\n%s", r.calls, r.stderr)
-	}
+	assertNotRefused(t, r, "a checkout whose stack has no sync-proxy service")
 	// one line, so the operator is not surprised that a file in the directory is not used: true here, the stack exists and none of its
 	// containers is the proxy
 	if !strings.Contains(r.stdout, "docker-compose.sync-proxy.yaml is in the project dir, but no container of the project '"+r.project+"' is the sync-proxy service") ||
@@ -826,44 +927,95 @@ func TestUpgradeSh_ACheckoutWithTheTrackedProxyFileAndNoProxyContainerIsNotRefus
 // ---- the order rows. Real docker lists the NEWEST container first; these rows put the proxy at every position of the read, because a
 // guard that looks at one line only (or skips one) is right at some positions and wrong at the others.
 
-// the proxy is created FIRST, so docker lists it LAST: openvpn, sync-proxy. A guard that reads only the first line (head -n 1) misses it.
-func TestUpgradeSh_AProxyThatIsTheLastLineOfTheReadIsRefused(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("sync-proxy", "openvpn", "ovpn-admin")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
-}
-
-// the proxy is created LAST, so docker lists it FIRST. MUTANT B1 ([[ "${PROJECT_SERVICES##*$'\n'}" == sync-proxy ]], the last line only)
-// and MUTANT B2 (tail -n +2 | grep -qx, the first line skipped as a header) both miss it, and the old shim, which listed oldest first and
-// put the proxy last, let both pass.
-func TestUpgradeSh_AProxyThatIsTheFirstLineOfTheReadIsRefused(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
-}
-
-// the proxy is neither first nor last: ovpn-admin, sync-proxy, openvpn. MUTANT B1 (last line only) misses it; so does any first-line-only read.
-func TestUpgradeSh_AProxyInTheMiddleOfTheReadIsRefused(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("openvpn", "sync-proxy", "ovpn-admin")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
-}
-
-// the proxy is the only line: a read that skips the first line as a header (MUTANT B2) sees nothing
-func TestUpgradeSh_AProxyThatIsTheOnlyContainerIsRefused(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("sync-proxy")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
-}
-
-// the same positions for a STOPPED proxy, which only the -a read sees
-func TestUpgradeSh_AStoppedProxyIsRefusedAtEveryPositionOfTheRead(t *testing.T) {
-	for name, cs := range map[string][]guardContainer{
-		"first line":  created(up("openvpn"), up("ovpn-admin"), down("sync-proxy")),
-		"middle":      created(up("openvpn"), down("sync-proxy"), up("ovpn-admin")),
-		"last line":   created(down("sync-proxy"), up("openvpn"), up("ovpn-admin")),
-		"only":        down("sync-proxy"),
-		"running too": created(down("sync-proxy"), up("openvpn"), up("sync-proxy")),
+// The proxy rows without labels (a container that Compose did not start, an old Compose), one-file runs: the guard cannot compare a list, and the
+// files define no service sync-proxy, so the preflight refuses. One row per position of the proxy in the read, running and stopped: MUTANT B1 (the
+// last line only) misses the first, the middle and "only" is what a read that skips the first line as a header (MUTANT B2) misses, and
+// head -n 1 misses the last. It replaces the rows of the v0.7.3 refusal, one test per position, and the rows of the file's name.
+func TestUpgradeSh_AProxyContainerWithFilesThatDefineNoProxyIsRefused(t *testing.T) {
+	const base = "docker-compose.yaml"
+	named := []string{"--compose-file", "docker-compose.sync-proxy.yaml"}
+	for name, rw := range map[string]struct {
+		o       guardOpts
+		stopped bool   // every proxy container is stopped: the refusal carries the hint
+		files   string // the files as the message names them
+	}{
+		// docker lists the newest first: the container that is created last is the first line
+		"first line of the read": {guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")}, false, base},
+		"middle of the read":     {guardOpts{proxyFile: true, containers: up("openvpn", "sync-proxy", "ovpn-admin")}, false, base},
+		"last line of the read":  {guardOpts{proxyFile: true, containers: up("sync-proxy", "openvpn", "ovpn-admin")}, false, base},
+		"the only container":     {guardOpts{proxyFile: true, containers: up("sync-proxy")}, false, base},
+		"stopped, first line":    {guardOpts{proxyFile: true, containers: created(up("openvpn"), up("ovpn-admin"), down("sync-proxy"))}, true, base},
+		"stopped, middle":        {guardOpts{proxyFile: true, containers: created(up("openvpn"), down("sync-proxy"), up("ovpn-admin"))}, true, base},
+		"stopped, last line":     {guardOpts{proxyFile: true, containers: created(down("sync-proxy"), up("openvpn"), up("ovpn-admin"))}, true, base},
+		"stopped, only":          {guardOpts{proxyFile: true, containers: down("sync-proxy")}, true, base},
+		"stopped and running":    {guardOpts{proxyFile: true, containers: created(down("sync-proxy"), up("openvpn"), up("sync-proxy"))}, false, base},
+		// a master started from a copy of the proxy file kept outside the project dir
+		"the proxy file is not in the project dir": {guardOpts{containers: up("openvpn", "ovpn-admin", "sync-proxy")}, false, base},
+		"a custom file": {guardOpts{proxyFile: true, files: []string{"docker-compose.custom.yaml"}, args: []string{"--compose-file", "docker-compose.custom.yaml"},
+			containers: up("openvpn", "ovpn-admin", "sync-proxy")}, false, "docker-compose.custom.yaml"},
+		// a file NAME proves nothing: a valid, self-contained compose file that is called like the overlay and defines no proxy (QA's shape)
+		"a self-contained file of the overlay's name": {guardOpts{files: []string{"docker-compose.sync-proxy.yaml"}, args: named,
+			containers: up("openvpn", "ovpn-admin", "sync-proxy")}, false, "docker-compose.sync-proxy.yaml"},
+		"the same, stopped proxy": {guardOpts{files: []string{"docker-compose.sync-proxy.yaml"}, args: named,
+			containers: created(up("openvpn", "ovpn-admin"), down("sync-proxy"))}, true, "docker-compose.sync-proxy.yaml"},
+		// ... and with labels that say exactly this run's one file: the guard has nothing to refuse, the files still define no proxy
+		"the same, labelled as this checkout's": {guardOpts{files: []string{"docker-compose.sync-proxy.yaml"}, args: named,
+			containers: startedFrom("{proj}", "{proj}/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))}, false, "docker-compose.sync-proxy.yaml"},
+		"two files that define no proxy": {guardOpts{files: []string{"docker-compose.custom.yaml"}, args: []string{"--compose-file", base, "--compose-file", "docker-compose.custom.yaml"},
+			containers: up("ovpn-admin", "sync-proxy")}, false, base + ", docker-compose.custom.yaml"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: cs})
-			assertRefusedBeforeAnyComposeCommand(t, r, name != "running too")
+			r := runUpgradeGuard(t, rw.o)
+			if strings.Contains(rw.files, ", ") {
+				// several files: one more read, whether there is an openvpn container whose mounts can be compared (there is none here)
+				r.calls = dropCalls(r.calls, "label=com.docker.compose.service=openvpn")
+			}
+			assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, rw.stopped, rw.files)
+		})
+	}
+	// the overlay alone defines the proxy and no openvpn: refused as before, as a file that is not a master's, with nothing changed
+	r := runUpgradeGuard(t, guardOpts{bodies: map[string]string{"docker-compose.sync-proxy.yaml": "services:\n  sync-proxy:\n    image: z\n"}, containers: up("openvpn", "sync-proxy"), args: named})
+	if r.rc != 1 || !strings.Contains(r.stderr, "docker-compose.sync-proxy.yaml has no 'openvpn' and 'ovpn-admin' services (found: sync-proxy") || !reflect.DeepEqual(r.filesBefore, r.now) {
+		t.Errorf("the overlay alone: rc %d\n%s", r.rc, r.stderr)
+	}
+}
+
+// dropCalls returns the calls without the ones that have the word
+func dropCalls(calls []string, word string) []string {
+	var out []string
+	for _, c := range calls {
+		if !callHasWord(c, word) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// INVERTED in v0.7.4 (it was ...AStoppedSyncProxyIsRefusedToo and ...AStoppedProxyIsRefusedAtEveryPositionOfTheRead): with both files named a
+// stopped proxy, or none at all, is no reason to stop. The files define the service, the run creates or starts it, and the plan says so. The
+// positions stay as rows, because the plan's line depends on the same read.
+func TestUpgradeSh_AStoppedProxyIsStartedNotRefused(t *testing.T) {
+	of := func(cs []guardContainer) []guardContainer { return startedFrom("{proj}", bothLabels, cs) }
+	for name, rw := range map[string]struct {
+		cs      []guardContainer
+		creates bool
+	}{
+		"first line":    {created(of(up("openvpn", "ovpn-admin")), of(down("sync-proxy"))), true},
+		"middle":        {created(of(up("openvpn")), of(down("sync-proxy")), of(up("ovpn-admin"))), true},
+		"last line":     {created(of(down("sync-proxy")), of(up("openvpn", "ovpn-admin"))), true},
+		"only":          {of(down("sync-proxy")), true},
+		"never created": {of(up("openvpn", "ovpn-admin")), true},
+		"running too":   {created(of(down("sync-proxy")), of(up("openvpn", "sync-proxy"))), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: rw.cs, args: bothFiles})
+			assertNotRefused(t, r, name)
+			if got := strings.Contains(r.stdout, proxyIsCreated); got != rw.creates {
+				t.Errorf("the plan says that the proxy is created and started: %v, want %v\n%s", got, rw.creates, r.stdout)
+			}
+			if !strings.Contains(r.stdout, "up -d --no-deps --force-recreate ovpn-admin sync-proxy") {
+				t.Errorf("the plan does not start the proxy:\n%s", r.stdout)
+			}
 		})
 	}
 }
@@ -880,16 +1032,17 @@ func TestUpgradeSh_TheGuardReadsAskForFormatAndNeverForQuiet(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: cs})
-			assertRefusedBeforeAnyComposeCommand(t, r, name == "stopped proxy")
-			if len(r.calls) != 2 {
+			assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, name == "stopped proxy", "docker-compose.yaml")
+			ps := psCalls(r.calls)
+			if len(ps) != 2 {
 				t.Fatalf("a refusal makes exactly two read-only reads (the project's containers, then the running ones): %v", r.calls)
 			}
-			assertGuardReadsAreFormatReads(t, r.calls)
-			if !callHasWord(r.calls[0], "-a", "--all") {
-				t.Errorf("the first read does not ask for stopped containers (-a or --all): %q", r.calls[0])
+			assertGuardReadsAreFormatReads(t, ps)
+			if ps[0] != r.calls[0] || !callHasWord(ps[0], "-a", "--all") {
+				t.Errorf("the first call of the run must be the read that asks for stopped containers too (-a or --all): %v", r.calls)
 			}
-			if callHasWord(r.calls[1], "-a", "--all") || callAsksQuiet(r.calls[1]) {
-				t.Errorf("the second read must list the RUNNING containers only (no -a, no -q): %q", r.calls[1])
+			if callHasWord(ps[1], "-a", "--all") || callAsksQuiet(ps[1]) {
+				t.Errorf("the second read must list the RUNNING containers only (no -a, no -q): %q", ps[1])
 			}
 		})
 	}
@@ -924,30 +1077,23 @@ func TestUpgradeSh_ServicesThatOnlyLookLikeTheProxyAreNotTheSyncProxy(t *testing
 }
 
 // the second half of B11: SYNC-PROXY next to the real sync-proxy. The real one is what refuses.
-func TestUpgradeSh_TheRealProxyIsRefusedNextToAServiceNamedInCapitals(t *testing.T) {
+func TestUpgradeSh_TheRealProxyIsSeenNextToAServiceNamedInCapitals(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("SYNC-PROXY", "sync-proxy", "openvpn")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
+	assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, false, "docker-compose.yaml")
 }
 
 // MUTANT B11 on the second read: a RUNNING SYNC-PROXY is not the proxy, so the proxy that is stopped is still the only proxy, and the L3
 // clause (every proxy container is stopped) is true. A case-insensitive second read counts the capitals as running and drops the clause.
 func TestUpgradeSh_AStoppedProxyNextToARunningServiceNamedInCapitalsStillGetsTheHint(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn", "SYNC-PROXY"), down("sync-proxy"))})
-	assertRefusedBeforeAnyComposeCommand(t, r, true)
+	assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, true, "docker-compose.yaml")
 }
 
-// MUTANT "docker ps" without -a: a stopped proxy is invisible, and the script goes on and recreates openvpn under a proxy that will be
-// started again in the old namespace. The message names the way out, because the stopped container is what stops the script.
-func TestUpgradeSh_AStoppedSyncProxyIsRefusedToo(t *testing.T) {
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn"), down("sync-proxy"))})
-	// L3 is checked inside: every proxy container of the project is stopped, so the refusal says that and that docker rm clears it
-	assertRefusedBeforeAnyComposeCommand(t, r, true)
-}
-
-// MUTANT "docker ps" without -a, read from the record instead of the outcome: the call that decides asks for stopped containers as well
+// MUTANT "docker ps" without -a: a stopped proxy is invisible, and with files that define no proxy the script goes on and recreates openvpn under
+// a proxy that will be started again in the old namespace. Read from the record as well as from the outcome.
 func TestUpgradeSh_TheGuardReadAsksForStoppedContainersToo(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn"), down("sync-proxy"))})
-	assertRefusedBeforeAnyComposeCommand(t, r, true)
+	assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, true, "docker-compose.yaml")
 	if len(r.calls) == 0 || !callHasWord(r.calls[0], "-a", "--all") {
 		t.Errorf("the first docker call, the guard's read, does not ask for stopped containers (-a or --all): %v", r.calls)
 	}
@@ -957,7 +1103,7 @@ func TestUpgradeSh_TheGuardReadAsksForStoppedContainersToo(t *testing.T) {
 // answer must come from the service label, and the record proves which field the guard asked for.
 func TestUpgradeSh_TheGuardAsksForTheServiceLabelNotTheContainerName(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")})
-	assertRefusedBeforeAnyComposeCommand(t, r, false)
+	assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, false, "docker-compose.yaml")
 	if len(r.calls) == 0 || !strings.Contains(r.calls[0], "com.docker.compose.service") {
 		t.Errorf("the guard's read does not ask for the service label (com.docker.compose.service): %v", r.calls)
 	}
@@ -978,7 +1124,7 @@ func TestUpgradeSh_NoRemoveAdviceWhileAnyProxyContainerRuns(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: cs})
-			assertRefusedBeforeAnyComposeCommand(t, r, false)
+			assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, false, "docker-compose.yaml")
 		})
 	}
 }
@@ -1034,7 +1180,7 @@ func TestUpgradeSh_NoContainersOfTheProjectIsNotRefusedAndPreflightWarns(t *test
 			r, l := newRealPsRig(t)
 			l.createAll(others)
 			rc, stdout, stderr, _ := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project)
-			if rc != 0 || strings.Contains(stderr, "cannot upgrade a master that runs the sync proxy") {
+			if rc != 0 || strings.Contains(stderr, proxyRefusal) {
 				t.Errorf("%s: refused or failed, rc %d:\n%s", name, rc, stderr)
 			}
 			if !strings.Contains(stdout, "== Plan") {
@@ -1094,7 +1240,7 @@ func TestUpgradeSh_WithNoDockerInPathTheScriptStopsAtPreflightAndChangesNothing(
 	if !strings.Contains(r.stderr, "docker is not installed or not in PATH") {
 		t.Errorf("the script did not stop at its docker check:\n%s", r.stderr)
 	}
-	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
+	if strings.Contains(r.stderr, proxyRefusal) {
 		t.Errorf("the guard fired with no docker to ask:\n%s", r.stderr)
 	}
 	if len(r.calls) != 0 {
@@ -1103,34 +1249,6 @@ func TestUpgradeSh_WithNoDockerInPathTheScriptStopsAtPreflightAndChangesNothing(
 	if !reflect.DeepEqual(r.filesBefore, r.now) {
 		t.Errorf("a file was written in the project dir:\nbefore %v\nafter  %v", r.filesBefore, r.now)
 	}
-}
-
-// row 6, INVERTED on purpose (t_51640e0a): this row used to say that naming docker-compose.sync-proxy.yaml with --compose-file switches the
-// proxy guard off, "the operator's own single-file choice". That carve-out was a FILENAME test, and a file name proves nothing about the
-// stack: QA named a valid, self-contained Compose file docker-compose.sync-proxy.yaml, with a live sync-proxy service in the project, and
-// the script recreated openvpn under the running proxy. The proxy checks now run whatever the compose file is called, so the same run is
-// REFUSED by the proxy guard, before any compose command. (The stock overlay cannot be a one-file stack anyway: it has no openvpn image.)
-func TestUpgradeSh_TheProxyFileNamedByComposeFileIsRefusedLikeAnyOtherFileWhenAProxyRuns(t *testing.T) {
-	named := []string{"--compose-file", "docker-compose.sync-proxy.yaml"}
-	for name, o := range map[string]guardOpts{
-		// the stock shape: the tracked overlay file is in the project dir
-		"the tracked overlay file, a running proxy": {proxyFile: true, containers: up("openvpn", "sync-proxy"), args: named},
-		// QA's shape: a valid, self-contained compose file with exactly this basename, and the stack's own labels
-		"a self-contained file of that name, labelled as this checkout's": {files: []string{"docker-compose.sync-proxy.yaml"},
-			containers: startedFrom("{proj}", "{proj}/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin", "sync-proxy")), args: named},
-		"a self-contained file of that name, no labels": {files: []string{"docker-compose.sync-proxy.yaml"}, containers: up("openvpn", "ovpn-admin", "sync-proxy"), args: named},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := runUpgradeGuard(t, o)
-			assertRefusedBeforeAnyComposeCommand(t, r, false)
-			if !strings.Contains(r.stderr, "names only docker-compose.sync-proxy.yaml") {
-				t.Errorf("the refusal does not say that the run names only the proxy file:\n%s", r.stderr)
-			}
-		})
-	}
-	// a stopped proxy is refused under that name too, with the hint that only a stopped one gets
-	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn"), down("sync-proxy")), args: named})
-	assertRefusedBeforeAnyComposeCommand(t, r, true)
 }
 
 // the same carve-out also switched off the "docker does not answer" stop: a run that named the proxy file never asked docker here, and
@@ -1164,13 +1282,7 @@ func TestUpgradeSh_ANamedProxyFileWithNoProxyContainerIsNotRefusedAndTheNoteDoes
 
 func TestUpgradeSh_WithoutTheProxyFileTheNormalPathRunsAsBefore(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: false, containers: up("openvpn", "ovpn-admin")})
-	if strings.Contains(r.stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("the guard fired with no proxy file:\n%s", r.stderr)
-	}
-	// the label read comes first, then the normal path's first docker call
-	if callIndex(r.calls, "compose version") < 0 {
-		t.Errorf("the normal path did not reach its first docker call (compose version): %v\n%s", r.calls, r.stderr)
-	}
+	assertNotRefused(t, r, "no proxy file, no proxy")
 	if strings.Contains(r.stdout, "is in the project dir, but no container") {
 		t.Errorf("the 'file is present but not in use' line was printed with no proxy file:\n%s", r.stdout)
 	}
@@ -1184,8 +1296,8 @@ func TestUpgradeSh_ACheckoutWithTheTrackedProxyFileReachesThePlanOnADryRun(t *te
 	if rc != 0 {
 		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
 	}
-	if strings.Contains(stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("the guard refused:\n%s", stderr)
+	if strings.Contains(stderr, proxyRefusal) {
+		t.Errorf("refused:\n%s", stderr)
 	}
 	if !strings.Contains(stdout, "== Plan") || !strings.Contains(stdout, "tls-crypt-v2-init.sh") {
 		t.Errorf("the run did not reach the plan:\n%s", stdout)
@@ -1263,10 +1375,16 @@ func TestUpgradeSh_OneForeignContainerAnywhereInTheReadIsRefused(t *testing.T) {
 	}
 }
 
-// the wrong stack is told as the wrong stack, whatever else it runs: the proxy refusal would say "this master runs the sync proxy" of a
-// master that is somebody else's
+// the wrong stack is told as the wrong stack, whatever else it runs, and also when this run names both files of a proxy master
 func TestUpgradeSh_AnotherStacksProxyIsTheWrongTargetNotTheSyncProxyRefusal(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))})
+	assertRefusedAsAnotherCheckout(t, r, otherStackDir)
+	r = runUpgradeGuard(t, guardOpts{proxyFile: true, args: bothFiles,
+		containers: startedFrom(otherStackDir, otherStackDir+"/docker-compose.yaml,"+otherStackDir+"/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))})
+	assertRefusedAsAnotherCheckout(t, r, "with the compose files '"+otherStackDir+"/docker-compose.yaml,"+otherStackDir+"/docker-compose.sync-proxy.yaml'",
+		"the compose files '{proj}/docker-compose.yaml,{proj}/docker-compose.sync-proxy.yaml'")
+	// a container of another stack is the more important thing to say, also after a container whose list differs (docker lists the newest first)
+	r = runUpgradeGuard(t, guardOpts{proxyFile: true, args: bothFiles, containers: created(startedFrom(otherStackDir, "", up("openvpn")), ownStack(up("ovpn-admin")))})
 	assertRefusedAsAnotherCheckout(t, r, otherStackDir)
 }
 
@@ -1337,9 +1455,8 @@ func TestUpgradeSh_TheSameDirectoryByAnotherPathIsNotRefused(t *testing.T) {
 
 // --compose-file naming another file is not a mismatch when the stack WAS started from that file. CHANGED on purpose (t_51640e0a): this row
 // also held that a run whose file is ONE OF several recorded files is not refused ("the named file is one of several", "... the second of
-// several"). That was membership, and it let a stack started from a base file and an overlay be recreated from the base file alone (compose()
-// passes one -f): those two rows moved to the refusal rows below (TheStackStartedFromSeveralComposeFilesIsRefused...). What stays here is
-// the single-file case.
+// several"). That was membership, and it let a stack started from a base file and an overlay be recreated from the base file alone: those two rows
+// moved to the refusal rows below (AOneFileRunAgainstAStackOfSeveralFilesIsRefused). What stays here is the single-file case.
 func TestUpgradeSh_TheComposeFileTheStackWasStartedFromIsNotRefused(t *testing.T) {
 	for name, o := range map[string]guardOpts{
 		"the stack was started from the named file": {files: []string{"docker-compose.other.yaml"}, args: []string{"--compose-file", "docker-compose.other.yaml"},
@@ -1371,7 +1488,7 @@ func TestUpgradeSh_ACheckoutWithItsOwnLabelsReachesThePlanOnADryRun(t *testing.T
 	if rc != 0 {
 		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
 	}
-	if strings.Contains(stderr, "were not started from this checkout") || strings.Contains(stderr, "cannot upgrade a master that runs the sync proxy") {
+	if strings.Contains(stderr, "were not started from this checkout") || strings.Contains(stderr, proxyRefusal) {
 		t.Errorf("the guard refused:\n%s", stderr)
 	}
 	if !strings.Contains(stdout, "== Plan") || !strings.Contains(stdout, "tls-crypt-v2-init.sh") {
@@ -1413,53 +1530,14 @@ func TestUpgradeSh_AWholeRunAgainstAnotherStacksContainersStopsBeforeThePlan(t *
 
 // ---- the refusal of the sync proxy says what it claims (QA's C1 and C2, and the message that no row held)
 
-// What the operator must read: the CAUSE (a container of the service sync-proxy exists in the project), BOTH compose files (the proxy file
-// the master needs and the file this run names), the project, and that nothing was changed. Key phrases only, so an honest rewording is not a
-// failure. docker-compose.yaml is not a substring of docker-compose.sync-proxy.yaml, so each file is asserted on its own; and a custom
-// --compose-file is named as given, not as the default.
-func TestUpgradeSh_TheSyncProxyRefusalNamesTheCauseBothComposeFilesAndThatNothingChanged(t *testing.T) {
-	for name, o := range map[string]struct {
-		opts  guardOpts
-		named string
-	}{
-		"the default file": {guardOpts{proxyFile: true, containers: up("openvpn", "ovpn-admin", "sync-proxy")}, "docker-compose.yaml"},
-		"a custom file": {guardOpts{proxyFile: true, files: []string{"docker-compose.custom.yaml"}, args: []string{"--compose-file", "docker-compose.custom.yaml"},
-			containers: up("openvpn", "ovpn-admin", "sync-proxy")}, "docker-compose.custom.yaml"},
-		// a real proxy master as Compose labels it: started from both files in this directory. The wrong-target guard must let it through to
-		// the proxy refusal, which is the one that explains it.
-		"a proxy master with its Compose labels": {guardOpts{proxyFile: true,
-			containers: startedFrom("{proj}", "{proj}/docker-compose.yaml,{proj}/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin", "sync-proxy"))}, "docker-compose.yaml"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := runUpgradeGuard(t, o.opts)
-			assertRefusedBeforeAnyComposeCommand(t, r, false)
-			for _, want := range []string{
-				"'" + r.project + "'",            // the project
-				"service 'sync-proxy'",           // the cause
-				"docker-compose.sync-proxy.yaml", // the file the proxy master needs
-				o.named,                          // the file this run names
-				"names only " + o.named,          // ... as the one file it names
-				"Nothing was changed.",
-			} {
-				if !strings.Contains(r.stderr, want) {
-					t.Errorf("the sync-proxy refusal does not say %q:\n%s", want, r.stderr)
-				}
-			}
-			if strings.Contains(r.stderr, "were not started from this checkout") {
-				t.Errorf("a proxy master of this checkout is told it is another stack:\n%s", r.stderr)
-			}
-		})
-	}
-}
-
 // QA's C2: the hint for a stopped proxy is true when no RUNNING container is the proxy. A running service whose name only CONTAINS sync-proxy
 // (sync-proxy-2) is not the proxy, so with the proxy stopped the hint is still required. A substring match on the second read drops it.
 func TestUpgradeSh_AStoppedProxyNextToARunningNearNameStillGetsTheHint(t *testing.T) {
 	r := runUpgradeGuard(t, guardOpts{proxyFile: true, containers: created(up("openvpn", "sync-proxy-2"), down("sync-proxy"))})
-	assertRefusedBeforeAnyComposeCommand(t, r, true)
+	assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, true, "docker-compose.yaml")
 }
 
-// QA's C1: when the SECOND read (the running containers, for the hint) fails, the refusal stands, with its whole message, and without the
+// QA's C1: when the SECOND read (the running containers, for the hint; since v0.7.4 it is made by the preflight) fails, the refusal stands, with its whole message, and without the
 // hint (the script cannot tell that the proxy is stopped). Left unguarded, "set -e" ends the script at the bare assignment: exit 1 with an
 // EMPTY error line, no reason given. Real docker cannot fail the second read on demand, so the ONE fault is injected: the wrapper of this
 // row is the real docker, except that "docker ps" without -a exits 1.
@@ -1470,11 +1548,11 @@ func TestUpgradeSh_WhenTheSecondReadFailsTheProxyRefusalStillStandsWithItsMessag
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := runUpgradeGuard(t, guardOpts{proxyFile: true, failPsWithoutA: true, containers: cs})
-			if len(r.calls) != 2 || callHasWord(r.calls[1], "-a", "--all") {
-				t.Fatalf("the row's premise: the guard makes its first read (ps -a) and then the second one (ps, which the wrapper fails): %v", r.calls)
+			if ps := psCalls(r.calls); len(ps) != 2 || callHasWord(ps[1], "-a", "--all") {
+				t.Fatalf("the row's premise: the guard makes its first read (ps -a) and the preflight the second one (ps, which the wrapper fails): %v", r.calls)
 			}
 			// no hint: the refusal does not know the proxy is stopped, and says nothing of removing it
-			assertRefusedBeforeAnyComposeCommand(t, r, false)
+			assertRefusedForAProxyThatTheFilesDoNotDefine(t, r, false, "docker-compose.yaml")
 		})
 	}
 }
@@ -1487,8 +1565,8 @@ func TestUpgradeSh_WhenTheSecondReadFailsTheProxyRefusalStillStandsWithItsMessag
 //     absent or relative-only file list, and read "cannot stat" as "gone". It is deleted, with no alias, variable or config key. The
 //     refusal teaches the two deliberate routes instead: the old path put back as a symlink to this checkout (the operator saying "same
 //     place"), or the old containers removed. And that a running container keeps its binds even when its directory is gone.
-//  2. A stack started from several compose files. The rule was membership (this run's file is one of the recorded ones); compose() passes
-//     ONE -f, so up -d recreated the stack without the overlay's binds. The rule is equality now.
+//  2. A stack started from several compose files. The rule was membership (this run's file is one of the recorded ones), so up -d recreated the
+//     stack without the overlay's binds. The rule is equality of the two lists, order included, and since v0.7.4 a run may name several files.
 //  3. A file NAME as a safety proof (the proxy carve-out): above, in the proxy rows.
 
 const (
@@ -1663,55 +1741,180 @@ func TestUpgradeSh_ADirectoryThatCannotBeCheckedIsNotCalledGone(t *testing.T) {
 
 // ---- several compose files: equality, not membership
 
-// the multi-file refusal: before any backup, build or compose command, naming the recorded files, and that one -f is all this script passes
+// the refusal of the list: before any backup, build or compose command, decided from the one docker ps -a, naming the recorded files and this
+// run's, and that the two lists must be the same files in the same order
 func assertRefusedAsSeveralComposeFiles(t *testing.T, r guardRun, listed ...string) {
 	t.Helper()
 	assertOnlyReadsBeforeTheRefusal(t, r)
-	want := append([]string{"'" + r.project + "'", "were started from several compose files", "com.docker.compose.project.config_files",
-		"passes only one -f", "would recreate the stack without the others", `README.md under "Upgrading" by hand`, "Nothing was changed."}, listed...)
+	if len(r.calls) != 1 || !callHasWord(r.calls[0], "-a", "--all") {
+		t.Errorf("the refusal decides from the one docker ps -a: %v", r.calls)
+	}
+	if r.rc != 1 {
+		t.Errorf("exit %d, want 1", r.rc)
+	}
+	want := append([]string{"'" + r.project + "'", listRefusal, "com.docker.compose.project.config_files, in that order",
+		"must be the same files in the same order", "Name every file the stack was started from, in that order, one --compose-file for each", "Nothing was changed."}, listed...)
 	for _, w := range want {
 		if !strings.Contains(r.stderr, strings.ReplaceAll(w, "{proj}", r.proj)) {
 			t.Errorf("the refusal does not say %q:\n%s", w, r.stderr)
 		}
 	}
-	for _, bad := range []string{"were not started from this checkout", "cannot upgrade a master that runs the sync proxy"} {
+	for _, bad := range []string{"were not started from this checkout", proxyRefusal} {
 		if strings.Contains(r.stderr, bad) {
-			t.Errorf("a stack of several compose files is told as another refusal (%q):\n%s", bad, r.stderr)
+			t.Errorf("a difference of the lists is told as another refusal (%q):\n%s", bad, r.stderr)
 		}
 	}
 }
 
+// the arguments that the refusal of the list suggests
+func suggested(files ...string) string {
+	return "one --compose-file for each: --compose-file " + strings.Join(files, " --compose-file ") + ". Nothing was changed."
+}
+
 // QA's case (alternate-pki.yaml): the stack was started from <dir>/docker-compose.yaml,<dir>/alternate-pki.yaml, the run names
-// docker-compose.yaml in the same directory. compose() passes one -f, so up -d would recreate openvpn without the overlay's bind mount
-// and the backup would be taken from the base file. Each row is another way the list looks.
-func TestUpgradeSh_AStackStartedFromSeveralComposeFilesIsRefusedBeforeAnyBackup(t *testing.T) {
+// docker-compose.yaml in the same directory. up -d would recreate openvpn without the overlay's bind mount and the backup would be taken from
+// the base file. Each row is another way the list looks. (Until v0.7.3 this was ...AStackStartedFromSeveralComposeFilesIsRefusedBeforeAnyBackup:
+// such a stack could not be upgraded at all; now the refusal names the arguments that match.)
+func TestUpgradeSh_AOneFileRunAgainstAStackOfSeveralFilesIsRefused(t *testing.T) {
 	const base, overlay = "{proj}/docker-compose.yaml", "{proj}/alternate-pki.yaml"
 	several := func(files string, cs []guardContainer) []guardContainer { return startedFrom("{proj}", files, cs) }
+	both := suggested("docker-compose.yaml", "alternate-pki.yaml")
 	for name, o := range map[string]struct {
 		o      guardOpts
-		listed []string // what the message must show of the recorded list
+		listed []string // what the message must show of the recorded list, and what it suggests
 	}{
-		"this run's file first, an overlay second": {guardOpts{containers: several(base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay}},
-		"this run's file second, an overlay first": {guardOpts{containers: several(overlay+","+base, up("openvpn", "ovpn-admin"))}, []string{overlay + "," + base}},
-		"three files":     {guardOpts{containers: several(base+","+overlay+",{proj}/third.yaml", up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay + ",{proj}/third.yaml"}},
-		"a stopped stack": {guardOpts{containers: several(base+","+overlay, down("openvpn", "ovpn-admin"))}, []string{base + "," + overlay}},
-		"only the file label, no directory label":   {guardOpts{containers: startedFrom("", base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay}},
-		"the files through a symlink":               {guardOpts{containers: startedFrom("{link}", "{link}/docker-compose.yaml,{link}/alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{"alternate-pki.yaml"}},
-		"a relative second file":                    {guardOpts{containers: several(base+",alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{base + ",alternate-pki.yaml"}},
-		"relative files only":                       {guardOpts{containers: several("docker-compose.yaml,alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{"docker-compose.yaml,alternate-pki.yaml"}},
-		"the proxy overlay, and no proxy container": {guardOpts{proxyFile: true, containers: several(base+",{proj}/docker-compose.sync-proxy.yaml", up("openvpn", "ovpn-admin"))}, []string{"docker-compose.sync-proxy.yaml"}},
-		"a multi-file container listed first":       {guardOpts{containers: created(ownStack(up("openvpn")), several(base+","+overlay, up("ovpn-admin")))}, []string{base + "," + overlay}},
-		"a multi-file container listed last":        {guardOpts{containers: created(several(base+","+overlay, up("ovpn-admin")), ownStack(up("openvpn")))}, []string{base + "," + overlay}},
-		"among hand-started containers":             {guardOpts{containers: created(up("openvpn"), several(base+","+overlay, up("ovpn-admin")), up("ovpn-extra"))}, []string{base + "," + overlay}},
-		"the named file is another one of the list": {guardOpts{files: []string{"alternate-pki.yaml"}, args: []string{"--compose-file", "alternate-pki.yaml"}, containers: several(base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay}},
+		"this run's file first, an overlay second": {guardOpts{containers: several(base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{"'" + base + "," + overlay + "'", "this run names '" + base + "'", both}},
+		"this run's file second, an overlay first": {guardOpts{containers: several(overlay+","+base, up("openvpn", "ovpn-admin"))}, []string{overlay + "," + base, suggested("alternate-pki.yaml", "docker-compose.yaml")}},
+		"three files":     {guardOpts{containers: several(base+","+overlay+",{proj}/third.yaml", up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay + ",{proj}/third.yaml", suggested("docker-compose.yaml", "alternate-pki.yaml", "third.yaml")}},
+		"a stopped stack": {guardOpts{containers: several(base+","+overlay, down("openvpn", "ovpn-admin"))}, []string{base + "," + overlay, both}},
+		"only the file label, no directory label":   {guardOpts{containers: startedFrom("", base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay, both}},
+		"the files through a symlink":               {guardOpts{containers: startedFrom("{link}", "{link}/docker-compose.yaml,{link}/alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{"alternate-pki.yaml", both}},
+		"a relative second file":                    {guardOpts{containers: several(base+",alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{base + ",alternate-pki.yaml", both}},
+		"relative files only":                       {guardOpts{containers: several("docker-compose.yaml,alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{"docker-compose.yaml,alternate-pki.yaml", both}},
+		"relative files and no directory label":     {guardOpts{containers: startedFrom("", "docker-compose.yaml,alternate-pki.yaml", up("openvpn", "ovpn-admin"))}, []string{"docker-compose.yaml,alternate-pki.yaml", "cannot be named to this script"}},
+		"the proxy overlay, and no proxy container": {guardOpts{proxyFile: true, containers: several(bothLabels, up("openvpn", "ovpn-admin"))}, []string{suggested("docker-compose.yaml", "docker-compose.sync-proxy.yaml")}},
+		// a real proxy master as Compose labels it: the list refusal is the one that explains it, and it names the command
+		"a proxy master with its Compose labels":    {guardOpts{proxyFile: true, containers: several(bothLabels, up("openvpn", "ovpn-admin", "sync-proxy"))}, []string{suggested("docker-compose.yaml", "docker-compose.sync-proxy.yaml")}},
+		"a multi-file container listed first":       {guardOpts{containers: created(ownStack(up("openvpn")), several(base+","+overlay, up("ovpn-admin")))}, []string{base + "," + overlay, both}},
+		"a multi-file container listed last":        {guardOpts{containers: created(several(base+","+overlay, up("ovpn-admin")), ownStack(up("openvpn")))}, []string{base + "," + overlay, both}},
+		"among hand-started containers":             {guardOpts{containers: created(up("openvpn"), several(base+","+overlay, up("ovpn-admin")), up("ovpn-extra"))}, []string{base + "," + overlay, both}},
+		"the named file is another one of the list": {guardOpts{files: []string{"alternate-pki.yaml"}, args: []string{"--compose-file", "alternate-pki.yaml"}, containers: several(base+","+overlay, up("openvpn", "ovpn-admin"))}, []string{base + "," + overlay, both}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := runUpgradeGuard(t, o.o)
 			assertRefusedAsSeveralComposeFiles(t, r, o.listed...)
-			if len(r.calls) != 1 {
-				t.Errorf("the refusal decides from the one docker ps -a: %v", r.calls)
+		})
+	}
+}
+
+// the files of the rows below: two overlays that exist, so that nothing but the guard can stop the run
+var overlayFiles = []string{"alternate-pki.yaml", "third.yaml"}
+
+// Compose merges the files in the order they are given: the same files in another order are another configuration
+func TestUpgradeSh_TheSameFilesInAnotherOrderAreRefused(t *testing.T) {
+	for name, rw := range map[string]struct{ recorded, passed []string }{
+		"two files":             {[]string{"docker-compose.yaml", "alternate-pki.yaml"}, []string{"alternate-pki.yaml", "docker-compose.yaml"}},
+		"the last two of three": {[]string{"docker-compose.yaml", "alternate-pki.yaml", "third.yaml"}, []string{"docker-compose.yaml", "third.yaml", "alternate-pki.yaml"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			label := "{proj}/" + strings.Join(rw.recorded, ",{proj}/")
+			r := runUpgradeGuard(t, guardOpts{files: overlayFiles, args: withFiles(rw.passed), containers: startedFrom("{proj}", label, up("openvpn", "ovpn-admin"))})
+			assertRefusedAsSeveralComposeFiles(t, r, "'"+label+"'", "this run names '{proj}/"+strings.Join(rw.passed, ",{proj}/")+"'", suggested(rw.recorded...))
+		})
+	}
+}
+
+func TestUpgradeSh_AListWithOneFileMoreOrLessIsRefused(t *testing.T) {
+	all := append([]string{"docker-compose.yaml"}, overlayFiles...)
+	for name, rw := range map[string]struct{ recorded, passed []string }{
+		"recorded 2 and passed 3": {all[:2], all},
+		"recorded 3 and passed 2": {all, all[:2]},
+		// a one-file stack is not turned into a stack of two files by an upgrade
+		"recorded 1 and passed 2": {all[:1], all[:2]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			label := "{proj}/" + strings.Join(rw.recorded, ",{proj}/")
+			r := runUpgradeGuard(t, guardOpts{files: overlayFiles, args: withFiles(rw.passed), containers: startedFrom("{proj}", label, up("openvpn", "ovpn-admin"))})
+			assertRefusedAsSeveralComposeFiles(t, r, "'"+label+"'", suggested(rw.recorded...))
+		})
+	}
+}
+
+// a recorded file that is not directly inside the project dir has no name this script takes: the by-hand procedure, and no arguments
+func TestUpgradeSh_ARecordedFileOutsideTheProjectDirGetsTheByHandAdvice(t *testing.T) {
+	for name, second := range map[string]string{"another directory": "/srv/x/overlay.yaml", "a directory inside the project dir": "{proj}/sub/overlay.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{containers: startedFrom("{proj}", "{proj}/docker-compose.yaml,"+second, up("openvpn", "ovpn-admin"))})
+			assertRefusedAsSeveralComposeFiles(t, r, second, "is not directly inside '{proj}' cannot be named to this script", `UPGRADING.md, "By-hand upgrade of a multi-file master"`)
+			if strings.Contains(r.stderr, "for each: --compose-file") {
+				t.Errorf("the refusal suggests arguments although a file cannot be named:\n%s", r.stderr)
 			}
 		})
+	}
+}
+
+// ... and the same list, in the same order, is accepted, however the label is written
+func TestUpgradeSh_AStackStartedFromSeveralComposeFilesIsAcceptedWithTheSameList(t *testing.T) {
+	const base, overlay, third = "{proj}/docker-compose.yaml", "{proj}/alternate-pki.yaml", "{proj}/third.yaml"
+	two, three := []string{"docker-compose.yaml", "alternate-pki.yaml"}, append([]string{"docker-compose.yaml"}, overlayFiles...)
+	pair := func() []guardContainer { return up("openvpn", "ovpn-admin") }
+	for name, rw := range map[string]struct {
+		files []string
+		cs    []guardContainer
+	}{
+		"two files":                      {two, startedFrom("{proj}", base+","+overlay, pair())},
+		"three files":                    {three, startedFrom("{proj}", base+","+overlay+","+third, pair())},
+		"through a symlink":              {two, startedFrom("{link}", "{link}/docker-compose.yaml,{link}/alternate-pki.yaml", pair())},
+		"a file written twice":           {two, startedFrom("{proj}", base+","+overlay+",{link}/docker-compose.yaml", pair())},
+		"a trailing comma":               {two, startedFrom("{proj}", base+","+overlay+",", pair())},
+		"a stopped stack":                {two, startedFrom("{proj}", base+","+overlay, down("openvpn", "ovpn-admin"))},
+		"only the file label":            {two, startedFrom("", base+","+overlay, pair())},
+		"relative names and a directory": {two, startedFrom("{proj}", "docker-compose.yaml,alternate-pki.yaml", pair())},
+		"among hand-started containers":  {two, created(up("openvpn"), startedFrom("{proj}", base+","+overlay, up("ovpn-admin")))},
+		"no label on any container":      {two, pair()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{files: overlayFiles, args: withFiles(rw.files), containers: rw.cs})
+			assertNotRefused(t, r, name)
+			assertEveryComposeCallCarriesTheList(t, r.calls, r.project, rw.files...)
+			if !strings.Contains(r.stdout, "compose files: "+strings.Join(rw.files, ", ")+" (merged in this order)\n") {
+				t.Errorf("the plan does not name the files in order:\n%s", r.stdout)
+			}
+		})
+	}
+}
+
+// A service of an overlay that this script does not know shares the network namespace of openvpn: it would be left in the old one, so the run
+// stops before the plan. The answer is the real Compose's (its rendered configuration), and a service with a network of its own is left alone.
+func TestUpgradeSh_AThirdServiceInTheNamespaceOfOpenvpnIsRefused(t *testing.T) {
+	overlay := func(mode string) map[string]string {
+		return map[string]string{"extra.yaml": "services:\n  exporter:\n    image: e\n    " + mode + "\n"}
+	}
+	args := withFiles([]string{"docker-compose.yaml", "docker-compose.sync-proxy.yaml", "extra.yaml"})
+	label := bothLabels + ",{proj}/extra.yaml"
+	for name, mode := range map[string]string{"plain": "network_mode: service:openvpn", "quoted": `network_mode: "service:openvpn"`} {
+		t.Run(name, func(t *testing.T) {
+			r := runUpgradeGuard(t, guardOpts{proxyFile: true, bodies: overlay(mode), args: args, containers: startedFrom("{proj}", label, up("openvpn", "ovpn-admin", "sync-proxy", "exporter"))})
+			for _, w := range []string{"the service 'exporter' shares the network namespace of openvpn (network_mode: service:openvpn)", "'exporter' would be left in the old namespace",
+				`UPGRADING.md, "By-hand upgrade of a multi-file master"`, "Nothing was changed."} {
+				if !strings.Contains(r.stderr, w) {
+					t.Errorf("the refusal lacks %q:\n%s", w, r.stderr)
+				}
+			}
+			if r.rc != 1 || strings.Contains(r.stdout, "== Plan") || !reflect.DeepEqual(r.filesBefore, r.now) {
+				t.Errorf("rc %d, or a plan or a file before the refusal:\n%s", r.rc, r.stdout)
+			}
+			for _, c := range r.calls {
+				if isComposeCall(c) && !callHasWord(c, "version", "config") {
+					t.Errorf("a compose command that is not a read ran before the refusal: %q", c)
+				}
+			}
+		})
+	}
+	r := runUpgradeGuard(t, guardOpts{proxyFile: true, bodies: overlay("network_mode: none"), args: args, containers: startedFrom("{proj}", label, up("openvpn", "ovpn-admin", "sync-proxy", "exporter"))})
+	assertNotRefused(t, r, "a third service with its own network")
+	if strings.Contains(r.stdout, "exporter") {
+		t.Errorf("a service that is left alone is named in the plan:\n%s", r.stdout)
 	}
 }
 
@@ -1762,30 +1965,96 @@ func assertWholeRunStoppedAtTheGuard(t *testing.T, r *upRig, rc int, stdout, std
 	}
 }
 
-func TestUpgradeSh_AWholeRunOfAStackStartedFromSeveralComposeFilesStopsBeforeThePlan(t *testing.T) {
+// INVERTED in v0.7.4 (it was ...AWholeRunOfAStackStartedFromSeveralComposeFilesStopsBeforeThePlan). A real run, not a dry one, of a proxy master
+// whose containers carry Compose's labels: the backup, the build, the pull of the proxy image, the start of openvpn, the probe, and then ONE
+// command for the panel and the proxy, forced. Every command carries both files.
+func TestUpgradeSh_AWholeRunOfAProxyMasterRunsEveryCommandWithBothFiles(t *testing.T) {
 	r, l := newRealPsRig(t)
-	realProj, err := filepath.EvalSymlinks(r.proj)
-	if err != nil {
-		t.Fatal(err)
+	realProj := mustEvalSymlinks(t, r.proj)
+	l.createAll(startedFrom(realProj, strings.ReplaceAll(bothLabels, "{proj}", realProj), up("openvpn", "ovpn-admin", "sync-proxy")))
+	env := append(dockerEnv(l.docker), "SHIM_CONFIG_SERVICES=openvpn ovpn-admin sync-proxy", "SHIM_MAKE_KEY=1")
+	rc, stdout, stderr, calls := r.run(env, append([]string{"--yes", "--accept-client-reissue", "--project-name", l.project}, bothFiles...)...)
+	if rc != 0 || !strings.Contains(stdout, "Upgrade to v0.5.0 finished.") {
+		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
 	}
-	l.createAll(startedFrom(realProj, realProj+"/docker-compose.yaml,"+realProj+"/alternate-pki.yaml", up("openvpn", "ovpn-admin")))
-	rc, stdout, stderr, calls := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project)
-	assertWholeRunStoppedAtTheGuard(t, r, rc, stdout, stderr, calls, "several compose files")
-	for _, want := range []string{"were started from several compose files", "alternate-pki.yaml", "passes only one -f", "Nothing was changed."} {
-		if !strings.Contains(stderr, want) {
-			t.Errorf("the message does not say %q:\n%s", want, stderr)
+	files := []string{"docker-compose.yaml", "docker-compose.sync-proxy.yaml"}
+	assertEveryComposeCallCarriesTheList(t, calls, l.project, files...)
+	assertEveryPrintedCommandCarriesTheList(t, stdout, l.project, files...)
+	dc := composeWords(l.project, files...)
+	vpn, deps := dc+"up -d --no-deps openvpn", dc+"up -d --no-deps --force-recreate ovpn-admin sync-proxy"
+	last := -1
+	for _, w := range []string{dc + "build --pull", dc + "pull sync-proxy", dc + "run --rm --no-deps --entrypoint", vpn, dc + "exec -T openvpn sh -c (printf", deps} {
+		i := callIndex(calls, w)
+		if i <= last {
+			t.Errorf("%q is call %d, after call %d:\n%s", w, i, last, strings.Join(calls, "\n"))
 		}
+		last = i
+	}
+	if ups := callsWith(calls, " up "); len(ups) != 2 || ups[0] != vpn || ups[1] != deps {
+		t.Errorf("want two up commands, %q and %q: %v", vpn, deps, ups)
+	}
+	// the backup is taken where every release takes it: before the build
+	if backup, build := strings.Index(stdout, "backup archive:"), strings.Index(stdout, "+ "+dc+"build --pull"); backup < 0 || backup > build || len(r.backups()) != 1 {
+		t.Errorf("backup at %d, build at %d, %d archives:\n%s", backup, build, len(r.backups()), stdout)
+	}
+	noCall(t, calls, "a whole run", " down", " stop", " rm ")
+}
+
+// The directories that the backup will hold must be the ones the openvpn container has mounted: the files or a variable may have changed since the
+// start. Real containers with real bind mounts, read with docker inspect.
+func TestUpgradeSh_TheLiveMountOfOpenvpnMustBeTheBackedUpDirectory(t *testing.T) {
+	for name, rw := range map[string]struct {
+		mounts  []string // {proj} is the project dir, {link} a symlink to it
+		stopped bool
+		refused string
+	}{
+		"another PKI directory":                    {mounts: []string{"{proj}/other:/etc/openvpn/easyrsa", "{proj}/ccd_master:/etc/openvpn/ccd"}, refused: "'{proj}/other' at /etc/openvpn/easyrsa, and the compose files of this run give '{proj}/easyrsa_master'"},
+		"another PKI directory, stopped container": {mounts: []string{"{proj}/other:/etc/openvpn/easyrsa"}, stopped: true, refused: "'{proj}/other' at /etc/openvpn/easyrsa"},
+		"another ccd directory":                    {mounts: []string{"{proj}/easyrsa_master:/etc/openvpn/easyrsa", "{proj}/other:/etc/openvpn/ccd"}, refused: "'{proj}/other' at /etc/openvpn/ccd, and the compose files of this run give '{proj}/ccd_master'"},
+		"an audit directory the files do not name": {mounts: []string{"{proj}/other:/etc/openvpn/audit"}, refused: "'{proj}/other' at /etc/openvpn/audit, and the compose files of this run give '(no such mount)'"},
+		"the same directories":                     {mounts: []string{"{proj}/easyrsa_master:/etc/openvpn/easyrsa", "{proj}/ccd_master:/etc/openvpn/ccd", "{proj}/other:/var/lib/ovpn-admin"}},
+		"the same directory through a symlink":     {mounts: []string{"{link}/easyrsa_master:/etc/openvpn/easyrsa"}},
+		"no bind mount":                            {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, l := newRealPsRig(t)
+			proj := mustEvalSymlinks(t, r.proj)
+			link := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(proj, link); err != nil {
+				t.Fatal(err)
+			}
+			r.write("other/x", "x")
+			expand := strings.NewReplacer("{proj}", proj, "{link}", link).Replace
+			vpn := guardContainer{service: "openvpn", stopped: rw.stopped}
+			for _, m := range rw.mounts {
+				vpn.mounts = append(vpn.mounts, expand(m))
+			}
+			l.createAll(startedFrom(proj, expand(bothLabels), []guardContainer{vpn, {service: "ovpn-admin"}}))
+			before := gateTreeState(t, r.proj)
+			env := append(dockerEnv(l.docker), "SHIM_CONFIG_SERVICES=openvpn ovpn-admin sync-proxy")
+			rc, stdout, stderr, calls := r.run(env, append([]string{"--dry-run", "--accept-client-reissue", "--project-name", l.project}, bothFiles...)...)
+			if callIndex(calls, "docker inspect --format") < 0 {
+				t.Errorf("the mounts of the container were not read: %v", calls)
+			}
+			if rw.refused == "" {
+				if rc != 0 || !strings.Contains(stdout, "== Plan") {
+					t.Errorf("rc %d\n%s\n%s", rc, stdout, stderr)
+				}
+				return
+			}
+			assertStoppedInPreflight(t, r, before, rc, stdout, stderr, calls, "the running openvpn container mounts "+expand(rw.refused), "The backup would not hold the data the stack uses",
+				`"By-hand upgrade of a multi-file master", part A`)
+		})
 	}
 }
 
+// the whole-run rig: a proxy runs, and the one file that is named is called like the overlay and defines no proxy (the stand-in's answer)
 func TestUpgradeSh_AWholeRunNamingTheProxyFileWithAProxyRunningStopsBeforeThePlan(t *testing.T) {
 	r, l := newRealPsRig(t)
 	l.createAll(up("openvpn", "sync-proxy"))
+	before := gateTreeState(t, r.proj)
 	rc, stdout, stderr, calls := r.run(dockerEnv(l.docker), "--dry-run", "--accept-client-reissue", "--project-name", l.project, "--compose-file", "docker-compose.sync-proxy.yaml")
-	assertWholeRunStoppedAtTheGuard(t, r, rc, stdout, stderr, calls, "the proxy file named")
-	if !strings.Contains(stderr, "cannot upgrade a master that runs the sync proxy") {
-		t.Errorf("not the sync-proxy refusal:\n%s", stderr)
-	}
+	assertStoppedInPreflight(t, r, before, rc, stdout, stderr, calls, "the compose files of this run (docker-compose.sync-proxy.yaml) "+proxyRefusal)
 }
 
 // the moved checkout, whole: refused with no way to wave it through; then each of the two routes the refusal teaches, run for real on the

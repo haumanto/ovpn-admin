@@ -1,0 +1,60 @@
+== docker calls
+docker ps -a --filter label=com.docker.compose.project=uptest --format {{.Label "com.docker.compose.service"}}{us}{{.Label "com.docker.compose.project.working_dir"}}{us}{{.Label "com.docker.compose.project.config_files"}}
+docker compose version
+docker compose version
+docker compose -p uptest -f docker-compose.yaml config -q
+docker compose -p uptest -f docker-compose.yaml config --services
+docker ps -a --filter label=com.docker.compose.project=uptest -q
+docker compose -p uptest -f docker-compose.yaml config
+docker compose -p uptest -f docker-compose.yaml config
+== stdout
+== Preflight
+Docker Compose version v2.29.0
+compose file builds locally (build: section found): the images will be built with --pull
+data directories to back up: easyrsa_master ccd_master
+project 'uptest': existing containers found
+root: {proj}/easyrsa_master/pki/root-ca.crt is there; this master was given its root, and the upgrade goes on
+tls-crypt-v2 server key: found {proj}/easyrsa_master/pki/tls-crypt-v2-server.key, not touched by this script
+
+== Address check (D4: fixed addresses inside the automatic range)
+ccd directory:  {proj}/ccd_master (read only)
+network:        default 172.16.100.0/default 255.255.255.0
+pool range:     not set, the default split: the first three quarters automatic (compose file)
+tool:           {repo}/scripts/../setup/ovpn-pool.sh check
+ovpn-pool-result check users=0 conflicts=0 unchecked=0 inventory=directory
+address check: 0 user(s) checked, no fixed address inside the automatic range.
+Dry run: this check only READ {proj}/ccd_master. Nothing was changed: no file written, no address rewritten, nothing built, pulled or started.
+
+== Plan
+(dry run: nothing below is executed)
+project dir:   {proj}
+compose file:  docker-compose.yaml
+project name:  uptest
+target:        v0.5.0
+backup:        {proj}/backups/pre-v0.5.0-{time}.tar.gz  (easyrsa_master ccd_master)
+address check: done above, read only (setup/ovpn-pool.sh check); it never stops the upgrade and never rewrites an address
+upgrade:       docker compose -p uptest -f docker-compose.yaml build --pull
+start:         docker compose -p uptest -f docker-compose.yaml up -d --no-deps openvpn
+               wait for the management interface for up to 5s (probe below)
+               docker compose -p uptest -f docker-compose.yaml up -d --no-deps ovpn-admin
+health:        GET {health} for up to 5s
+never run:     down, down -v, volume removal, rm
+
+== Backup
++ mkdir -p {proj}/backups
++ tar -czf {proj}/backups/pre-v0.5.0-{time}.tar.gz -C {proj} easyrsa_master ccd_master
+(dry run) no archive written; a real run prints its path, size and sha256 here
+
+== Upgrade
++ docker compose -p uptest -f docker-compose.yaml build --pull
++ docker compose -p uptest -f docker-compose.yaml up -d --no-deps openvpn
++ docker compose -p uptest -f docker-compose.yaml exec -T openvpn sh -c "(printf 'version\n'; sleep 1; printf 'quit\n') | nc -w 2 127.0.0.1 8989" | grep -q 'OpenVPN Version'   (every 2s, up to 5s; ovpn-admin is started only after it passes)
+  and on every attempt that does not answer: the state of the openvpn container and its record start-wait (SPEC.md 7.2); a start that has failed ends the wait at once
++ docker compose -p uptest -f docker-compose.yaml up -d --no-deps ovpn-admin
+
+== Health
++ curl -fsS --max-time 5 {health}   (every 3s, up to 5s)
+
+Dry run finished: nothing was changed or started.
+== stderr
+WARNING: docker-compose.yaml has no audit mount (/etc/openvpn/audit or OVPN_AUDIT_PATH): login history will not persist until the v0.5.0 docker-compose.yaml is used (see UPGRADING.md). The compose file is not edited.
