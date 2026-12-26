@@ -14,7 +14,9 @@
 #   it compares the list with the one Compose recorded on the containers and refuses, with nothing changed, when they differ. Every compose
 #   command below gets every file (F_ARGS). When the files define the service sync-proxy (WITH_PROXY), ovpn-admin and sync-proxy are recreated
 #   together after openvpn answers, because both live in its network namespace. The backup is read from all the files (detect_sources); the
-#   proxy's configuration file and TLS directory are not in it.
+#   proxy's configuration file and TLS directory are not in it. The proxy's image: the shipped file builds it (Dockerfile.sync-proxy), so
+#   build --pull makes it with the others; a file of your own that names a registry image for the proxy gets "pull sync-proxy" after the build.
+#   Which of the two is read from the merged configuration (detect_proxy_build), never from a file name.
 #
 # v0.5.0 (UPGRADING.md, v0.4.4 to v0.5.0): the upgrade makes the tls-crypt-v2 server key, and from the first start of the new openvpn container
 # every client config issued before is refused. So on a data directory that has a PKI and no pki/tls-crypt-v2-server.key the script stops
@@ -108,6 +110,12 @@ SYNC_PROXY_SERVICE="sync-proxy"
 PROXY_SEEN=0
 PROXY_RUNNING=no
 WITH_PROXY=0
+# Read by detect_proxy_build from the merged configuration, for a proxy stack in which something is built (HAS_BUILD). PROXY_BUILD: the service
+# sync-proxy has a build: section. PULL_BASE: it has one, and neither openvpn nor ovpn-admin has. PULL_ALSO: the services that are pulled by
+# name after build --pull, because the build does not make their images; used by the plan and by the run, so that the two cannot differ.
+PROXY_BUILD=0
+PULL_BASE=0
+PULL_ALSO=()
 # the compose commands that start the panel (and the proxy), used by the plan and by the run, so that the two cannot differ; use_proxy adds
 # the proxy. DEPS_UP: the main path, after openvpn answered. ROOT_UP: the root path. ROOT_DEPS_UP: the root path after root_vpn_first.
 DEPS_UP=(up -d --no-deps ovpn-admin)
@@ -312,7 +320,9 @@ EOF
   local dc="$COMPOSE_STR -p $PROJECT_NAME $F_STR"
   if [[ $WITH_PROXY -eq 1 && $HAS_BUILD -eq 1 ]]; then
     # the panel and the proxy live in the network namespace of openvpn: all three are recreated in one command, so that none is left behind
-    printf '  %s build%s\n  %s up -d --no-build --force-recreate openvpn ovpn-admin %s\n' "$dc" "$(pin_text)" "$dc" "$SYNC_PROXY_SERVICE" >&2
+    printf '  %s build%s\n' "$dc" "$(pin_text)" >&2
+    [[ $PULL_BASE -eq 0 ]] || printf '  %s pull %s\n' "$dc" "${PULL_ALSO[*]}" >&2
+    printf '  %s up -d --no-build --force-recreate openvpn ovpn-admin %s\n' "$dc" "$SYNC_PROXY_SERVICE" >&2
   elif [[ $WITH_PROXY -eq 1 ]]; then
     printf '  %s pull\n  %s up -d --force-recreate openvpn ovpn-admin %s\n' "$dc" "$dc" "$SYNC_PROXY_SERVICE" >&2
   elif [[ $HAS_BUILD -eq 1 && -n "$ALPINE_PIN" ]]; then
@@ -652,6 +662,36 @@ check_third_services() {
   [[ -z "$name" ]] || die "the service '$name' shares the network namespace of openvpn (network_mode: service:openvpn), and this script recreates only openvpn, ovpn-admin and sync-proxy: '$name' would be left in the old namespace. Upgrade this stack by hand (UPGRADING.md, \"By-hand upgrade of a multi-file master\"). Nothing was changed."
 }
 
+# service_builds SERVICE: does the service have a build: section in the merged configuration (RENDERED, the output of compose config)
+service_builds() {
+  awk -v want="$1" '
+    /^services:/ { ins = 1; next }
+    /^[^[:space:]]/ { ins = 0 }
+    ins && /^  [^[:space:]].*:[[:space:]]*$/ { svc = $1; sub(/:$/, "", svc); gsub(/["\047]/, "", svc); next }
+    ins && svc == want && /^    build:/ { found = 1; exit }
+    END { exit !found }
+  ' <<<"$RENDERED"
+}
+
+# where the images of a proxy stack come from, when a compose file has a build: section (without one, everything is pulled in one command).
+# Compose answers, from the merged configuration: a later file can add or remove a build: section, and a file name proves nothing.
+#   the proxy is built (the shipped file):  build --pull makes it; its image is local, and a pull of it would fail
+#   the proxy is a registry image:          build --pull does not touch it, so it is pulled by name
+#   only the proxy is built:                openvpn and ovpn-admin are registry images; build --pull would leave them on the old ones, so they
+#                                           are pulled by name. (When one of the two is built, the other is not pulled, as in every release.)
+detect_proxy_build() {
+  [[ $WITH_PROXY -eq 1 && $HAS_BUILD -eq 1 ]] || return 0
+  RENDERED=$(compose config 2>/dev/null) || die "$COMPOSE_STR config failed for $FILES_TXT, so the script cannot tell whether the image of $SYNC_PROXY_SERVICE is built or pulled. Nothing was changed."
+  if service_builds "$SYNC_PROXY_SERVICE"; then PROXY_BUILD=1; fi
+  if [[ $PROXY_BUILD -eq 0 ]]; then
+    PULL_ALSO=("$SYNC_PROXY_SERVICE")
+  elif ! service_builds openvpn && ! service_builds ovpn-admin; then
+    PULL_BASE=1
+    PULL_ALSO=(openvpn ovpn-admin)
+  fi
+  RENDERED=""
+}
+
 preflight() {
   log "== Preflight"
   command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
@@ -699,6 +739,7 @@ preflight() {
     die "$FILES_TXT $(one_or_many has have) no 'openvpn' and 'ovpn-admin' services (found: $(tr '\n' ' ' <<<"$svc")). This script upgrades the master stack; a slave is upgraded by hand, see UPGRADING.md"
   fi
   check_third_services
+  detect_proxy_build
 
   if docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" -q 2>/dev/null | grep -q .; then
     log "project '${PROJECT_NAME}': existing containers found"
@@ -1228,7 +1269,7 @@ print_plan() {
     log "mode:          --root-request (UPGRADING.md, v0.5.0 to v0.6.0, step 6). The stack keeps running; no backup, nothing stopped or recreated"
     if [[ $HAS_BUILD -eq 1 ]]; then
       log "1. build:      $COMPOSE_STR -p $PROJECT_NAME $F_STR build --pull$(pin_text)"
-      [[ $WITH_PROXY -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull $SYNC_PROXY_SERVICE"
+      [[ ${#PULL_ALSO[@]} -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull ${PULL_ALSO[*]}"
     else
       log "1. pull:       $COMPOSE_STR -p $PROJECT_NAME $F_STR pull"
     fi
@@ -1271,7 +1312,7 @@ print_plan() {
   else
     if [[ $HAS_BUILD -eq 1 ]]; then
       log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME $F_STR build --pull$(pin_text)"
-      [[ $WITH_PROXY -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull $SYNC_PROXY_SERVICE"
+      [[ ${#PULL_ALSO[@]} -eq 0 ]] || log "               $COMPOSE_STR -p $PROJECT_NAME $F_STR pull ${PULL_ALSO[*]}"
     else
       log "upgrade:       $COMPOSE_STR -p $PROJECT_NAME $F_STR pull"
       [[ -z "$ALPINE_PIN" ]] || warn "ALPINE_VERSION=$ALPINE_PIN is set but the compose file pulls registry images: nothing is built and the pin has no effect"
@@ -1361,7 +1402,8 @@ upgrade() {
   run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" "${DEPS_UP[@]}"
 }
 
-# the new images: built with --pull from this checkout, or pulled when the compose file names registry images
+# the new images: built with --pull from this checkout, or pulled when the compose file names registry images. build --pull builds every service
+# that has a build: section, the shipped sync proxy among them; detect_proxy_build says what a proxy stack pulls by name after it
 fetch_images() {
   STAGE="upgrade"
   if [[ $HAS_BUILD -eq 1 ]]; then
@@ -1369,8 +1411,8 @@ fetch_images() {
     [[ -z "$ALPINE_PIN" ]] || pin=(--build-arg "ALPINE_VERSION=${ALPINE_PIN}")
     # the +"${arr[@]}" form keeps an empty array safe under set -u on Bash < 4.4: no pin = the same command as before
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" build --pull ${pin[@]+"${pin[@]}"}
-    # the proxy's image is a registry image: here before anything is recreated, not in the middle of the start
-    [[ $WITH_PROXY -eq 0 ]] || run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" pull "$SYNC_PROXY_SERVICE"
+    # a registry image next to built ones (a proxy that is not built here): before anything is recreated, not in the middle of the start
+    [[ ${#PULL_ALSO[@]} -eq 0 ]] || run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" pull "${PULL_ALSO[@]}"
   else
     run "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" "${F_ARGS[@]}" pull
   fi

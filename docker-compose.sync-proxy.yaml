@@ -19,9 +19,11 @@ services:
       # the self-test of the panel checks the same list as the openvpn service above
       OVPN_ADMIN_FENCE_EXTRA_PORTS: "8443"
   sync-proxy:
-    # nginx 1.30.8, pinned by tag and by the digest of the multi-arch index (resolved with: docker buildx imagetools inspect nginx:1.30-alpine).
-    # A bump changes the tag and the digest together.
-    image: nginx:1.30-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    # Built here from nginx 1.30.9 (digest pinned in Dockerfile.sync-proxy), with busybox upgraded for its CVEs.
+    build:
+      context: .
+      dockerfile: Dockerfile.sync-proxy
+    image: sync-proxy:local
     # REQUIRED: the proxy must live in the master's network namespace. Only then is its connection to 127.0.0.1:8080 a loopback
     # peer for the panel, and only a loopback peer (or TLS in the panel itself) passes the sync gate. Do not give this service
     # its own network.

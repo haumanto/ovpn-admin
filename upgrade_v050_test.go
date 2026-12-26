@@ -33,6 +33,14 @@ verb="$1"
 // "config --services": SHIM_CONFIG_SERVICES (space separated) is what the compose files define; unset: the two services of a plain master
 const shimServices = `printf '%s\n' ${SHIM_CONFIG_SERVICES:-openvpn ovpn-admin}`
 
+// "config": the merged configuration as far as the script reads it. openvpn has a build: section, as in the file of the rigs, unless
+// SHIM_REGISTRY_BASE is set; sync-proxy has one when SHIM_PROXY_BUILD is set. What real Compose answers for the shipped files is the business of
+// TestUpgradeSh_TheMergedConfigurationDecidesWhatIsPulledBesideTheBuild.
+const shimConfig = `echo 'services:'; echo '  openvpn:'
+    if [ -n "$SHIM_REGISTRY_BASE" ]; then echo '    image: x'; else printf '    build:\n      context: .\n'; fi
+    printf '  ovpn-admin:\n    image: y\n'
+    [ -z "$SHIM_PROXY_BUILD" ] || printf '  sync-proxy:\n    build:\n      context: .\n    image: sync-proxy:local\n'`
+
 const upShim = `#!/bin/sh
 echo "docker $*" >> "$SHIM_CALLS"
 [ "$1" = "compose" ] && [ "$2" = "version" ] && { echo "Docker Compose version v2.29.0"; exit 0; }
@@ -54,7 +62,7 @@ case "$verb" in
       -q) exit 0 ;;
       --services) ` + shimServices + `; exit 0 ;;
     esac
-    printf 'services:\n  openvpn:\n    image: x\n'; exit 0 ;;
+    ` + shimConfig + `; exit 0 ;;
   build) exit "${SHIM_BUILD_RC:-0}" ;;
   run)
     # the init command of the new image: it makes the key

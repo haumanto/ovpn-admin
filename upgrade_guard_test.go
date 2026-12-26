@@ -75,6 +75,17 @@ fi
 exec "$(dirname "$0")/docker.up" "$@"
 `
 
+// and with "compose config" the real Compose's too: the services and the build: sections are its answer about the files of the row, and only the
+// commands that would build, pull or start something are the stand-in's
+const guardConfigPassthrough = `#!/bin/sh
+case "$*" in
+  ps*|inspect*|"compose -p "*" config"|"compose -p "*" config "*)
+    printf '%s\n' "docker $*" >> "$SHIM_CALLS"
+    exec "$GUARD_REAL_DOCKER" "$@" ;;
+esac
+exec "$(dirname "$0")/docker.up" "$@"
+`
+
 // the same wrapper with ONE injected fault, for the row that needs the second guard read to fail: real docker cannot be made to answer the
 // first "docker ps -a" and fail the next "docker ps" on demand. Nothing is answered by the wrapper: the faulted call exits 1 and prints
 // nothing, every other call is the real docker's.
@@ -1967,7 +1978,8 @@ func assertWholeRunStoppedAtTheGuard(t *testing.T, r *upRig, rc int, stdout, std
 
 // INVERTED in v0.7.4 (it was ...AWholeRunOfAStackStartedFromSeveralComposeFilesStopsBeforeThePlan). A real run, not a dry one, of a proxy master
 // whose containers carry Compose's labels: the backup, the build, the pull of the proxy image, the start of openvpn, the probe, and then ONE
-// command for the panel and the proxy, forced. Every command carries both files.
+// command for the panel and the proxy, forced. Every command carries both files. The proxy of this rig is a registry image (an overlay of the
+// operator's own); with the shipped overlay there is no pull, which is the next test.
 func TestUpgradeSh_AWholeRunOfAProxyMasterRunsEveryCommandWithBothFiles(t *testing.T) {
 	r, l := newRealPsRig(t)
 	realProj := mustEvalSymlinks(t, r.proj)
@@ -1998,6 +2010,99 @@ func TestUpgradeSh_AWholeRunOfAProxyMasterRunsEveryCommandWithBothFiles(t *testi
 		t.Errorf("backup at %d, build at %d, %d archives:\n%s", backup, build, len(r.backups()), stdout)
 	}
 	noCall(t, calls, "a whole run", " down", " stop", " rm ")
+}
+
+// Where the images of a proxy master come from. The shipped files build all three, so build --pull is the only image step and a pull of the proxy,
+// whose image is local, would fail; an overlay of the operator's own with a registry image keeps its "pull sync-proxy" after the build. The
+// configuration is the real Compose's answer about the real files, so a guess from the file name or from a grep over the files is red here.
+func TestUpgradeSh_TheMergedConfigurationDecidesWhatIsPulledBesideTheBuild(t *testing.T) {
+	read := func(name string) string {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const base, over, own = "docker-compose.yaml", "docker-compose.sync-proxy.yaml", "own.yaml"
+	shippedBase, shippedOver := read(base), read(over)
+	registryBase := "services:\n  openvpn:\n    image: registry.example/openvpn:1\n    volumes:\n      - ./easyrsa_master:/etc/openvpn/easyrsa\n      - ./ccd_master:/etc/openvpn/ccd\n" +
+		"  ovpn-admin:\n    image: registry.example/ovpn-admin:1\n    network_mode: service:openvpn\n    volumes:\n      - ./easyrsa_master:/mnt/easyrsa\n      - ./ccd_master:/mnt/ccd\n"
+	builtBase := strings.NewReplacer("image: registry.example/openvpn:1", "build: .", "image: registry.example/ovpn-admin:1", "build: .").Replace(registryBase)
+	proxyService := "  sync-proxy:\n    network_mode: service:openvpn\n    "
+	for name, rw := range map[string]struct {
+		files []string
+		body  map[string]string
+		pull  string // what is pulled by name after the build, "" = nothing
+	}{
+		"the two shipped files":                      {files: []string{base, over}, body: map[string]string{base: shippedBase, over: shippedOver}},
+		"an own overlay with a registry image":       {files: []string{base, own}, body: map[string]string{base: shippedBase, own: registryProxy(t)}, pull: "sync-proxy"},
+		"a registry image under the shipped name":    {files: []string{base, over}, body: map[string]string{base: shippedBase, over: registryProxy(t)}, pull: "sync-proxy"},
+		"an own overlay that builds":                 {files: []string{base, own}, body: map[string]string{base: shippedBase, own: shippedOver}},
+		"a later file takes the build away":          {files: []string{base, over, own}, body: map[string]string{base: shippedBase, over: shippedOver, own: "services:\n  sync-proxy:\n    build: !reset null\n    image: registry.example/nginx:1\n"}, pull: "sync-proxy"},
+		"registry images and the shipped proxy file": {files: []string{base, over}, body: map[string]string{base: registryBase, over: shippedOver}, pull: "openvpn ovpn-admin"},
+		"one file that builds the proxy too":         {files: []string{base}, body: map[string]string{base: builtBase + proxyService + "build: .\n"}},
+		"one file whose proxy is a registry image":   {files: []string{base}, body: map[string]string{base: builtBase + proxyService + "image: registry.example/nginx:1\n"}, pull: "sync-proxy"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, l := newRealPsRig(t)
+			if err := os.WriteFile(filepath.Join(r.shim, "docker"), []byte(guardConfigPassthrough), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for f, body := range rw.body {
+				r.write(f, body)
+			}
+			r.write(".env", "OVPN_SYNC_PROXY_CONF=/srv/proxy/ovpn-sync.conf\nOVPN_SYNC_TLS_DIR=/srv/proxy/tls\nBASIC_USERNAME=row\nBASIC_PASSWORD=row\n")
+			r.write("easyrsa_master/pki/tls-crypt-v2-server.key", "KEY\n")
+			l.createAll(up("openvpn", "ovpn-admin", "sync-proxy"))
+			dc := composeWords(l.project, rw.files...)
+			fetch := []string{dc + "build --pull"}
+			if rw.pull != "" {
+				fetch = append(fetch, dc+"pull "+rw.pull)
+			}
+			vpn, deps := dc+"up -d --no-deps openvpn", dc+"up -d --no-deps --force-recreate ovpn-admin sync-proxy"
+			run := func(args ...string) (string, []string) {
+				t.Helper()
+				_ = os.Remove(r.calls)
+				rc, stdout, stderr, calls := r.run(dockerEnv(l.docker), withFiles(rw.files, append([]string{"--project-name", l.project}, args...)...)...)
+				if rc != 0 {
+					t.Fatalf("%v: rc %d\n%s\n%s", args, rc, stdout, stderr)
+				}
+				var changing []string // every compose call that is not a read
+				for _, c := range calls {
+					if isComposeCall(c) && !callHasWord(c, "version", "config", "ps", "exec") {
+						changing = append(changing, c)
+					}
+				}
+				return stdout, changing
+			}
+			same := func(what string, got, want []string) {
+				t.Helper()
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s:\n%s\nwant\n%s", what, strings.Join(got, "\n"), strings.Join(want, "\n"))
+				}
+			}
+			says := func(stdout, want string) {
+				t.Helper()
+				if !strings.Contains(stdout, want) {
+					t.Errorf("the run does not print %q:\n%s", want, stdout)
+				}
+			}
+			plan := strings.Join(fetch, "\n               ") + "\n"
+
+			stdout, calls := run("--dry-run")
+			same("a dry run changes nothing", calls, nil)
+			says(stdout, "\nupgrade:       "+plan+"start:         "+vpn+"\n")
+			says(stdout, "\n== Upgrade\n+ "+strings.Join(append(append([]string{}, fetch...), vpn), "\n+ ")+"\n")
+
+			stdout, calls = run("--yes")
+			same("the commands of a whole run", calls, append(append([]string{}, fetch...), vpn, deps))
+			says(stdout, "\nupgrade:       "+plan+"start:         "+vpn+"\n")
+
+			stdout, calls = run("--yes", "--root-request")
+			same("the commands of --root-request", calls, append(append([]string{}, fetch...), dc+"run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-request"))
+			says(stdout, "\n1. build:      "+plan+"2. request:    ")
+		})
+	}
 }
 
 // The directories that the backup will hold must be the ones the openvpn container has mounted: the files or a variable may have changed since the

@@ -1,0 +1,6 @@
+# Sync-proxy nginx for docker-compose.sync-proxy.yaml.
+# Base: nginx 1.30.9, pinned by the digest of the multi-arch index (docker buildx imagetools inspect nginx:1.30-alpine).
+# apk upgrade busybox ...: CVE-2026-124747, CVE-2026-140044, CVE-2026-38754 (fixed in 1.37.0-r35 on Alpine 3.24);
+# the published image ships 1.37.0-r31 (9 HIGH in busybox, busybox-binsh and ssl_client).
+FROM nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client

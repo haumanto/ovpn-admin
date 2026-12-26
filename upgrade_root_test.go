@@ -36,7 +36,7 @@ case "$verb" in
       -q) exit 0 ;;
       --services) ` + shimServices + `; exit 0 ;;
     esac
-    printf 'services:\n  openvpn:\n    image: x\n'; exit 0 ;;
+    ` + shimConfig + `; exit 0 ;;
   build) exit 0 ;;
   run)
     case "$*" in
@@ -407,8 +407,25 @@ func (r *upRig) write(name, content string) {
 	}
 }
 
+// a proxy master as the shipped files make it: the image of the proxy is built (SHIM_PROXY_BUILD)
 func proxyEnv(extra ...string) []string {
-	return rootEnv(append([]string{"SHIM_SERVICES=openvpn ovpn-admin sync-proxy", "SHIM_CONFIG_SERVICES=openvpn ovpn-admin sync-proxy"}, extra...)...)
+	return rootEnv(append([]string{"SHIM_SERVICES=openvpn ovpn-admin sync-proxy", "SHIM_CONFIG_SERVICES=openvpn ovpn-admin sync-proxy", "SHIM_PROXY_BUILD=1"}, extra...)...)
+}
+
+const shippedProxyImage = "    build:\n      context: .\n      dockerfile: Dockerfile.sync-proxy\n    image: sync-proxy:local\n"
+
+// registryProxy is the shipped overlay with a registry image for the proxy instead of the build: a file of the operator's own, or the one of
+// v0.7.3 and older
+func registryProxy(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("docker-compose.sync-proxy.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(b), shippedProxyImage) != 1 {
+		t.Fatalf("docker-compose.sync-proxy.yaml does not build the proxy with\n%s", shippedProxyImage)
+	}
+	return strings.Replace(string(b), shippedProxyImage, "    image: registry.example/nginx:1\n", 1)
 }
 
 // the words every compose call of a run starts with
@@ -478,11 +495,11 @@ func TestUpgradeSh_EveryComposeCallCarriesEveryFileInOrder(t *testing.T) {
 	}
 	for name, rw := range map[string]row{
 		"main": {root: true, noKey: true, args: []string{"--yes", "--accept-client-reissue"},
-			sites: []string{"config -q", "config --services", "build --pull", "pull sync-proxy", "run --rm --no-deps --entrypoint", "up -d --no-deps openvpn", "exec -T openvpn", "up -d --no-deps --force-recreate ovpn-admin sync-proxy", "ps"}},
+			sites: []string{"config -q", "config --services", "build --pull", "run --rm --no-deps --entrypoint", "up -d --no-deps openvpn", "exec -T openvpn", "up -d --no-deps --force-recreate ovpn-admin sync-proxy", "ps"}},
 		"main, three files": {root: true, third: true, args: []string{"--yes"}, sites: []string{"build --pull", "up -d --no-deps openvpn"}},
 		"main, dry run":     {root: true, args: []string{"--dry-run"}, sites: []string{"config --services"}, printed: []string{"exec -T openvpn"}},
 		"backup only":       {root: true, args: []string{"--yes", "--backup-only"}, sites: []string{"config --services"}},
-		"root request":      {args: []string{"--yes", "--root-request"}, sites: []string{"build --pull", "pull sync-proxy", "--root-request"}},
+		"root request":      {args: []string{"--yes", "--root-request"}, sites: []string{"build --pull", "--root-request"}},
 		"root bundle": {args: bundle,
 			sites: []string{"--root-check", "stop ovpn-admin", "--root-install=", "up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy", "exec -T openvpn"}},
 		"root bundle, dry run": {args: append([]string{"--dry-run"}, rootInstallArgs...), sites: []string{"config --services"}, printed: []string{"--root-check", "stop ovpn-admin"}},
@@ -514,6 +531,8 @@ func TestUpgradeSh_EveryComposeCallCarriesEveryFileInOrder(t *testing.T) {
 				t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
 			}
 			assertEveryComposeCallCarriesTheList(t, calls, "uptest", files...)
+			// the shipped proxy file builds its image: in no mode is anything pulled
+			noCall(t, calls, name, " pull")
 			if name != "backup only" { // it prints no compose command
 				assertEveryPrintedCommandCarriesTheList(t, stdout+stderr, "uptest", files...)
 			}
@@ -566,7 +585,7 @@ func TestUpgradeSh_TheProxyIsNotTouchedBeforeTheManagementInterfaceAnswers(t *te
 	if rc == 0 {
 		t.Fatalf("exit 0 although the management interface never answered\n%s", stdout)
 	}
-	fetched := callIndex(calls, "pull sync-proxy")
+	fetched := callIndex(calls, "build --pull")
 	vpn := callIndex(calls, "up -d --no-deps openvpn")
 	if fetched < 0 || vpn < 0 || fetched > vpn {
 		t.Fatalf("fetch %d, start of openvpn %d:\n%s", fetched, vpn, strings.Join(calls, "\n"))
@@ -583,19 +602,29 @@ func TestUpgradeSh_TheProxyIsNotTouchedBeforeTheManagementInterfaceAnswers(t *te
 			t.Errorf("the rollback text lacks %q:\n%s", w, stderr)
 		}
 	}
-	// a stack of registry images is pulled, not built
+	// a stack of registry images, the proxy's too, is pulled, not built
 	r = newProxyRig(t, true)
 	b, err := os.ReadFile(filepath.Join(r.proj, "docker-compose.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.write("docker-compose.yaml", strings.Replace(string(b), "    build:\n      context: .\n", "    image: x\n", 1))
-	rc, _, stderr, calls = r.run(proxyEnv("SHIM_EXEC_FAIL=1"), withFiles(proxyFiles, "--yes", "--mgmt-timeout", "2")...)
+	registryBase := strings.Replace(string(b), "    build:\n      context: .\n", "    image: x\n", 1)
+	r.write("docker-compose.yaml", registryBase)
+	r.write("docker-compose.sync-proxy.yaml", registryProxy(t))
+	rc, _, stderr, calls = r.run(proxyEnv("SHIM_EXEC_FAIL=1", "SHIM_REGISTRY_BASE=1", "SHIM_PROXY_BUILD="), withFiles(proxyFiles, "--yes", "--mgmt-timeout", "2")...)
 	if w := "  " + dc + "pull\n  " + dc + "up -d --force-recreate openvpn ovpn-admin sync-proxy\n"; rc == 0 || !strings.Contains(stderr, w) {
 		t.Errorf("rc %d, the rollback text of a pull stack lacks %q:\n%s", rc, w, stderr)
 	}
 	if got := callsWith(calls, " pull"); len(got) != 1 || !strings.HasSuffix(got[0], " pull") {
 		t.Errorf("a pull stack is fetched with one pull of everything: %v", got)
+	}
+	noCall(t, calls, "a pull stack", " build")
+	// registry images in the base file and the shipped proxy file: the proxy is built, the other two are pulled, also on the way back
+	r = newProxyRig(t, true)
+	r.write("docker-compose.yaml", registryBase)
+	rc, _, stderr, _ = r.run(proxyEnv("SHIM_EXEC_FAIL=1", "SHIM_REGISTRY_BASE=1"), withFiles(proxyFiles, "--yes", "--mgmt-timeout", "2")...)
+	if w := "  " + dc + "build\n  " + dc + "pull openvpn ovpn-admin\n  " + dc + "up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy\n"; rc == 0 || !strings.Contains(stderr, w) {
+		t.Errorf("rc %d, the rollback text of a registry stack with the shipped proxy file lacks %q:\n%s", rc, w, stderr)
 	}
 }
 
@@ -607,10 +636,11 @@ func TestUpgradeSh_RootRequestOnAProxyMasterRecreatesNothing(t *testing.T) {
 		t.Fatalf("rc %d\n%s\n%s", rc, stdout, stderr)
 	}
 	dc := composeWords("uptest", proxyFiles...)
-	build, pull, req := callIndex(calls, dc+"build --pull"), callIndex(calls, dc+"pull sync-proxy"), callIndex(calls, dc+"run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-request")
-	if build < 0 || !(build < pull && pull < req) {
-		t.Errorf("order: build %d, pull %d, request %d\n%s", build, pull, req, strings.Join(calls, "\n"))
+	build, req := callIndex(calls, dc+"build --pull"), callIndex(calls, dc+"run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-request")
+	if build < 0 || build > req {
+		t.Errorf("order: build %d, request %d\n%s", build, req, strings.Join(calls, "\n"))
 	}
+	noCall(t, calls, "the shipped proxy file", " pull")
 	for _, c := range calls {
 		if isComposeCall(c) && callHasWord(strings.TrimPrefix(c, dc), "up", "stop", "restart", "start", "down", "exec") {
 			t.Errorf("--root-request touched the stack: %q", c)
@@ -619,8 +649,8 @@ func TestUpgradeSh_RootRequestOnAProxyMasterRecreatesNothing(t *testing.T) {
 	if len(r.backups()) != 0 {
 		t.Errorf("--root-request took a backup")
 	}
-	if !strings.Contains(stdout, "1. build:      "+dc+"build --pull\n               "+dc+"pull sync-proxy\n") {
-		t.Errorf("the plan does not show the fetch of the proxy image:\n%s", stdout)
+	if !strings.Contains(stdout, "1. build:      "+dc+"build --pull\n2. request: ") {
+		t.Errorf("the build must be the only image step of the plan:\n%s", stdout)
 	}
 }
 
