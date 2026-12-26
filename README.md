@@ -253,8 +253,18 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
 ## Upgrading
 
-- Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up the PKI, ccd and audit directories its compose file mounts (`easyrsa_master/`, `ccd_master/` and `audit_master/` in the shipped file), but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
-- On a master that runs the sync proxy, do not use `scripts/upgrade.sh`: it recreates `openvpn` without the proxy. The same holds for a stack started from more than one compose file, such as a base file plus an overlay: the script passes one `-f` and would recreate the stack without the others, so it refuses. Upgrade either case by hand with the [by-hand procedure in UPGRADING.md](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master): it defines the backup by the mounts of the running containers, and carries your `-f` files, project name and environment through every command. Nobody has run it end to end yet. See also [Known limits](#known-limits).
+- Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up the PKI, ccd and audit directories its compose files mount (`easyrsa_master/`, `ccd_master/` and `audit_master/` in the shipped file), but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
+- **A master that runs the sync proxy, or any stack started from several compose files inside the project directory:** from v0.7.4 `scripts/upgrade.sh` upgrades it. Name every file, in the order the stack was started with, one `--compose-file` each:
+
+  ```bash
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4 --dry-run
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4
+  ```
+
+  - The script compares your list with the stack and refuses, with nothing changed, when they differ.
+  - Put `OVPN_SYNC_PROXY_CONF`, `OVPN_SYNC_TLS_DIR` and your other variables in `DIR/.env` or on the command line: `sudo` drops exported variables.
+  - The proxy's nginx file and its TLS directory are not in the backup. Copy them yourself.
+  - The script of v0.7.3 and older refuses such a stack, and a few stacks are still upgraded by hand: [the list](UPGRADING.md#v073--v074-the-script-upgrades-a-sync-proxy-master), [the by-hand procedure](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master). Nobody has run the by-hand procedure end to end yet.
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
@@ -270,7 +280,7 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
   - **What you see:** every container is Up, the slave is refused at the proxy and cannot sync, and the panel's `--selftest` still says PASS. Nothing in the output names the cause.
   - **Why:** the panel (`ovpn-admin`) and the sync proxy (`sync-proxy`) run in the network namespace of `openvpn` (`network_mode: service:openvpn`). A new `openvpn` container gets a new namespace; the other two keep running in the old one, which has only `lo`.
   - **What to do:** after you recreate `openvpn`, recreate `ovpn-admin` **and** `sync-proxy` as well, with all your `-f` files in their original order, or recreate the whole stack. A panel from the old namespace does not notice.
-  - **The upgrade script:** `scripts/upgrade.sh` recreates `openvpn` and `ovpn-admin` and never the proxy. Do not use it on a master that runs the sync proxy; upgrade that master by hand.
+  - **The upgrade script:** from v0.7.4 `scripts/upgrade.sh` recreates `ovpn-admin` and `sync-proxy` together after `openvpn`, when it is given both compose files ([Upgrading](#upgrading)).
 - **No 32-bit builds.** Images and release binaries are `amd64` and `arm64` only.
 - **Retention of `audit.tsv` is manual.** Nothing rotates the connection log; rotate it yourself ([docs/hardening/README.md](docs/hardening/README.md)). `openvpn.log` and `fail2ban.log` are rotated in the container.
 - **A user without an access list is unrestricted** inside the tunnel ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)).
@@ -286,15 +296,15 @@ GOARCH=arm64 ./build.sh                       # cross-compile
 go test -count=1 -timeout 55m ./...           # needs bash, sqlite3, python3 and flock installed; the root package alone took 32.4 minutes in QA's last full run
 ```
 
-CI: `.github/workflows/test.yaml` runs `go test -count=1 -timeout 2700s -v ./` as root (through `sudo`) on every push to master and every pull request (ubuntu-24.04, Docker present), after installing the easy-rsa release that `Dockerfile.ovpn-admin` pins, so the tests that need easy-rsa run there too. One test needs root and fails without it (`TestHashCostReportT66_TheReportDirectoryByItself/another_owner`: its `t.Skip` runs on the parent's `t`, so without root it fails the parent instead of skipping). Read `go test -v` for the SKIP lines: a green run does not mean every test ran.
+CI: `.github/workflows/test.yaml` runs `go test -count=1 -timeout 2700s -v ./` as root (through `sudo`) on every push to master and every pull request (ubuntu-24.04, Docker present), after installing the easy-rsa release that `Dockerfile.ovpn-admin` pins, so the tests that need easy-rsa run there too. One test needs root and fails without it (`TestHashCostReportT66_TheReportDirectoryByItself/another_owner`: its `t.Skip` runs on the parent's `t`, so without root it fails the parent instead of skipping). Seven rows about unreadable files need the opposite, because root can read everything: a step before the root step runs them as the runner user and fails on any `--- SKIP` line. The root step still prints 12 SKIP lines: those same seven, three evidence rows that run nowhere in CI, the seccomp row (`security-scan.yaml` runs the same script as a gate) and `TestFakeEasyrsa`, a helper process and not a test. Read `go test -v` for the SKIP lines: a green run does not mean every test ran.
 
 Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. Build `openvpn-user` from [third_party/openvpn-user](third_party/openvpn-user/README.md): upstream hashes at bcrypt cost 4 and has no cost-12 re-hash. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
 
 **Keeping the images patched.**
 
-- [COMPONENTS.md](COMPONENTS.md) lists every component in both images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages) and where each comes from.
-- [`security-scan.yaml`](.github/workflows/security-scan.yaml) builds both images, writes an SBOM for each, and runs Trivy, `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, and on pushes to master, tags and pull requests.
-- [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, `frontend/` npm packages, Docker base images and GitHub Actions. It does not see Alpine packages or the openvpn image's `ALPINE_VERSION`: bump those by hand.
+- [COMPONENTS.md](COMPONENTS.md) lists the components of the two release images (Alpine packages, OpenVPN, OpenSSL, easy-rsa, Go modules, npm packages) and of the sync-proxy image, and where each comes from.
+- [`security-scan.yaml`](.github/workflows/security-scan.yaml) builds the two release images and the sync-proxy image and scans all three with Trivy, writes an SBOM for each release image, and runs `govulncheck` and `npm audit`. It runs every Monday at 03:17 UTC, and on pushes to master, tags and pull requests.
+- [Dependabot](.github/dependabot.yml) opens update pull requests every week for Go modules, `frontend/` npm packages, Docker base images and GitHub Actions. It does not see Alpine packages (the pinned OpenVPN included), the panel image's pinned easy-rsa or the openvpn image's `ALPINE_VERSION`: bump those by hand.
 
 ## License
 

@@ -1,14 +1,15 @@
 # Upgrading ovpn-admin (docker compose)
 
-One script covers every version of a master that was started from one compose file and runs no sync proxy: `scripts/upgrade.sh`. (It refuses any other master. For v0.5.0 see the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master). For v0.6.0, a master that runs the sync proxy has [its own by-hand steps](#a-master-that-runs-the-sync-proxy).) It backs up the PKI, ccd and audit directories that its compose file mounts (not the state directory), builds or pulls the images, starts `openvpn`, waits for its management interface, then starts `ovpn-admin` and waits for `/ping`. The version you upgrade to comes from the compose file and the checkout you are on; `--target-version` (default `v0.1.3`) only changes the text of the messages, the name of the backup archive and the rollback text.
+One script covers every version of a master, with or without the sync proxy: `scripts/upgrade.sh`. From v0.7.4 it takes a stack started from several compose files: name each file with its own `--compose-file`, in the order the stack was started with ([v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master)). The script of an older checkout refuses such a master, and the sync proxy with it: for v0.5.0 see the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master), for v0.6.0 the [by-hand steps of a sync-proxy master](#a-master-that-runs-the-sync-proxy). The script backs up the PKI, ccd and audit directories, read from all the compose files you name (not the state directory, and not the proxy's nginx file and TLS directory), builds or pulls the images, starts `openvpn`, waits for its management interface, then starts `ovpn-admin` (together with `sync-proxy`, when the files define it) and waits for `/ping`. The version you upgrade to comes from the compose file and the checkout you are on; `--target-version` (default `v0.1.3`) only changes the text of the messages, the name of the backup archive and the rollback text.
 
 Pick your section:
 
 * [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
-  * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy)
+  * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy) (script older than v0.7.4, or a stack the script refuses)
 * [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (it follows the v0.6.0 section)
+* [v0.7.3 → v0.7.4: the script upgrades a sync-proxy master](#v073--v074-the-script-upgrades-a-sync-proxy-master) (it follows the v0.7.0 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
-  * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master)
+  * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master) (script older than v0.7.4, or a stack the script refuses)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
 * [v0.4.1 → v0.4.2](#v041--v042)
 * [v0.4.0 → v0.4.1](#v040--v041)
@@ -58,7 +59,7 @@ What changes: the VPN port now takes `tls-crypt-v2`. Every downloaded config car
 6. **Upgrade every slave first, then the master. The master's step is the one that ends every old config.**
    - *Every slave first, by hand* (the script does not upgrade a slave): on each slave update the checkout as in steps 2 and 3, build both images, and recreate both together with the slave's own project name and compose files: `docker compose -p openvpn-slave -f docker-compose-slave.yaml build --pull openvpn ovpn-admin`, then `docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recreate openvpn ovpn-admin` (the slave's panel runs in the network namespace of its `openvpn` container too, so recreating `openvpn` alone strands it; these two commands are written from the compose file and have not been run end to end). The slave's VPN port stays closed and its log says once a minute that it waits for the master's key. That is the plan: from now on the slave serves nobody, so no old config can go on working through it after the master has moved. Your users stay on the master. If you run UDP, a user whose config lists a waiting slave first may wait about a minute there before the client moves on (reasoned, not measured). Do not run the key command on a slave: the key comes from the master, and the command refuses.
    - *With the script* (a master started from one compose file): `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.5.0 --accept-client-reissue`. It takes the backup (the PKI, ccd and audit directories its compose file mounts, not the state directory: copy that yourself, see the README), builds, creates the server key, and starts `openvpn` and then `ovpn-admin`. Without the flag it stops before it changes anything and tells you what step 1 told you.
-   - *By hand* (a master the script refuses: it runs the sync proxy, or it was started from more than one compose file): follow the [by-hand upgrade of a multi-file master](#by-hand-upgrade-of-a-multi-file-master). It gives the backup (part A, before step 3), the build, the key init, the recreation of every service that takes part, and the checks, each with your own project name, your own `-f` files in their order and your own environment. **Nobody has run it end to end yet.** The key init is part C. **If you skip it, the new `openvpn` container does not start, and its log tells you to run it.**
+   - *By hand* (a master the script refuses: it runs the sync proxy, or it was started from more than one compose file): follow the [by-hand upgrade of a multi-file master](#by-hand-upgrade-of-a-multi-file-master). It gives the backup (part A, before step 3), the build, the key init, the recreation of every service that takes part, and the checks, each with your own project name, your own `-f` files in their order and your own environment. **Nobody has run it end to end yet.** The key init is part C. **If you skip it, the new `openvpn` container does not start, and its log tells you to run it.** A v0.7.4 or newer script accepts these stacks.
 
    The key is `pki/tls-crypt-v2-server.key` in the PKI directory that your stack mounts at `/etc/openvpn/easyrsa`: `easyrsa_master` in the shipped compose files, but an overlay can mount another directory there. Every tunnel drops at the restart.
 
@@ -76,9 +77,9 @@ Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older tha
 
 ### By-hand upgrade of a multi-file master
 
-**Who this is for.** A master that `scripts/upgrade.sh` refuses: it runs the sync proxy, or its stack was started from more than one compose file (a base file plus an overlay, such as `docker-compose.sync-proxy.yaml` or an overlay of your own that moves the PKI). It is the by-hand route of step 6. A slave is upgraded by hand too, with the first bullet of step 6; if a slave was started from several files, give it the same care, with its own project name and its own files.
+**Who this is for.** Three readers. (1) A checkout older than v0.7.4, whose `scripts/upgrade.sh` refuses a master that runs the sync proxy or was started from more than one compose file (a base file plus an overlay, such as `docker-compose.sync-proxy.yaml` or an overlay of your own that moves the PKI). (2) A stack that the script of v0.7.4 still refuses: the list is in [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master), "Still by hand". (3) Anyone who wants to read, step by step, what an upgrade of such a stack does. It is the by-hand route of step 6. A slave is upgraded by hand too, with the first bullet of step 6; if a slave was started from several files, give it the same care, with its own project name and its own files.
 
-**What has been run, and what has not.** The script's refusal of these stacks has been run against real Docker (QA, no upgrade was performed). The init **script** of part C, `tls-crypt-v2-init.sh`, was run on a live one-file stack for this release (the release note's `[LS]` and `[Q2]` rows), as a plain `docker run --init` with the container's environment, not through Compose. **The `docker compose run` form that part C gives has not been run anywhere.** It is the part that has to pick the right mount from your project, your files and your environment, and nobody has seen it do that. **Nobody has run this procedure, in this order, on a real multi-file stack.** It is written from the code and from the shipped compose files, so that each command carries the context it needs. It does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning.
+**What has been run, and what has not.** The refusal of these stacks by the script of that time has been run against real Docker (QA, no upgrade was performed). The init **script** of part C, `tls-crypt-v2-init.sh`, was run on a live one-file stack for this release (the release note's `[LS]` and `[Q2]` rows), as a plain `docker run --init` with the container's environment, not through Compose. **The `docker compose run` form that part C gives has not been run anywhere.** It is the part that has to pick the right mount from your project, your files and your environment, and nobody has seen it do that. **Nobody has run this procedure, in this order, on a real multi-file stack.** It is written from the code and from the shipped compose files, so that each command carries the context it needs. It does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning.
 
 **Every Docker command in this section is reasoned and has not been run, with these exceptions.** The archive and file-list comparison of part A (steps 4 and 5) was run on a throwaway directory tree without Docker, once with every source listed (no difference) and once with the state directory left out (the comparison caught it); the Docker commands around it were not run. Two commands in part E are not new: the management probe of E2 is the one `scripts/upgrade.sh` itself sends (line 774 at `761db61`), and the self-test of E4 was run by QA against a panel container set up as Compose sets it up (`[Q2]`, `handshake_wrap PASS`). Neither has been run through `"${DC[@]}"` on a multi-file stack. The *reasoned* marks further down only repeat this for single statements: a command without a mark is not proven by that.
 
@@ -147,7 +148,7 @@ Do part A **before step 3** (the checkout) and before you edit any file. The che
    for d in "$PKI" "$CCD" "$AUDIT" "$STATE"; do grep -Fxq "$d" "$CTX/backup-sources.txt" && echo "listed   $d" || echo "MISSING  $d"; done
    ```
 
-   **Failure:** a value is empty, or a line says `MISSING`. Fix `backup-sources.txt` until all four are listed. The `PKI` path is also where the server key will be (part C). `scripts/upgrade.sh --backup-only` is not a way round this: on a stack of several files the script refuses in its preflight (`scripts/upgrade.sh:415` at `761db61`), and it calls `backup()` only later (`:860`), so it takes no backup, and its own backup would leave out `state_master` as well.
+   **Failure:** a value is empty, or a line says `MISSING`. Fix `backup-sources.txt` until all four are listed. The `PKI` path is also where the server key will be (part C). Before v0.7.4, `scripts/upgrade.sh --backup-only` is not a way round this: on a stack of several files the script refuses in its preflight (at `761db61`, line 415), and it calls `backup()` only later (line 860), so it takes no backup. From v0.7.4 it is, with every `--compose-file` named; it still leaves out `state_master`.
 4. **Take the archive, owner-only.** It holds the CA private key.
 
    ```bash
@@ -180,13 +181,15 @@ Now do steps 1 to 5 above, in that order: tell your users, note your version, up
 #### B. Build both images, and compare the stack with what you captured
 
 ```bash
-"${DC[@]}" build --pull openvpn ovpn-admin
+"${DC[@]}" build --pull openvpn ovpn-admin sync-proxy
 diff "$CTX/config.rendered.yaml" <("${DC[@]}" config) && echo "the stack is described exactly as before the checkout"
 ```
 
+**`sync-proxy` belongs in the build.** Leave the name out only if your stack has no such service. From v0.7.4 the shipped `docker-compose.sync-proxy.yaml` builds the proxy's image on this host (`sync-proxy:local`, from `Dockerfile.sync-proxy`), and no registry has it. If you do not build it, an `up --no-build` that names `sync-proxy` stops the running containers and then ends with `No such image` (ran on a small stand-in stack, card `t_10fd5580`: nothing was left running). Up to v0.7.3 the overlay names a registry image. There the name builds nothing and does no harm (ran on Compose v5.4.0: exit status 0), and Compose pulls the image when it is missing.
+
 On a host with an old libseccomp, add `--build-arg ALPINE_VERSION=3.23` to the build, and never add `--build` to a later `up` (README, Configuration). The images must be built **before part C**: `setup/tls-crypt-v2-init.sh` is inside the built `openvpn` image, so the command in part C works only after this build.
 
-**Failure:** the build fails. Stop. **A difference in the `diff`** means the checkout or your environment changed the stack: the files, a mount or a setting. Read every difference; the `diff` prints the values that differ, secrets included, so do not paste it anywhere. For a stack on the shipped files expect none: between v0.4.4 and this release the two master compose files do not change (`git diff --stat eb86d0a b459ded -- 'docker-compose*.yaml'` names only `docker-compose-slave.yaml`, one comment; `eb86d0a` is the v0.4.4 commit). A difference you did not intend is a reason to stop and fix it here, not after the restart.
+**Failure:** the build fails. Stop. **A difference in the `diff`** means the checkout or your environment changed the stack: the files, a mount or a setting. Read every difference; the `diff` prints the values that differ, secrets included, so do not paste it anywhere. For a stack on the shipped files expect none: between v0.4.4 and this release the two master compose files do not change (`git diff --stat eb86d0a b459ded -- 'docker-compose*.yaml'` names only `docker-compose-slave.yaml`, one comment; `eb86d0a` is the v0.4.4 commit). If the checkout crosses from v0.7.3 or older to v0.7.4 or newer, expect one, in `sync-proxy`: a `build:` section and `image: sync-proxy:local` in place of the nginx image. A difference you did not intend is a reason to stop and fix it here, not after the restart.
 
 #### C. Create the server key, once, with the real mount
 
@@ -278,11 +281,11 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
   Use only the `cp` lines for files you have: the old server needs its `tls-auth` lines back, and the old panel needs a template with `<tls-auth>` in it. Put each file at the path your stack mounts it from (`$CTX/live-mounts.txt` lists the sources). A difference in the `diff` is something to understand before you go on, as in part B. Then rebuild and recreate with the same context, naming the same services:
 
   ```bash
-  "${DC[@]}" build --pull openvpn ovpn-admin
+  "${DC[@]}" build --pull openvpn ovpn-admin   # add sync-proxy only if the version you went back to builds it (v0.7.4 and newer)
   "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
   ```
 
-  Then prove that the old wrap is in force, and only then run part E, checks 1 to 3:
+  `grep -n 'build:' docker-compose.sync-proxy.yaml`, after the `git checkout`, tells which: no line means the proxy is a registry image, as in v0.7.3 and older. Then prove that the old wrap is in force, and only then run part E, checks 1 to 3:
 
   ```bash
   "${DC[@]}" exec -T openvpn grep -nE '^(tls-auth|tls-crypt-v2|key-direction)' /etc/openvpn/openvpn.conf
@@ -303,7 +306,7 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
 
 **Read steps 1 to 3 before anything else. This release needs a second computer and a ceremony away from the server. Your users keep their config files. Each connected tunnel drops once, for about 15 seconds.**
 
-**If you run slaves, your master runs the sync proxy, and `scripts/upgrade.sh` refuses it in every mode, the modes of steps 6 and 8 included.** Follow [A master that runs the sync proxy](#a-master-that-runs-the-sync-proxy), at the end of this section, in place of steps 4, 6 and 8. Its request, install and recreate are the commands that the slave rows of step 11 ran on their master. Its build, check, backup and rollback were not run on such a master.
+**If you run slaves, your master runs the sync proxy, and the `scripts/upgrade.sh` of v0.6.0 to v0.7.3 refuses it in every mode, the modes of steps 6 and 8 included.** From v0.7.4 the root modes take both files (`--compose-file` twice): the commands, and what ran, are in [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master), "A master that has no root yet". With an older script, follow [A master that runs the sync proxy](#a-master-that-runs-the-sync-proxy), at the end of this section, in place of steps 4, 6 and 8. Its request, install and recreate are the commands that the slave rows of step 11 ran on their master. Its build, check, backup and rollback were not run on such a master.
 
 **Before you begin, read the end date of your CA certificate.** On v0.5.x it is `pki/ca.crt`; after the upgrade the same certificate is `pki/legacy-ca.crt`:
 
@@ -337,7 +340,7 @@ What changes on the server: a root certificate authority, made on another comput
    sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request
    ```
 
-   Add `--project-name NAME` and `--compose-file NAME` if yours are not `openvpn-master` and `docker-compose.yaml`. The dry run prints the plan and every command and changes nothing (measured: 0 files and 0 containers changed, 0 docker events). The real run builds the new images and writes one file, `easyrsa_master/pki/reqs/ca.req`, and prints its SHA-256. Write that down for the ceremony. Your stack keeps running the old version: nothing is stopped, recreated or backed up. **From now until step 8 has finished, do not run `docker compose up` yourself.** What that would do has not been run.
+   Add `--project-name NAME` and `--compose-file NAME` if yours are not `openvpn-master` and `docker-compose.yaml`. (The script of v0.6.0 to v0.7.3 takes one file. From v0.7.4 a stack of several files gives `--compose-file` once per file, in the order it was started with, here and in step 8.) The dry run prints the plan and every command and changes nothing (measured: 0 files and 0 containers changed, 0 docker events). The real run builds the new images and writes one file, `easyrsa_master/pki/reqs/ca.req`, and prints its SHA-256. Write that down for the ceremony. Your stack keeps running the old version: nothing is stopped, recreated or backed up. **From now until step 8 has finished, do not run `docker compose up` yourself.** What that would do has not been run.
 7. **Hold the ceremony**, on a computer that is not the VPN host and is off the network. Take `ca.req` and its SHA-256 with you. The tool is `setup/root-ceremony.sh`, run in the project's `openvpn` image with `--network none`: `init` makes the root once, `sign <request>` signs the request and writes the bundle to `/transfer/root-bundle/` (`root-ca.crt`, `ca.crt`, `root-crl.pem`, `root-ca.id` and a manifest), and `copy` copies the root to the second medium. Before you sign, check that the request is the one step 6 printed. Write down the SHA-256 of the bundle's `root-ca.crt` on paper: that is the fingerprint of step 8. The root key stays on the ceremony media; it never goes onto the server. Nothing on the server waits for you. (The full runbook is `docs/ROOT-CA.md`, section 2. Its section 2.3 says what the screen of `init` shows: no prompt at all, so you type the passphrase blind, twice.)
 8. **Upgrade the master.** Copy the `root-bundle` directory to `easyrsa_master/root-in/root-bundle`. Then the dry run, then the real run:
 
@@ -458,9 +461,11 @@ Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older tha
 
 ### A master that runs the sync proxy
 
-**Who this is for.** A master that serves slaves. It runs the `sync-proxy` service, started from `docker-compose.yaml` plus `docker-compose.sync-proxy.yaml`. Every master with slaves runs it. Do steps 1 to 3 above. Then follow H1 to H10 below: they take the place of steps 4, 6 and 8, and steps 5 and 7 come in where H1 and H3 say. Steps 9 to 15 stay as they are.
+**Who this is for.** A master that serves slaves, with the script of v0.6.0 to v0.7.3, or with a stack that a newer script refuses. **From v0.7.4 the script does these steps itself,** with both compose files named: see [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master). There this section is the reference for what it does.
 
-**Why the script refuses.** The script passes one compose file. Recreating `openvpn` from the base file alone would drop the proxy's port 8443 and its fence, and leave the panel and the proxy in the old network namespace (read: `scripts/upgrade.sh:368-371`). So the script refuses such a master in every mode, `--root-request` and `--root-bundle` included. It refuses before it runs any compose command, stops anything or takes a backup. With the project name `openvpn-master` it prints:
+Such a master runs the `sync-proxy` service, started from `docker-compose.yaml` plus `docker-compose.sync-proxy.yaml`. Every master with slaves runs it. Do steps 1 to 3 above. Then follow H1 to H10 below: they take the place of steps 4, 6 and 8, and steps 5 and 7 come in where H1 and H3 say. Steps 9 to 15 stay as they are.
+
+**Why the script of v0.6.0 to v0.7.3 refuses.** That script passes one compose file. Recreating `openvpn` from the base file alone would drop the proxy's port 8443 and its fence, and leave the panel and the proxy in the old network namespace (read at `v0.7.3`, lines 368 to 371 of the script). So it refuses such a master in every mode, `--root-request` and `--root-bundle` included. It refuses before it runs any compose command, stops anything or takes a backup. With the project name `openvpn-master` it prints:
 
 ```
 ERROR: found a container of the compose project 'openvpn-master' for the service 'sync-proxy' (docker ps -a, label com.docker.compose.service), so this master runs the sync proxy, which needs both compose files (docker-compose.sync-proxy.yaml and the base file), and this script names only docker-compose.yaml. This script cannot upgrade a master that runs the sync proxy in this version: recreating openvpn without the proxy file would drop the proxy port and its fence and leave the panel and the proxy in the old network namespace. Nothing was changed. Follow README.md under "Upgrading" by hand.
@@ -469,13 +474,15 @@ FAILED during stage: preflight (exit code 1)
 No backup was taken, and this script changed no file of the install. Follow the message above.
 ```
 
-The text is `scripts/upgrade.sh:497` and `:302`. It ran on card `t_95ac9d65` in both root modes, each with and without `--dry-run`, and in the plain mode. Each run ended with exit status 1 and made no backup directory. (In the plain mode the last line is `No backup was taken and nothing was changed, so there is nothing to roll back.`) It ran against a stand-in: a running container labelled as the `sync-proxy` service of a throwaway project. It has not run against a real master. The message sends you to README.md, "Upgrading". That points to this file. For v0.6.0 this section is the by-hand path, not the v0.5.0 by-hand procedure that README names.
+The text is that of those versions (lines 497 and 302 of the script at `v0.7.3`). It ran on card `t_95ac9d65` in both root modes, each with and without `--dry-run`, and in the plain mode. Each run ended with exit status 1 and made no backup directory. (In the plain mode the last line is `No backup was taken and nothing was changed, so there is nothing to roll back.`) It ran against a stand-in: a running container labelled as the `sync-proxy` service of a throwaway project. It has not run against a real master. The message sends you to README.md, "Upgrading". That points to this file. For v0.6.0 this section is the by-hand path, not the v0.5.0 by-hand procedure that README names.
+
+This is the script of v0.6.0 to v0.7.3. From v0.7.4 the root modes take both files (`--compose-file` twice). Both modes ran through the script on a proxy master in a lab, on real Docker and without a slave (card `t_3c8cb5d9`, row Q6).
 
 **What was run on a real master, and what was not.**
 
 - **Run.** Card `t_56cbbe15` (the release note's `[B7]`) ran the commands of H1, H3, H4, H7, H8 and H9 below, in that order, and the log, namespace and client checks of H10, on a real master. That master was v0.5.1 (`0f664e7`), started from `docker-compose.yaml` and `docker-compose.sync-proxy.yaml`, with a slave syncing through the proxy. The probe is `probes/slave-v060.sh`, lines 275-303; its run of record used the images of `d432d38`. The installer ended with status 0 and the master served. `ovpn-admin` and `sync-proxy` were both in the namespace of the new `openvpn`. A client with its v0.5.1 file got 3 of 3 pings. A user created after the install got a file whose `<ca>` is the root. A slave still on v0.5.1 fetched the rooted files through the recreated proxy about 5 seconds later. What the slaves did next is step 11.
 - **How the lab differs from your host.** One host. A small override file per stack: images named by variable, no published host port, a subnet of its own, a pinned address. A throwaway CA for the proxy's TLS certificate. A sync every 20 seconds. The ceremony on the same host, with a throwaway passphrase passed in the environment. Never do that: hold it as step 7 and `docs/ROOT-CA.md` say.
-- **Not run on such a master.** The build (H2: the lab used images built beforehand). The installer's check (H5). The backup (H6). The management probe and `/ping` of H10 (the lab read the `openvpn` log and asked the panel from inside the container's namespace). The Confirm of step 10. A stop in the middle of the install. The rollback. These are the script's own steps, read from its source, with `"${DC[@]}"` in place of the script's one `-f`; each step names its line. The check and the backup ran through the script on a master started from one file (card `t_e190ed50`).
+- **Not run on such a master.** The build (H2: the lab used images built beforehand). The installer's check (H5). The backup (H6). The management probe and `/ping` of H10 (the lab read the `openvpn` log and asked the panel from inside the container's namespace). The Confirm of step 10. A stop in the middle of the install. The rollback. These are the script's own steps, read from its source, with `"${DC[@]}"` in place of the script's `-f` arguments; each step names its line, in the script of v0.7.4. The check and the backup ran through the script on a master started from one file (card `t_e190ed50`), and the script's build, check, backup, management probe and `/ping` on a proxy master (card `t_3c8cb5d9`, row Q6).
 
 **One context for every command.** Use the context of the v0.5.0 by-hand procedure ("One context for every command", and part A, step 1, which reads the project name and the file list from the running containers). Work from the project directory, in one shell. Put the variables your files need in `.env`: `BASIC_USERNAME`, `BASIC_PASSWORD`, `OVPN_SYNC_PROXY_CONF`, `OVPN_SYNC_TLS_DIR`, `OVPN_MASTER_TOKEN`, and any others your files list. Then set (with your own project name and files, if they differ):
 
@@ -491,12 +498,14 @@ The probe's `m051` and `m060` are this same list, plus the lab's override file (
 **H2. Build the new images.**
 
 ```bash
-"${DC[@]}" build --pull openvpn ovpn-admin
+"${DC[@]}" build --pull openvpn ovpn-admin sync-proxy
 ```
 
-This is part B of the v0.5.0 by-hand procedure, and the build the script's `--root-request` runs (`scripts/upgrade.sh:1123`). On a host with an old libseccomp, read part B first. The stack keeps running the old images. Not in the probe.
+`sync-proxy` must be in this build from v0.7.4 on: H9 runs `up --no-build`, and without the image it stops the stack and ends with `No such image` (part B of the v0.5.0 by-hand procedure). On v0.6.0 to v0.7.3 the name builds nothing and does no harm.
 
-**H3. The request** (probe line 277; the script's form is `scripts/upgrade.sh:863`, which adds `-T`):
+This is part B of the v0.5.0 by-hand procedure, and the build the script's `--root-request` runs (`scripts/upgrade.sh:1413`; it names no service, so it builds every one that has a `build:` section). On a host with an old libseccomp, read part B first. The stack keeps running the old images. Not in the probe.
+
+**H3. The request** (probe line 277; the script's form is `scripts/upgrade.sh:1134`, which adds `-T`):
 
 ```bash
 "${DC[@]}" run --rm --no-deps ovpn-admin /app/ovpn-admin --root-request
@@ -527,16 +536,16 @@ sha256sum easyrsa_master/root-in/root-bundle/root-ca.crt
 
 The 64 characters must be the root fingerprint on your paper. If they are not, stop: `docs/ROOT-CA.md`, section 3.4. Two differences from the probe. The probe read the fingerprint from the transfer folder, before the copy. Read it from the copy instead: that is the file the installer reads. And the probe handed the installer the fingerprint this command printed. You type it from your paper in H5 and H8. That is what makes a swapped bundle fail.
 
-**H5. The installer's check** (the script's first step of `--root-bundle`, `scripts/upgrade.sh:872-873`; not in the probe):
+**H5. The installer's check** (the script's first step of `--root-bundle`, `scripts/upgrade.sh:1143-1144`; not in the probe):
 
 ```bash
 "${DC[@]}" run -T --rm --no-deps ovpn-admin /app/ovpn-admin --root-install=/mnt/easyrsa/root-in/root-bundle --root-check --root-fingerprint=<from your paper>
 echo "check status: $?"
 ```
 
-`/mnt/easyrsa/root-in/root-bundle` is the copy of H4 as the panel container sees it. The check writes nothing, and it runs while the panel still runs (`scripts/upgrade.sh:866-867`). Go on only on status 0. If it refuses, nothing was changed: read its line, and the list "If the upgrade refuses" in step 8. The fingerprint refusal is quoted in `docs/ROOT-CA.md`, section 3.3.
+`/mnt/easyrsa/root-in/root-bundle` is the copy of H4 as the panel container sees it. The check writes nothing, and it runs while the panel still runs (`scripts/upgrade.sh:1137-1138`). Go on only on status 0. If it refuses, nothing was changed: read its line, and the list "If the upgrade refuses" in step 8. The fingerprint refusal is quoted in `docs/ROOT-CA.md`, section 3.3.
 
-**H6. The backup**, after the check passed and before the first write, as in the script (`scripts/upgrade.sh:1319-1322`). The commands are the script's backup (`scripts/upgrade.sh:1063`, `:1079-1081` and `:1086-1090`); not in the probe:
+**H6. The backup**, after the check passed and before the first write, as in the script (`scripts/upgrade.sh:1611-1614`). The commands are the script's backup (`scripts/upgrade.sh:1350`, `:1366-1368` and `:1373-1377`); not in the probe:
 
 ```bash
 ARCHIVE="$PWD/backups/pre-v0.6.0-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
@@ -549,13 +558,13 @@ sudo sha256sum "$ARCHIVE"
 
 Leave out `audit_master` if your compose file does not mount it. Expect `tar exit status: 0`, mode `600`, and more than 0 entries. If the mode is not `600`, run `sudo chmod 600 "$ARCHIVE"` (part A, step 4, of the v0.5.0 by-hand procedure). Write down the path and the sha256. This archive holds what the script's backup holds (step 8, item 2). It does not hold the state directory, nor the proxy's nginx file and TLS directory, which are normally outside the checkout. Copy those yourself, or define the backup by the mounts of the running containers, as part A, steps 3 to 5, of the v0.5.0 by-hand procedure does.
 
-**H7. Stop the panel** (probe line 286; `scripts/upgrade.sh:882`). The VPN keeps serving:
+**H7. Stop the panel** (probe line 286; `scripts/upgrade.sh:1153`). The VPN keeps serving:
 
 ```bash
 "${DC[@]}" stop ovpn-admin
 ```
 
-**H8. Install the root** while the old VPN still serves (probe lines 287-290; the script's form is `scripts/upgrade.sh:896-897`, which adds `-T`):
+**H8. Install the root** while the old VPN still serves (probe lines 287-290; the script's form is `scripts/upgrade.sh:1167-1168`, which adds `-T`):
 
 ```bash
 "${DC[@]}" run --rm --no-deps ovpn-admin /app/ovpn-admin --root-install=/mnt/easyrsa/root-in/root-bundle --root-fingerprint=<from your paper>
@@ -581,7 +590,7 @@ Write down the signed-until date. The restart it asks for is H9. Go on only on s
 "${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
 ```
 
-The script recreates `openvpn` and `ovpn-admin` (`scripts/upgrade.sh:921`). Here `sync-proxy` is named too, because it lives in the network namespace of `openvpn`: part D of the v0.5.0 by-hand procedure says why. The probe named all three.
+The script of v0.7.4 runs this same command when its files define the proxy (`scripts/upgrade.sh:1193`, the words are at `:631`); an older one names `openvpn` and `ovpn-admin` only. `sync-proxy` is named because it lives in the network namespace of `openvpn`: part D of the v0.5.0 by-hand procedure says why. The probe named all three.
 
 **H10. Check** (probe lines 293-303, and the script's two waits):
 
@@ -596,25 +605,25 @@ curl -fsS http://127.0.0.1:8080/ping
 
 - **The first line** (probe lines 293-295) must show `Initialization Sequence Completed` and no `ERROR` line. The start can take a while: repeat it. The script waits up to 180 seconds; the probe waited up to 240. `$P-openvpn-1` is the container name Compose V2 gives, the one the probe uses (`probes/slave-v060.sh:240`).
 - **The loop** (probe lines 296-298) must print `container:` and the same 12 characters as `openvpn`, for both services. In the lab: `ovpn-admin network: container:a3515a06b636 (openvpn: a3515a06b636)`, and the same for `sync-proxy`. Another id means that service is in a dead namespace: part E, checks 1 and 3, of the v0.5.0 by-hand procedure say what to do.
-- **The management probe** is the script's (`scripts/upgrade.sh:1132`; part E, check 2). It must print a line with `OpenVPN Version`. Not run on this path.
-- **`/ping`** is the script's health check (`scripts/upgrade.sh:43`, `:1269`). It must answer with no error. Not run on this path: the lab asked the panel from inside the container's namespace (probe line 299).
+- **The management probe** is the script's (`scripts/upgrade.sh:1424`; part E, check 2). It must print a line with `OpenVPN Version`. Not run on this path.
+- **`/ping`** is the script's health check (`scripts/upgrade.sh:63`, `:1561`). It must answer with no error. Not run on this path: the lab asked the panel from inside the container's namespace (probe line 299).
 - **A client with its old file connects** (probe line 300: 3 of 3 pings). Then a slave's next sync goes through the new proxy: part E, check 5, of the v0.5.0 by-hand procedure says what to read.
 
 Then do steps 9 to 15 above. Step 9's first bullet means here: H8 ended with status 0, and H10 passed. **Step 10, the Confirm of the server certificate, was not done in the lab.** Step 11: upgrade every slave the same day, after this master.
 
-**If H8 stops or refuses.** Run H8 again, with the same bundle and fingerprint: it finishes what was begun. That is the installer's promise, with the exceptions step 8 lists. Step 8's list "If the upgrade refuses" applies as written, with `"${DC[@]}" stop` in place of `docker compose -p openvpn-master stop`. After a restore of a stopped step 3, the stack is stopped. The script then starts the new `openvpn` first, which waits with its port closed while the journal is there, runs the installer beside it, and starts the panel once the management interface answers, without recreating `openvpn` (`scripts/upgrade.sh:842-853` and `:905-919`). By hand that is:
+**If H8 stops or refuses.** Run H8 again, with the same bundle and fingerprint: it finishes what was begun. That is the installer's promise, with the exceptions step 8 lists. Step 8's list "If the upgrade refuses" applies as written, with `"${DC[@]}" stop` in place of `docker compose -p openvpn-master stop`. After a restore of a stopped step 3, the stack is stopped. The script then starts the new `openvpn` first, which waits with its port closed while the journal is there, runs the installer beside it, and starts the panel once the management interface answers, without recreating `openvpn` (`scripts/upgrade.sh:1113-1124` and `:1176-1190`). By hand that is:
 
 ```bash
 "${DC[@]}" up -d --no-build --no-deps openvpn
 "${DC[@]}" run --rm --no-deps ovpn-admin /app/ovpn-admin --root-install=/mnt/easyrsa/root-in/root-bundle --root-fingerprint=<from your paper>
-"${DC[@]}" up -d --no-build --no-deps ovpn-admin sync-proxy
+"${DC[@]}" up -d --no-build --no-deps --force-recreate ovpn-admin sync-proxy
 ```
 
-Run the last line only after the management probe of H10 answers. Then run H10. The script's commands are the first and the last line without `sync-proxy` (`scripts/upgrade.sh:852` and `:918`); naming the proxy there is reasoned, not run. The script's kill table ran these resumes on a master started from one file (card `t_e190ed50`), not on this path.
+Run the last line only after the management probe of H10 answers. Then run H10. The first and the last line are the commands of the v0.7.4 script on a proxy master (`scripts/upgrade.sh:1123` and `:1190`, the words of the last one are at `:632`); on such a master this resume is reasoned, not run. The script's kill table ran these resumes on a master started from one file (card `t_e190ed50`), not on this path.
 
-**If the new `openvpn` does not serve after H9.** Read `"${DC[@]}" logs --tail 40 openvpn`. A start that waits on a failed check names the cause and goes on by itself once it is fixed: it reads its checks again every 5 seconds (read: `scripts/upgrade.sh:1138-1139`). The script reads the record of such a wait with `"${DC[@]}" exec -T openvpn sh -c 'f="${OVPN_STATE_DIR:-/var/lib/ovpn-admin}/control/start-wait"; if [ -f "$f" ]; then printf "start-wait: "; head -n 1 "$f"; fi'` (`scripts/upgrade.sh:1137`). If the container has ended, the script's advice is `up -d openvpn ovpn-admin` once you have fixed what the log names (`scripts/upgrade.sh:947`). On this path that is `"${DC[@]}" up -d openvpn ovpn-admin sync-proxy`, then H10 (reasoned, not run).
+**If the new `openvpn` does not serve after H9.** Read `"${DC[@]}" logs --tail 40 openvpn`. A start that waits on a failed check names the cause and goes on by itself once it is fixed: it reads its checks again every 5 seconds (read: `scripts/upgrade.sh:1430-1431`). The script reads the record of such a wait with `"${DC[@]}" exec -T openvpn sh -c 'f="${OVPN_STATE_DIR:-/var/lib/ovpn-admin}/control/start-wait"; if [ -f "$f" ]; then printf "start-wait: "; head -n 1 "$f"; fi'` (`scripts/upgrade.sh:1429`). If the container has ended, fix what the log names. The script's advice for a proxy master is then two commands (`scripts/upgrade.sh:1213`): `"${DC[@]}" up -d openvpn`, and `"${DC[@]}" up -d --no-deps --force-recreate ovpn-admin sync-proxy`. Then do H10 (reasoned, not run).
 
-**Rollback on this path.** The two ways of step 14, with the same limits: only while the transition is open, and neither has been run after a finished upgrade, on any master. On this path neither has been run at all. Two changes from step 14. Every Compose command carries `"${DC[@]}"`. And the start is a build and a forced recreate of all three services, as in part F of the v0.5.0 by-hand procedure, not `up -d --build`, so that no service is left in the old namespace (the hazard of part D; read: `scripts/upgrade.sh:489-490`).
+**Rollback on this path.** The two ways of step 14, with the same limits: only while the transition is open, and neither has been run after a finished upgrade, on any master. On this path neither has been run at all. Two changes from step 14. Every Compose command carries `"${DC[@]}"`. And the start is a build and a forced recreate of all three services, as in part F of the v0.5.0 by-hand procedure, not `up -d --build`, so that no service is left in the old namespace (the hazard of part D; the script's own rollback text does the same, read: `scripts/upgrade.sh:322-325`).
 
 - **The design's way, which keeps what you did on v0.6.0** (step 14, first way):
 
@@ -622,9 +631,9 @@ Run the last line only after the management probe of H10 answers. Then run H10. 
   "${DC[@]}" stop
   sudo cp -p easyrsa_master/pki/legacy-ca.crt easyrsa_master/pki/ca.crt
   git checkout <the version you noted in H1>
-  "${DC[@]}" build --pull openvpn ovpn-admin
+  "${DC[@]}" build --pull openvpn ovpn-admin   # add sync-proxy only if that version builds it (v0.7.4 and newer)
   "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
-  curl -fsS http://127.0.0.1:8080/ping
+  curl -fsS http://127.0.0.1:8080/ping         # repeat it for up to a minute
   ```
 
   Then run the loop of H10: both services must show the id of the new `openvpn`. What step 14 says after its commands holds here too, and so does its paragraph for going back after an interrupted install (its "command of step 8" is H8 here). Do this on every slave you had already upgraded too.
@@ -635,9 +644,9 @@ Run the last line only after the management probe of H10 answers. Then run H10. 
   sudo mv easyrsa_master easyrsa_master.failed-upgrade && sudo mv ccd_master ccd_master.failed-upgrade && sudo mv audit_master audit_master.failed-upgrade
   sudo tar -xzf backups/pre-v0.6.0-<UTC time>.tar.gz -C .
   git checkout <the version you noted in H1>
-  "${DC[@]}" build --pull openvpn ovpn-admin
+  "${DC[@]}" build --pull openvpn ovpn-admin   # add sync-proxy only if that version builds it (v0.7.4 and newer)
   "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
-  curl -fsS http://127.0.0.1:8080/ping
+  curl -fsS http://127.0.0.1:8080/ping         # repeat it for up to a minute
   ```
 
   Leave out the `audit_master` move if your compose file does not mount it. Keep the `*.failed-upgrade` directories until the old version runs. It undoes everything you did on v0.6.0 in the PKI, revocations included.
@@ -693,11 +702,11 @@ The start checks the new file within seconds and goes on by itself. (Ran in the 
 3. **A master that runs the sync proxy:** by hand. Set `P` and `DC` as in [its section](#a-master-that-runs-the-sync-proxy), make the backup of H6 (with `v0.7.0` in its name), then:
 
    ```bash
-   "${DC[@]}" build --pull openvpn ovpn-admin
+   "${DC[@]}" build --pull openvpn ovpn-admin sync-proxy
    "${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
    ```
 
-   Then do the checks of H10.
+   (`sync-proxy` in the build: needed from v0.7.4 on, and it builds nothing on v0.7.0 to v0.7.3. See H2.) Then do the checks of H10.
 
 **Then every slave**, both images together (use your own project name and files):
 
@@ -714,6 +723,105 @@ docker compose -p openvpn-slave -f docker-compose-slave.yaml up -d --force-recre
 - **Reasoned, not run:** the `docker compose` commands above; `scripts/upgrade.sh` for this release against a real compose project; a slave on v0.6.x under a master on v0.7.0 while the transition is open, and a slave on v0.7.0 under a master on v0.6.x (this release changes no file that the sync carries, so each is expected to behave as it does today; with the transition closed, a v0.6.1 slave under a v0.7.0 master did run, on both OpenVPN versions); the default sync period of 600 seconds; an upgrade straight from v0.5.x to v0.7.0. For that last one follow the v0.6.0 section, with `v0.7.0` as the version.
 
 **Rollback.** Check out the version you noted and build and recreate the same way. This release writes nothing that v0.6.1 cannot read (reasoned, not run as a rollback). A slave whose copy of `legacy-ca.crt` has ended waits again on v0.6.x: `docs/ROOT-CA.md`, section 5.3, has the step by hand. A transition that has closed stays closed.
+
+## v0.7.3 → v0.7.4: the script upgrades a sync-proxy master
+
+**What changes for you.** `scripts/upgrade.sh` now upgrades a master that runs the sync proxy, and any stack started from several compose files inside the project directory. The proxy's image is new too: the shipped `docker-compose.sync-proxy.yaml` builds it on your host from `Dockerfile.sync-proxy` (nginx 1.30.9, with busybox upgraded for its CVEs), where v0.7.3 pulled an nginx image. No user needs a new file.
+
+**Before you start.**
+
+- **The master must already have its root** (v0.6.0 section). The command below stops without one, with nothing changed: `ERROR: this master has no root ...`. A fresh v0.7.3 install has none. Use "A master that has no root yet", further down.
+- **Put your variables in `DIR/.env`, or on the command line after `sudo`.** `sudo` drops exported variables. The two shipped files require `BASIC_USERNAME`, `BASIC_PASSWORD`, `OVPN_SYNC_PROXY_CONF` and `OVPN_SYNC_TLS_DIR`, and the script stops when one is missing. Nothing stops you when an optional one is missing: without `OVPN_MASTER_TOKEN` the new panel starts and serves no slave.
+- **Copy what the backup leaves out:** `state_master/`, the proxy's nginx file (`OVPN_SYNC_PROXY_CONF`) and its TLS directory (`OVPN_SYNC_TLS_DIR`). The script's archive holds the PKI, ccd and audit directories only.
+
+**Upgrade the master.**
+
+1. Note your version (`git describe --tags --always`), then `git fetch --tags && git checkout v0.7.4` (once that tag exists).
+2. **A master that runs the sync proxy:** name both files, in the order the stack was started with. First the dry run, then the real run:
+
+   ```bash
+   sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4 --dry-run
+   sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4
+   ```
+
+   A stack with other overlays names each of them the same way. Add `--project-name NAME` if yours is not `openvpn-master`.
+3. **A master started from `docker-compose.yaml` alone:** the same two commands without `--compose-file`, as before.
+
+**What the plan shows** for the two shipped files (`DC` stands for `docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml`, which the script prints in full):
+
+```
+compose files: docker-compose.yaml, docker-compose.sync-proxy.yaml (merged in this order)
+upgrade:       DC build --pull
+start:         DC up -d --no-deps openvpn
+               wait for the management interface for up to 180s (probe below)
+               DC up -d --no-deps --force-recreate ovpn-admin sync-proxy
+```
+
+`build --pull` is the only image step: it builds the proxy with the other two. A second line, a pull by name, appears only when your own files mix built and registry images.
+
+**What to expect while it runs.**
+
+- **Tunnels may drop, or may not.** The `openvpn` image can come out identical to the one you run. Compose then keeps the container and its tunnels. If the image is new, the container is replaced and every tunnel drops once. Plan for the drop. On a proxy master the panel and the proxy are recreated in both cases.
+- **One sync of a slave can fail** while the proxy is replaced (`connection refused` or `connection reset by peer` in the slave's log). The next one succeeds: with the default setting, up to 10 minutes later.
+
+**When it refuses.** The script compares your list with the one Compose recorded on the containers. It wants the same files in the same order, and it stops before any backup or change when they differ. With one file named on a proxy master in `/srv/ovpn-admin` it prints:
+
+```
+ERROR: the containers of the compose project 'openvpn-master' were started from the compose files '/srv/ovpn-admin/docker-compose.yaml,/srv/ovpn-admin/docker-compose.sync-proxy.yaml' (Compose label com.docker.compose.project.config_files, in that order), and this run names '/srv/ovpn-admin/docker-compose.yaml'. The two lists must be the same files in the same order: Compose merges the files in order, so recreating the stack from another list would drop or change the bind mounts, ports and settings that the other files set, and the backup would be read from the wrong files. Name every file the stack was started from, in that order, one --compose-file for each: --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml. Nothing was changed.
+```
+
+Run it again with the flags at the end of the message. The same refusal comes for a wrong order, for a file too many and for the overlay alone. If a recorded file is not directly inside the project directory, the message sends you to the by-hand procedure instead.
+
+**If no container of the project exists, nothing checks your list.** The script warns and goes on, so make sure that the files are the right ones.
+
+**A master that has no root yet.** Take the two root runs of the v0.6.0 section (steps 6 to 10), with both files named each time and the ceremony of `docs/ROOT-CA.md` between them:
+
+```bash
+sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4 --root-request
+sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4 --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper>
+```
+
+Run each with `--dry-run` first. The first run builds the images and touches no container. The second one stops the panel, installs the root and recreates all three services in one command: every tunnel drops once, and slaves get `502` from the proxy until then. Check out v0.7.4 before the first run, and do not change the checkout between the two: the second run builds nothing and needs the images of the first (read in the script; a changed checkout was not run).
+
+**If the new `openvpn` does not start,** the script stops and leaves the panel and the proxy as they are. They still run, but in the network namespace of the old `openvpn` container, so neither can be reached. Fix what the log names and run the command again (reasoned, not run), or go back.
+
+**Rollback.** After a failure the script prints these steps with your names filled in (add `--previous-ref v0.7.3` to its command, and the version is filled in too). By hand:
+
+```bash
+DC=(docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
+"${DC[@]}" stop
+git checkout v0.7.3
+"${DC[@]}" build
+"${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
+curl -fsS http://127.0.0.1:8080/ping
+```
+
+**Repeat the last command for up to a minute.** Right after the start it can fail (`Recv failure: Connection reset by peer`); in the lab the panel answered 12 seconds later. Keep the data as it is, and do not restore the backup unless the data itself is damaged. (v0.7.3 does not build the proxy, so there `build` makes two images and Compose uses the nginx image of v0.7.3.)
+
+**Then every slave,** by hand, both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file). The script does not upgrade a slave.
+
+**Still by hand** (the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master)):
+
+- a compose file outside the project directory, or one with a comma in its name;
+- a PKI, ccd or audit directory outside the project directory;
+- in a stack of several files, a mount of one of those directories in the long form (`type`/`source`/`target`), unless you rewrite it as `- SOURCE:TARGET`;
+- in a stack of several files, one more service of yours with `network_mode: service:openvpn`: the script would leave it in the old namespace;
+- a stack of several files that were edited, or whose variables changed, since it was started, so that `openvpn` mounts another directory than the files now name;
+- a checkout older than v0.7.4, whose script refuses all of this.
+
+A checkout that was moved or renamed is refused as well; the message names the two ways on. **In a stack of one file, a proxy whose service is not called `sync-proxy` is not seen:** the script goes on and leaves that proxy in the old namespace.
+
+**What ran, and what did not.** QA ran seven proofs, Q1 to Q7, on real Docker at `bfd8be8`, and all passed (card `t_3c8cb5d9`, `QA-REAL-UPGRADE-REPORT.md` in the evidence directory of v0.7.4, outside this repository). The lab was Docker 29.10.2 with Compose v5.4.0, on one host.
+
+- **Q1:** the real run above on a v0.7.3 proxy master with a slave syncing, twice. Once `openvpn` was replaced, once Compose kept it. Both times the panel and the proxy joined its namespace, port 8443 was published and fenced, and the slave's next sync got `200`.
+- **Q2:** the dry run changed no file and no container.
+- **Q3:** the refusals above, each after one read of Docker.
+- **Q4:** a failed start of `openvpn`, then the printed rollback to v0.7.3, with the data kept.
+- **Q5:** on a master of one file, the dry run and `--backup-only --dry-run` print what the v0.7.3 script printed, apart from the time.
+- **Q6:** `--root-request`, a ceremony and `--root-bundle` on a proxy master without a slave.
+- **Q7:** `--backup-only` with an overlay that moves the PKI: the archive holds the moved directory, and an overlay edited after the start is refused.
+- **Reasoned, not run:** `docker-compose` V1 with several files; a Compose older than v5.4.0; a slave on a second host.
+- **Not run:** `sudo` itself (the lab ran as root); a connected VPN client; the restore from the archive; a full upgrade of a stack whose overlay moves the PKI; the resume after an interrupted root install on a proxy master; `linux/arm64`.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
@@ -1124,9 +1232,9 @@ Status: ready to publish. This section is the first one in the file on purpose: 
 
 ## What the script does and never does
 
-* Preflight: docker compose, the compose file, required variables, bind-mount sources, a warning when there is no audit mount.
+* Preflight: docker compose, the compose files, required variables, bind-mount sources, a warning when there is no audit mount.
 * Requirements: Bash 4.2 or newer; both `docker compose` (V2 plugin, tried first) and `docker-compose` (V1, at least 1.25, refused when older) are supported, and the manual commands below work with either (write `docker-compose` for V1).
-* Backup (tar.gz, mode 600, in a mode 700 directory) of `easyrsa_master/`, `ccd_master/` and, when the compose file mounts it, `audit_master/`. It prints path, size, entries and sha256.
+* Backup (tar.gz, mode 600, in a mode 700 directory) of `easyrsa_master/`, `ccd_master/` and, when a compose file mounts it, `audit_master/`. These are the names of the shipped file: the script reads the real ones from all the compose files of the run. It prints path, size, entries and sha256. Not in it: `state_master/`, and the sync proxy's nginx file and TLS directory.
 * `build --pull` (compose file with `build:`) or `pull` (registry images), then the ordered start (next paragraph), then `GET /ping`.
 * It never runs `down`, `down -v`, a volume removal or a delete, and it never rolls back by itself. On a failure it prints the rollback steps with your paths filled in.
 
@@ -1134,7 +1242,7 @@ Options:
 
 ```
 --project-dir DIR       compose file and data directories (required)
---compose-file NAME     default docker-compose.yaml
+--compose-file NAME     default docker-compose.yaml; from v0.7.4 give it once per file, in the order the stack was started with
 --project-name NAME     default openvpn-master, as in start.sh; it must match your running stack
 --target-version VER    default v0.1.3; messages, backup file name and rollback text only
 --backup-dir DIR        default <project-dir>/backups
@@ -1147,7 +1255,7 @@ Options:
 --yes                   no confirmation prompt
 ```
 
-**Ordered start.** The script runs `up -d --no-deps openvpn`, waits until the management interface answers inside the container (`nc` to `127.0.0.1:8989`, up to `--mgmt-timeout` seconds), and only then runs `up -d --no-deps ovpn-admin`. (The probe holds the connection open for a second: BusyBox `nc` exits on end of input and would otherwise drop the reply.) ovpn-admin connects to that management interface, and on a first start OpenVPN can take ~20s to generate DH parameters before it listens; a single `up -d` starts both at once and the admin retries against a port that is not open yet. If the interface does not answer in time, the script does not start or recreate ovpn-admin, prints the last 40 openvpn log lines and the rollback steps, and exits non-zero.
+**Ordered start.** The script runs `up -d --no-deps openvpn`, waits until the management interface answers inside the container (`nc` to `127.0.0.1:8989`, up to `--mgmt-timeout` seconds), and only then runs `up -d --no-deps ovpn-admin`. When the compose files define the sync proxy, that last command is `up -d --no-deps --force-recreate ovpn-admin sync-proxy`: both live in the network namespace of `openvpn` and must join the new one. (The probe holds the connection open for a second: BusyBox `nc` exits on end of input and would otherwise drop the reply.) ovpn-admin connects to that management interface, and on a first start OpenVPN can take ~20s to generate DH parameters before it listens; a single `up -d` starts both at once and the admin retries against a port that is not open yet. If the interface does not answer in time, the script does not start or recreate ovpn-admin or the sync proxy, prints the last 40 openvpn log lines and the rollback steps, and exits non-zero.
 
 The data of a running stack is often root-owned (the openvpn container hands `audit_master/` to the `nobody` user, mode 700). If the backup fails with a permission error, re-run with `sudo`.
 
@@ -1554,13 +1662,14 @@ Never use `down -v` and never delete `easyrsa_master/` (it holds your CA) or `au
 
 ## Rollback
 
-`scripts/upgrade.sh` never rolls back by itself. On a failure after the backup it prints these steps with your paths filled in (the `audit_master` line appears when the compose file mounts it):
+`scripts/upgrade.sh` never rolls back by itself. On a failure after the backup it prints these steps with your paths filled in (the `audit_master` line appears when the compose file mounts it). For a master that runs the sync proxy, use the rollback of [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master): it recreates all three services in one command.
+
 ```bash
 docker compose -p openvpn-master stop
 mv easyrsa_master easyrsa_master.failed-upgrade && mv ccd_master ccd_master.failed-upgrade && mv audit_master audit_master.failed-upgrade
 tar -xzf backups/pre-v0.1.3-<timestamp>.tar.gz -C .
 git checkout <previous tag or commit>
 docker compose -p openvpn-master up -d --build   # registry images: pull, then up -d
-curl -fsS http://127.0.0.1:8080/ping
+curl -fsS http://127.0.0.1:8080/ping             # it can fail right after the start: repeat it for up to a minute
 ```
 Keep the `*.failed-upgrade` directories until the old version runs, then remove them by hand. `audit_master.failed-upgrade` has the login history written after the backup; keep it if you want that history.

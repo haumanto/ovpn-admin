@@ -51,8 +51,10 @@ updates:
           - "minor"
           - "patch"
 
-  # Base images named in Dockerfile.ovpn-admin and Dockerfile.openvpn (Dependabot reads every file in "/"
-  # whose name contains "Dockerfile"): node:24-alpine, golang:1.26-alpine, alpine:3.23 (admin runtime).
+  # Base images named in Dockerfile.ovpn-admin, Dockerfile.openvpn and Dockerfile.sync-proxy (Dependabot reads every file in "/"
+  # whose name contains "Dockerfile"): node:24-alpine, golang:1.26.12-alpine, alpine:3.23 (admin runtime),
+  # nginx:1.30-alpine (sync proxy, pinned by digest).
+  # A Go bump also changes the go-vuln job and "go" in both go.mod files (see COMPONENTS.md).
   # Limitation: the OpenVPN image uses "alpine:${ALPINE_VERSION}" (an ARG default), which Dependabot
   # cannot resolve, so bump that ARG by hand (see COMPONENTS.md).
   # Dependabot cannot see apk package versions; those are bumped by hand. The Go modules of openvpn-user are tracked by the gomod block above.

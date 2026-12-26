@@ -1,6 +1,6 @@
 # The offline root: ceremony runbook
 
-**Status: final text for v0.6.0, which is tagged (`v0.6.0`), with the updates to section 5.3 that are part of v0.7.0.** Its author is the Editor (card `t_e32384e5`). QA read it against the tree for v0.7.0 (cards `t_6ac70fa5` and `t_8778053f`): the lines changed for v0.7.0 by hand, and every line reference; the older lines were searched by script, not read by hand. The security reads are of the product code, not of this document. Written at `b80f216`; its line references were moved to `wt/v060gate` at `6f6ad3a` on card `t_ae4f2519` (the product files of `6f6ad3a` are those of `d432d38`). For v0.7.0 (card `t_55bead54`) section 5.3 was brought to `ea8c8f8` and `SPEC.md` revision 13, and the line references to `scripts/upgrade.sh`, `setup/configure.sh` and `setup/transition.sh` were moved to that commit. The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
+**Status: final text for v0.6.0, which is tagged (`v0.6.0`), with the updates to section 5.3 that are part of v0.7.0.** Its author is the Editor (card `t_e32384e5`). QA read it against the tree for v0.7.0 (cards `t_6ac70fa5` and `t_8778053f`): the lines changed for v0.7.0 by hand, and every line reference; the older lines were searched by script, not read by hand. The security reads are of the product code, not of this document. Written at `b80f216`; its line references were moved to `wt/v060gate` at `6f6ad3a` on card `t_ae4f2519` (the product files of `6f6ad3a` are those of `d432d38`). For v0.7.0 (card `t_55bead54`) section 5.3 was brought to `ea8c8f8` and `SPEC.md` revision 13, and the line references to `scripts/upgrade.sh`, `setup/configure.sh` and `setup/transition.sh` were moved to that commit. For v0.7.4 (card `t_747e4466`) the text about a master that runs the sync proxy was updated, and the line references to `scripts/upgrade.sh` were moved to `bfd8be8`. The script it describes is `setup/root-ceremony.sh` (sha256 `5ebe039ac0df5add00b0d9e4d6c3fcba07d6197a98739f9dba485466c79120d6`). The design it follows is `SPEC.md` revision 8, sections 8 and 9 (kept outside this repository, in the evidence directory of the v0.6.0 design).
 
 Each claim carries one of three marks, the ones the design uses:
 
@@ -10,7 +10,7 @@ Each claim carries one of three marks, the ones the design uses:
 
 **Read this first: what this build can and cannot do.**
 
-- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8). Not on a master that runs the sync proxy, which every master with slaves does: the script refuses that master (read: `scripts/upgrade.sh:488-497`), and that master is upgraded by hand (UPGRADING.md, "A master that runs the sync proxy").
+- It can make the root, sign the request of an **existing** install, and install the bundle with `scripts/upgrade.sh` (UPGRADING.md, "v0.5.x → v0.6.0", steps 6 to 8). On a master that runs the sync proxy, which every master with slaves does, this needs the script of v0.7.4 or newer and both `--compose-file` flags (ran on one lab master without a slave, card `t_3c8cb5d9`). The script of v0.6.0 to v0.7.3 refuses that master, and it is then upgraded by hand (UPGRADING.md, "A master that runs the sync proxy").
 - It cannot make a root for a **fresh** install. That path is not built.
 - **Renewal has not been run in this build.** The installer has a renewal kind (read: `rootca.go:616`); nobody has run it.
 - **No recovery is built.** `--replace-root`, `--root-stage`, `--root-unstage` and `--new-issuing-key` refuse and change nothing. So a lost root, or a lost or stolen issuing key, cannot be repaired with this build (section 6).
@@ -33,7 +33,7 @@ Follow it in order. Each line points at the section that explains it.
 
 **On the server (section 2.1)**
 
-- [ ] `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request --dry-run`, then the same without `--dry-run`.
+- [ ] `sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request --dry-run`, then the same without `--dry-run`. A master that runs the sync proxy adds `--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml` (script of v0.7.4 or newer).
 - [ ] Write on paper: **the SHA-256 of the request** it prints.
 - [ ] Copy `easyrsa_master/pki/reqs/ca.req` to TRANSFER.
 
@@ -52,7 +52,7 @@ Follow it in order. Each line points at the section that explains it.
 
 - [ ] Copy `root-bundle` from TRANSFER to `easyrsa_master/root-in/root-bundle`.
 - [ ] `sha256sum easyrsa_master/root-in/root-bundle/root-ca.crt`: it must match the root fingerprint on your paper.
-- [ ] `sudo scripts/upgrade.sh ... --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper> --dry-run`, then without `--dry-run`.
+- [ ] `sudo scripts/upgrade.sh ... --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper> --dry-run`, then without `--dry-run`. A master that runs the sync proxy adds `--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml` (script of v0.7.4 or newer).
 - [ ] If it says `not the fingerprint you gave`: **stop**. Do not type the number it shows. Read section 3.3.
 
 **After (sections 4 and 5)**
@@ -112,12 +112,14 @@ Then:
 
 The root signs a request made on the server, for the key the server already signs with. Get it first.
 
-From UPGRADING.md, "v0.5.x → v0.6.0", step 6 (the script's mode, read: `scripts/upgrade.sh:122`):
+From UPGRADING.md, "v0.5.x → v0.6.0", step 6 (the script's mode, read: `scripts/upgrade.sh:167`):
 
 ```bash
 sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request --dry-run
 sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request
 ```
+
+A master that runs the sync proxy adds `--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml` (script of v0.7.4 or newer).
 
 The real run builds the new images and writes one file, `easyrsa_master/pki/reqs/ca.req`. Your stack keeps running the old version. It prints (read: `rootca.go:186`):
 
@@ -290,7 +292,7 @@ Every line starts with `root-ceremony:` (read: `setup/root-ceremony.sh:31`).
 
 ### 3.1 Copy the bundle
 
-Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:826`).
+Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:1097`).
 
 ### 3.2 Check the fingerprint by hand
 
@@ -311,9 +313,11 @@ sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-bundle 
 sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-bundle easyrsa_master/root-in/root-bundle --root-fingerprint <from your paper>
 ```
 
+A master that runs the sync proxy adds `--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml` (script of v0.7.4 or newer).
+
 Type the fingerprint **from your paper**, not from the screen of 3.2. That is the point of the paper: a bundle swapped on the way fails here (SPEC 7.3).
 
-The first thing the real run does is the installer's check, which writes nothing. The dry run only prints the plan; it does not run the check (read: `scripts/upgrade.sh:169-175`).
+The first thing the real run does is the installer's check, which writes nothing. The dry run only prints the plan; it does not run the check (read: `scripts/upgrade.sh:214-219`).
 
 **When the fingerprint does not match**, the installer prints (read: `rootca.go:570` and `rootca.go:121`; a test checks the words `not the fingerprint you gave`, `rootca_kill_test.go:241`):
 
@@ -321,7 +325,7 @@ The first thing the real run does is the installer's check, which writes nothing
 ERROR: the SHA-256 of the bundle's root-ca.crt is <what the bundle has>, not the fingerprint you gave (<what you typed>). The bundle may have been swapped. Nothing was changed.
 ```
 
-and the upgrade script then adds (read: `scripts/upgrade.sh:874` and `scripts/upgrade.sh:295-302`):
+and the upgrade script then adds (read: `scripts/upgrade.sh:1145` and `scripts/upgrade.sh:359-366`):
 
 ```
 ERROR: the installer's check refused (its message is above). This run changed nothing: it took no backup, stopped nothing and did not touch the VPN. If the message says that --root-install is an unknown flag, the panel image is still the old one: run --root-request first, it builds the new images.
@@ -332,13 +336,13 @@ No backup was taken, and this script changed no file of the install. Follow the 
 
 The script's lines were read in the code. Nobody has run this mismatch through `scripts/upgrade.sh`.
 
-A fingerprint of the wrong length or with a non-hex character is refused before that, by the script (read: `scripts/upgrade.sh:355`):
+A fingerprint of the wrong length or with a non-hex character is refused before that, by the script (read: `scripts/upgrade.sh:436`):
 
 ```
 ERROR: --root-fingerprint must be the SHA-256 of root-ca.crt: 64 hex digits, as written on your paper
 ```
 
-Capital or small letters do not matter (read: `rootca.go:556`; `scripts/upgrade.sh:355`).
+Capital or small letters do not matter (read: `rootca.go:556`; `scripts/upgrade.sh:436-437`).
 
 ### 3.4 What a mismatch means
 
@@ -364,7 +368,7 @@ The root is installed.
 Restart the openvpn container in a window: OpenVPN reads the CA file only when it starts.
 ```
 
-and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1331`). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
+and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1623`). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
 
 **Check the signed-until date the installer prints against the one on your paper.** They should be the same day. The installer's date is the earlier of the issuing certificate's end and the root revocation list's end (read: `rootca.go:691-697`), and the ceremony makes both with the same number of days.
 
@@ -580,8 +584,8 @@ A new root and a new issuing key: 6.3 with a new root (SPEC 9.5). The old root i
 
 | Message (where it is printed) | Read |
 |---|---|
-| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1307`) | sections 1 and 2 |
-| `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:782`) | sections 1 to 3, from the checklist |
+| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1599`) | sections 1 and 2 |
+| `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:1053`) | sections 1 to 3, from the checklist |
 | `ERROR: the root files in pki/ are incomplete: ... Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:440`) | section 3: run the step 8 command again with the same bundle and your fingerprint |
 | `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:453`) | section 3, as above |
 | `ERROR: pki/legacy-ca.crt ends on ...` or `ended on ...`, ending `(docs/ROOT-CA.md)` (`setup/transition.sh:473-492`) | section 5.3 |
