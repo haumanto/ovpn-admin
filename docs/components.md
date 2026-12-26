@@ -10,7 +10,7 @@ The versions that ship in the two release images, `ovpn-admin` and `openvpn`, an
 | Trivy scan of each of the three images, sync-proxy included (`CRITICAL,HIGH`, unfixed included) | Job `scan` | same | Table in the job log. Pull requests never fail on findings. Master, tags and the weekly run fail the job. SARIF goes to the Security tab (code scanning) from master and the weekly run. |
 | `govulncheck ./...` | Job `go-vuln` | same | Reports only vulnerabilities in code the binary can actually reach. |
 | `npm audit --omit=dev --audit-level=high` | Job `npm-audit` | same | Production npm dependencies only. |
-| Update pull requests | [dependabot.yml](../.github/dependabot.yml) | weekly | Go modules (`/` and `/third_party/openvpn-user`), npm (`/frontend`), Dockerfile base images, GitHub Actions, Helm chart dependencies. Minor and patch updates are grouped, majors come separately, 5 open PRs at most per ecosystem. |
+| Update pull requests | [dependabot.yml](../.github/dependabot.yml) | weekly | Go modules (`/` and `/third_party/openvpn-user`), npm (`/frontend`), Dockerfile base images, GitHub Actions. Minor and patch updates are grouped, majors come separately, 5 open PRs at most per ecosystem. |
 
 The four jobs are independent, so one red job does not hide the others.
 
@@ -45,7 +45,6 @@ Open an SBOM to answer "do we ship package X at all?": `jq '.packages[] | select
 | npm package (production) | `npm audit` output | `frontend/package.json`, `frontend/package-lock.json` | `cd frontend && npm install <package>@<fixed-version>` or `npm audit fix --omit=dev`, then rebuild the UI. |
 | openvpn-user binary (built from vendored source) | `usr/local/bin/openvpn-user (gobinary)` | `third_party/openvpn-user/go.mod` and `go.sum` (Go modules), `Dockerfile.ovpn-admin` **and** `Dockerfile.openvpn` (stage `openvpn-user-builder`: `alpine:3.23` on the build host, with the Go toolchain copied from `golang:1.26.12-alpine`; native `gcc`, or the unpinned Alpine package `zig` as C compiler when the target architecture differs from the build host, so no build runs under qemu) | Modules: `cd third_party/openvpn-user && go get <module>@<fixed-version> && go mod tidy`. Standard library: the Go toolchain row above. Do not edit the vendored `.go` files, except to carry forward the eight documented local modifications (marker `LOCAL PATCH`); see [third_party/openvpn-user/README.md](../third_party/openvpn-user/README.md) for the update rules and the checks to repeat. |
 | GitHub Action used by CI | n/a | `.github/workflows/*.yaml` | Dependabot opens the PR. Actions pinned to a commit SHA keep the `# vX.Y.Z` comment next to it. |
-| Helm chart dependency | n/a | `charts/openvpn-admin/Chart.yaml` | Dependabot opens the PR (none today). |
 
 ## Bump procedure
 

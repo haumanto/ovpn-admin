@@ -112,7 +112,7 @@ Then:
 
 The root signs a request made on the server, for the key the server already signs with. Get it first.
 
-From UPGRADING.md, "v0.5.x → v0.6.0", step 6 (the script's mode, read: `scripts/upgrade.sh:167`):
+From UPGRADING.md, "v0.5.x → v0.6.0", step 6 (the script's mode, read: `scripts/upgrade.sh:168`):
 
 ```bash
 sudo scripts/upgrade.sh --project-dir DIR --target-version v0.6.0 --root-request --dry-run
@@ -292,7 +292,7 @@ Every line starts with `root-ceremony:` (read: `setup/root-ceremony.sh:31`).
 
 ### 3.1 Copy the bundle
 
-Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:1097`).
+Plug TRANSFER into the server. Copy the whole `root-bundle` folder to `easyrsa_master/root-in/root-bundle` in your project directory (UPGRADING.md, step 8). The installer runs in the panel container and sees only the easy-rsa directory, so the bundle must be inside it (read: `scripts/upgrade.sh:1108`).
 
 ### 3.2 Check the fingerprint by hand
 
@@ -317,7 +317,7 @@ A master that runs the sync proxy adds `--compose-file docker-compose.yaml --com
 
 Type the fingerprint **from your paper**, not from the screen of 3.2. That is the point of the paper: a bundle swapped on the way fails here (SPEC 7.3).
 
-The first thing the real run does is the installer's check, which writes nothing. The dry run only prints the plan; it does not run the check (read: `scripts/upgrade.sh:214-219`).
+The first thing the real run does is the installer's check, which writes nothing. The dry run only prints the plan; it does not run the check (read: `scripts/upgrade.sh:215-220`).
 
 **When the fingerprint does not match**, the installer prints (read: `rootca.go:570` and `rootca.go:121`; a test checks the words `not the fingerprint you gave`, `rootca_kill_test.go:241`):
 
@@ -325,7 +325,7 @@ The first thing the real run does is the installer's check, which writes nothing
 ERROR: the SHA-256 of the bundle's root-ca.crt is <what the bundle has>, not the fingerprint you gave (<what you typed>). The bundle may have been swapped. Nothing was changed.
 ```
 
-and the upgrade script then adds (read: `scripts/upgrade.sh:1145` and `scripts/upgrade.sh:359-366`):
+and the upgrade script then adds (read: `scripts/upgrade.sh:1156` and `scripts/upgrade.sh:366-373`):
 
 ```
 ERROR: the installer's check refused (its message is above). This run changed nothing: it took no backup, stopped nothing and did not touch the VPN. If the message says that --root-install is an unknown flag, the panel image is still the old one: run --root-request first, it builds the new images.
@@ -336,13 +336,13 @@ No backup was taken, and this script changed no file of the install. Follow the 
 
 The script's lines were read in the code. Nobody has run this mismatch through `scripts/upgrade.sh`.
 
-A fingerprint of the wrong length or with a non-hex character is refused before that, by the script (read: `scripts/upgrade.sh:436`):
+A fingerprint of the wrong length or with a non-hex character is refused before that, by the script (read: `scripts/upgrade.sh:443`):
 
 ```
 ERROR: --root-fingerprint must be the SHA-256 of root-ca.crt: 64 hex digits, as written on your paper
 ```
 
-Capital or small letters do not matter (read: `rootca.go:556`; `scripts/upgrade.sh:436-437`).
+Capital or small letters do not matter (read: `rootca.go:556`; `scripts/upgrade.sh:443-444`).
 
 ### 3.4 What a mismatch means
 
@@ -368,7 +368,7 @@ The root is installed.
 Restart the openvpn container in a window: OpenVPN reads the CA file only when it starts.
 ```
 
-and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1623`). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
+and the upgrade script ends with `Upgrade to v0.6.0 finished` (read: `scripts/upgrade.sh:1645`, and `scripts/upgrade.sh:1642` after a resumed install). The script recreates `openvpn` itself, so on the upgrade path there is nothing more to restart. Then follow UPGRADING.md steps 9 and 10.
 
 **Check the signed-until date the installer prints against the one on your paper.** They should be the same day. The installer's date is the earlier of the issuing certificate's end and the root revocation list's end (read: `rootca.go:691-697`), and the ceremony makes both with the same number of days.
 
@@ -584,8 +584,8 @@ A new root and a new issuing key: 6.3 with a new root (SPEC 9.5). The old root i
 
 | Message (where it is printed) | Read |
 |---|---|
-| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1599`) | sections 1 and 2 |
-| `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:1053`) | sections 1 to 3, from the checklist |
+| `step 7: hold the ceremony with .../pki/reqs/ca.req and the SHA-256 above (docs/ROOT-CA.md).` (`scripts/upgrade.sh:1617`) | sections 1 and 2 |
+| `ERROR: this master has no root (...) ... make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` (`scripts/upgrade.sh:1060`) | sections 1 to 3, from the checklist |
 | `ERROR: the root files in pki/ are incomplete: ... Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:440`) | section 3: run the step 8 command again with the same bundle and your fingerprint |
 | `ERROR: pki/root-ca.crt is not the root that pki/root-ca.id names (...). Only the installer writes them. Run it again with your bundle: docs/ROOT-CA.md.` (`setup/configure.sh:453`) | section 3, as above |
 | `ERROR: pki/legacy-ca.crt ends on ...` or `ended on ...`, ending `(docs/ROOT-CA.md)` (`setup/transition.sh:473-492`) | section 5.3 |
