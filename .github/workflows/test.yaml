@@ -16,9 +16,13 @@ name: Test (Go suite)
 # What the runner does NOT have is easy-rsa, so a step installs it: the release that Dockerfile.ovpn-admin pins, version and sha256
 # read from that file. NOT Ubuntu's package: 24.04 has easy-rsa 3.1.7, under the 3.2.5 floor of the panel image, and the renewal
 # and root rows FAIL with it. Without any easy-rsa those rows skip on their own and the job is green without having run them.
-# Nothing is disabled, filtered or skipped by this file. What still skips: opt-in rows that need an environment variable
-# (OVPN_SECCOMP_CHECK, OVPN_REAL_ACL_ROOT, OVPN_AUDIT_REAL_DIR), rows about unreadable files, which root can always read, and
-# TestFakeEasyrsa, which is a helper process of other tests and not a test.
+# Nothing is disabled, filtered or skipped by this file. The root step still prints 12 SKIP lines:
+#   - 7 rows about unreadable files, which root can always read. They run for real in the step before it, as the runner user;
+#     that step fails if one of them skips.
+#   - 3 evidence rows that need an environment variable and a prepared fixture, and run nowhere in CI: TestAuditRealRun
+#     (OVPN_AUDIT_REAL_DIR), TestWatcherAcl_RealRuleScript and TestWatcherAcl_RealRuleScript_PanelSave (OVPN_REAL_ACL_ROOT).
+#   - TestSeccompWriteCheckInContainer (OVPN_SECCOMP_CHECK): security-scan.yaml runs the same script as a step that gates.
+#   - TestFakeEasyrsa, which is a helper process of other tests and not a test.
 # Read the SKIP lines in the log ("go test -v") to see what did not run: a green job does not mean every test ran.
 
 on:
@@ -98,6 +102,25 @@ jobs:
         env:
           WORKSPACE: ${{ github.workspace }}
         run: d="$WORKSPACE"; while [ "$d" != / ]; do sudo chmod o+x "$d"; d=$(dirname "$d"); done
+
+      # The six tests that hold the 7 rows root skips (a file or directory without permission bits stops every user but root). No
+      # sudo here. BEFORE the root step: that step then reuses this build, and the caches do not hold root's files yet. A skipped
+      # row exits 0 in go test, so the step looks for SKIP lines itself. The list is by name: add a new row that skips under root.
+      # "shell: bash" is what turns pipefail on, so the exit code of go test is not lost behind tee.
+      - name: Go test (not root, the unreadable-file rows that root cannot check)
+        shell: bash
+        env:
+          GOMODCACHE: ${{ steps.gocache.outputs.modcache }}
+          GOCACHE: ${{ steps.gocache.outputs.buildcache }}
+        run: |
+          log="$RUNNER_TEMP/go-test-nonroot.log"
+          rc=0
+          go test -count=1 -v -run '^(TestAuditT8_AFifoALinkAndADirectoryInPlaceOfTheRecordAreNotValidAndDoNotHoldTheReader|TestDeleteNeverRewritesAnIndexItCannotRead|TestArchiveFailsClosedWhenTheCaKeyCannotBeRead|TestAdminAuditStartupFailsOnAReadOnlyFile|TestCRLSetUnreadableFiles|TestBanScriptUserNameEdges)$' ./ 2>&1 | tee "$log" || rc=$?
+          if grep -e '--- SKIP' "$log" > "$log.skips"; then
+            sed 's/^ */::error::skipped, but it must run in this step: /' "$log.skips"
+            exit 1
+          fi
+          exit "$rc"
 
       # Root, with the runner user's PATH (so go and openssl are found) and the runner user's Go cache directories (so the cache
       # restored above is the one used and the one saved afterwards). HOME is root's own.
