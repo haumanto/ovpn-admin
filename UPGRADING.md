@@ -323,7 +323,7 @@ What changes on the server: a root certificate authority, made on another comput
 1. **Users who already have a config file keep it.** No user needs a new file because of this upgrade. Measured with the Linux `openvpn` client, 2.7.10 and 2.6.23: a file made on v0.5.1, unchanged, connected after the upgrade (3 of 3 pings). Not tested: OpenVPN Connect, Tunnelblick, any client older than 2.6.
 2. **The plain upgrade refuses a master without a root.** `scripts/upgrade.sh --target-version v0.6.0` without the root flags of steps 6 and 8 stops before the plan, the backup or any change, and says: `ERROR: this master has no root (none of root-ca.crt, root-crl.pem and root-ca.id is in <easyrsa>/pki), and this script does not upgrade a master to v0.6.0 without one, so it changed nothing: make the root first, as docs/ROOT-CA.md says, with --root-request and then --root-bundle DIR --root-fingerprint HEX.` Measured: 0 files, 0 containers and 0 docker events changed, and no backup (card `t_bd048786`). Use steps 6 and 8. **The start itself does not refuse:** a v0.6.0 `openvpn` started by hand on a master with no root serves as v0.5.x does, with one CA (measured, card `t_56cbbe15`). The design wants that start to wait (D12). So do not start the new images by hand before step 8.
 3. **Read the ceremony runbook, `docs/ROOT-CA.md`, once, to the end.** The script's messages and the start's error lines point to it. Step 7 is its short form.
-4. **Note your current version** (`git describe --tags --always`). You need it for step 14. Update the checkout: `git fetch --tags && git checkout v0.6.0` (once that tag exists).
+4. **Note your current version** (`git describe --tags --always`). You need it for step 14. Update the checkout: `git fetch --tags && git checkout v0.6.0`.
 5. **If you mount your own `openvpn.conf`:** change the `ca` and `crl-verify` lines and add the `extra-certs` line, as in the shipped `setup/openvpn.conf`:
 
    ```
@@ -803,6 +803,7 @@ curl -fsS http://127.0.0.1:8080/ping
 **Still by hand** (the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master)):
 
 - a compose file outside the project directory, or one with a comma in its name;
+- a project directory with a comma in its path: Compose records the files as a comma separated list, so the script takes the running stack for another one and refuses it (`were not started from this checkout`), with nothing changed;
 - a PKI, ccd or audit directory outside the project directory;
 - in a stack of several files, a mount of one of those directories in the long form (`type`/`source`/`target`), unless you rewrite it as `- SOURCE:TARGET`;
 - in a stack of several files, one more service of yours with `network_mode: service:openvpn`: the script would leave it in the old namespace;
@@ -1234,6 +1235,7 @@ Status: ready to publish. This section is the first one in the file on purpose: 
 
 * Preflight: docker compose, the compose files, required variables, bind-mount sources, a warning when there is no audit mount.
 * Requirements: Bash 4.2 or newer; both `docker compose` (V2 plugin, tried first) and `docker-compose` (V1, at least 1.25, refused when older) are supported, and the manual commands below work with either (write `docker-compose` for V1).
+* The address check (fixed addresses inside the automatic range) needs `python3` on the host. Without it the script prints `ovpn-pool: python3 is required` and `WARNING: address check NOT completed`, skips the check and goes on. (That warning suggests `sudo`, which does not help when `python3` is missing.)
 * Backup (tar.gz, mode 600, in a mode 700 directory) of `easyrsa_master/`, `ccd_master/` and, when a compose file mounts it, `audit_master/`. These are the names of the shipped file: the script reads the real ones from all the compose files of the run. It prints path, size, entries and sha256. Not in it: `state_master/`, and the sync proxy's nginx file and TLS directory.
 * `build --pull` (compose file with `build:`) or `pull` (registry images), then the ordered start (next paragraph), then `GET /ping`.
 * It never runs `down`, `down -v`, a volume removal or a delete, and it never rolls back by itself. On a failure it prints the rollback steps with your paths filled in.
