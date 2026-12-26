@@ -9,7 +9,8 @@ Pick your section:
 * [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
   * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy) (script older than v0.7.4, or a stack the script refuses)
 * [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (it follows the v0.6.0 section)
-* [v0.7.3 → v0.7.4: the script upgrades a sync-proxy master](#v073--v074-the-script-upgrades-a-sync-proxy-master) (it follows the v0.7.0 section)
+* [v0.7.4 → v0.7.5: the script needs Compose v2.22.0](#v074--v075-the-script-needs-compose-v2220) (it follows the v0.7.0 section)
+* [v0.7.3 → v0.7.4: the script upgrades a sync-proxy master](#v073--v074-the-script-upgrades-a-sync-proxy-master) (it follows the v0.7.5 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
   * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master) (script older than v0.7.4, or a stack the script refuses)
 * [v0.4.3 → v0.4.4](#v043--v044-the-connection-hooks-event-file-is-proven)
@@ -735,6 +736,36 @@ The first import after this can log a timeout error (`the VPN server did not ans
 - **Reasoned, not run:** the `docker compose` commands above; `scripts/upgrade.sh` for this release against a real compose project; a slave on v0.6.x under a master on v0.7.0 while the transition is open, and a slave on v0.7.0 under a master on v0.6.x (this release changes no file that the sync carries, so each is expected to behave as it does today; with the transition closed, a v0.6.1 slave under a v0.7.0 master did run, on both OpenVPN versions); the default sync period of 600 seconds; an upgrade straight from v0.5.x to v0.7.0. For that last one follow the v0.6.0 section, with `v0.7.0` as the version.
 
 **Rollback.** Check out the version you noted and build and recreate the same way. This release writes nothing that v0.6.1 cannot read (reasoned, not run as a rollback). A slave whose copy of `legacy-ca.crt` has ended waits again on v0.6.x: `docs/ROOT-CA.md`, section 5.3, has the step by hand. A transition that has closed stays closed.
+
+## v0.7.4 → v0.7.5: the script needs Compose v2.22.0
+
+**What changes for you.** `scripts/upgrade.sh` now checks your Compose version first, and two of its messages about the backup are corrected. The panel changes only in its version string. There is no data migration, no config change and no new file for any user. [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md) has the full list of changes and limits.
+
+- **You need the `docker compose` plugin v2.22.0 or newer.** Check it with `docker compose version` before you start. The script refuses an older plugin, a version it cannot read and a host with only the standalone `docker-compose` (V1). It does so in its preflight, before any backup or change. Upgrade Compose, or install the plugin, and run it again. Why: [the requirements](#what-the-script-does-and-never-does).
+- **The rollback text tells you whether the backup holds the server key.** On a master from v0.5.0 or newer it does, and a restore causes no second re-issue. Still, restore only if the data itself is damaged.
+- **After a resumed root install, the script tells you which backup to keep.** The archive it names, the resume-run archive, holds the half-installed PKI. Keep the backup of the first run, the only one from before the install.
+
+**Upgrade the master.**
+
+1. Note your version (`git describe --tags --always`), then `git fetch --tags && git checkout v0.7.5`.
+2. **A master that runs the sync proxy:** first the dry run, then the real run:
+
+   ```bash
+   sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5 --dry-run
+   sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5
+   ```
+
+3. **A master started from `docker-compose.yaml` alone:** the same two commands without `--compose-file`.
+
+Everything else is as in the [v0.7.4 section](#v073--v074-the-script-upgrades-a-sync-proxy-master): what to prepare, what to expect, the refusals, the stacks that are still upgraded by hand, and the rollback (go back to `v0.7.4` there). **Then every slave,** after the master, both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file).
+
+**From v0.7.3** go straight to v0.7.5: follow the v0.7.4 section and write `v0.7.5` where its commands say `v0.7.4`.
+
+**What ran, and what did not.** QA ran the changed script on real Docker 29.10.2, on x86_64 (card `t_9d9c41a5`).
+
+- **Ran:** the refusals on plugin v2.20.3, on v2.21.0 and on a host with V1 only, with nothing changed; the dry run on v2.22.0, v2.24.7 and v2.40.3; one full upgrade of a v0.7.3 proxy master on v2.22.0, before the version string became `0.7.5`.
+- **Reasoned, not run:** the step from v0.7.4 to v0.7.5 itself.
+- **Not run:** `linux/arm64`; another Docker engine; `sudo` from a user who is not root; a slave beside the changed script.
 
 ## v0.7.3 → v0.7.4: the script upgrades a sync-proxy master
 

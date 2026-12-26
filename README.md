@@ -2,7 +2,7 @@
 
 A web panel and API to manage OpenVPN users and certificates, shipped with an OpenVPN container that bans abusive sources. Go backend, Vue frontend, Docker Compose deployment.
 
-**Status:** v0.7.4 (current release, [release notes](RELEASE-v0.7.4.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
+**Status:** v0.7.5 (current release, [release notes](RELEASE-v0.7.5.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
 
 ## What it does
 
@@ -257,18 +257,18 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 - **A master that runs the sync proxy, or any stack started from several compose files inside the project directory:** from v0.7.4 `scripts/upgrade.sh` upgrades it. Name every file, in the order the stack was started with, one `--compose-file` each:
 
   ```bash
-  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4 --dry-run
-  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.4
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5 --dry-run
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5
   ```
 
   - The script compares your list with the stack and refuses, with nothing changed, when they differ.
   - Put `OVPN_SYNC_PROXY_CONF`, `OVPN_SYNC_TLS_DIR` and your other variables in `DIR/.env` or on the command line: `sudo` drops exported variables.
   - The proxy's nginx file and its TLS directory are not in the backup. Copy them yourself.
-  - The script of v0.7.3 and older refuses such a stack, and a few stacks are still upgraded by hand: [the list](UPGRADING.md#v073--v074-the-script-upgrades-a-sync-proxy-master), [the by-hand procedure](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master). Nobody has run the by-hand procedure end to end yet.
+  - The script of v0.7.3 and older refuses such a stack, and a few stacks are still upgraded by hand: [the list](UPGRADING.md#v073--v074-the-script-upgrades-a-sync-proxy-master), [the by-hand procedure](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master). Parts A to E of the by-hand procedure ran once on real Docker, from v0.7.3 to v0.7.4; its rollback (part F) has not been run.
 - Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
-- Latest release: [RELEASE-v0.7.4.md](RELEASE-v0.7.4.md).
+- Latest release: [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md).
 
 ## Known limits
 
@@ -296,7 +296,7 @@ GOARCH=arm64 ./build.sh                       # cross-compile
 go test -count=1 -timeout 55m ./...           # needs bash, sqlite3, python3 and flock installed; the root package alone took 32.4 minutes in QA's last full run
 ```
 
-CI: `.github/workflows/test.yaml` runs `go test -count=1 -timeout 2700s -v ./` as root (through `sudo`) on every push to master and every pull request (ubuntu-24.04, Docker present), after installing the easy-rsa release that `Dockerfile.ovpn-admin` pins, so the tests that need easy-rsa run there too. One test needs root and fails without it (`TestHashCostReportT66_TheReportDirectoryByItself/another_owner`: its `t.Skip` runs on the parent's `t`, so without root it fails the parent instead of skipping). Seven rows about unreadable files need the opposite, because root can read everything: a step before the root step runs them as the runner user and fails on any `--- SKIP` line. The root step still prints 12 SKIP lines: those same seven, three evidence rows that run nowhere in CI, the seccomp row (`security-scan.yaml` runs the same script as a gate) and `TestFakeEasyrsa`, a helper process and not a test. Read `go test -v` for the SKIP lines: a green run does not mean every test ran.
+CI: `.github/workflows/test.yaml` runs `go test -count=1 -timeout 2700s -v ./` as root (through `sudo`) on every push to master and every pull request (ubuntu-24.04, Docker present), after installing the easy-rsa release that `Dockerfile.ovpn-admin` pins, so the tests that need easy-rsa run there too. One test needs root and fails without it (`TestHashCostReportT66_TheReportDirectoryByItself/another_owner`: its `t.Skip` runs on the parent's `t`, so without root it fails the parent instead of skipping). Seven rows about unreadable files need the opposite, because root can read everything: a step before the root step runs their six tests as the runner user. It fails on any `--- SKIP` line, and also when one of the six has no `--- PASS` line of its own (a renamed or removed test, for example). The root step still prints 12 SKIP lines: those same seven, three evidence rows that run nowhere in CI, the seccomp row (`security-scan.yaml` runs the same script as a gate) and `TestFakeEasyrsa`, a helper process and not a test. Read `go test -v` for the SKIP lines: a green run does not mean every test ran.
 
 Outside Docker the binary needs easy-rsa and a PKI on the host, and `openvpn-user` and `sqlite3` on `$PATH` for password auth. Build `openvpn-user` from [third_party/openvpn-user](third_party/openvpn-user/README.md): upstream hashes at bcrypt cost 4 and has no cost-12 re-hash. The images are the tested path. Components and how to bump them: [COMPONENTS.md](COMPONENTS.md), [docs/components.md](docs/components.md).
 
