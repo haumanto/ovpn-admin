@@ -248,6 +248,133 @@ func TestUpgradeSh_AnInstallerThatStopsLeavesTheStackAloneAndSaysRunTheSameComma
 	}
 }
 
+// a resumed install: the archive of this run holds the half-installed PKI, so no text may pass it off as the backup from before the install,
+// and every text names the one that is (the first run's). A run that is not a resume says what it said before.
+func TestUpgradeSh_AResumedRootInstallDoesNotCallItsArchiveTheBackupFromBeforeTheInstall(t *testing.T) {
+	const (
+		plain   = "The backup of this run is: "
+		notPre  = "It holds the half-installed PKI with the installer's journal, not the data from before the install."
+		keep    = "Keep the backup of the first run, the one that the interrupted run named: it is the only one from before the install."
+		endLine = "Upgrade to v0.6.0 finished: the root is installed and the stack runs on the new images."
+	)
+	for name, rw := range map[string]struct {
+		env   []string
+		fails bool
+		block string // the block of the resume text that is printed
+	}{
+		"finishes":                 {},
+		"stops again":              {[]string{"SHIM_INSTALL_RC=1"}, true, "THE ROOT INSTALL DID NOT FINISH"},
+		"installs, does not start": {[]string{"SHIM_EXEC_FAIL=1"}, true, "THE ROOT IS INSTALLED; THE START DID NOT FINISH"},
+	} {
+		for _, resumed := range []bool{true, false} {
+			t.Run(name+map[bool]string{true: ", resumed", false: ", first run"}[resumed], func(t *testing.T) {
+				r := newRootRig(t)
+				if resumed {
+					r.write("easyrsa_master/root-install.journal", "ovpn-admin root-install journal 1\n")
+					r.write("easyrsa_master/root-install.tmp/ca-chain.crt", "CHAIN")
+				}
+				rc, stdout, stderr, _ := r.run(rootEnv(rw.env...), append([]string{"--yes", "--mgmt-timeout", "2"}, rootInstallArgs...)...)
+				if (rc != 0) != rw.fails || len(r.backups()) != 1 {
+					t.Fatalf("rc %d, backups %v\n%s\n%s", rc, r.backups(), stdout, stderr)
+				}
+				archive := filepath.Join(mustEvalSymlinks(t, r.proj), "backups", filepath.Base(r.backups()[0]))
+				// the text that names the archive: the resume block on stderr, or what follows the end line on stdout
+				text, start := stderr, rw.block
+				if !rw.fails {
+					text, start = stdout, endLine
+				}
+				i := strings.Index(text, start)
+				if i < 0 {
+					t.Fatalf("no %q:\n%s\n%s", start, stdout, stderr)
+				}
+				text = text[i:]
+				b, err := exec.Command("tar", "-tzf", r.backups()[0]).Output()
+				if err != nil || strings.Contains(string(b), "root-install.journal") != resumed || strings.Contains(string(b), "root-install.tmp/") != resumed {
+					t.Errorf("the contents of the archive: %v\n%s", err, b)
+				}
+				want, bad := []string{plain + archive + "\n"}, []string{"resume-run archive", notPre, keep}
+				if !rw.fails {
+					want = []string{endLine + " Backup kept at: " + archive + "\n"}
+				} else if strings.Contains(rw.block, "INSTALL DID NOT FINISH") {
+					want = append(want, "Keep it: it is the backup from before the install.")
+				}
+				if resumed {
+					want, bad = []string{"The resume-run archive (the backup that this run took) is: " + archive + "\n", notPre, keep}, []string{plain, "Backup kept at", "Keep it:"}
+				}
+				for _, w := range want {
+					if !strings.Contains(text, w) {
+						t.Errorf("the text lacks %q:\n%s", w, text)
+					}
+				}
+				for _, w := range bad {
+					if strings.Contains(text, w) {
+						t.Errorf("the text says %q:\n%s", w, text)
+					}
+				}
+			})
+		}
+	}
+}
+
+// the rollback text says what the archive of this run really holds: the tls-crypt-v2 server key, when it was there before the backup (every
+// upgrade from v0.5.0 on), or not, when it was made after it (by this run, or by the first start of a data directory without a PKI)
+func TestUpgradeSh_TheRollbackSaysWhetherTheBackupHoldsTheServerKey(t *testing.T) {
+	const (
+		stepHas   = "  # 2. keep the data as it is: this run did not touch the tls-crypt-v2 server key. The backup holds the same tls-crypt-v2-server.key; restore it only if the data itself is damaged (see below).\n"
+		dataHas   = "Only if the data itself is damaged: restore the backup. It holds the tls-crypt-v2-server.key, so restoring it does not cause a second re-issue:\n"
+		stepHasNo = "  # 2. keep the data as it is. Do NOT restore the backup: it has no tls-crypt-v2-server.key. Without that key every config downloaded since this upgrade stops working, and you re-issue all of them a second time.\n"
+		dataHasNo = "Only if the data itself is damaged: restore the backup, and know that it has no tls-crypt-v2-server.key, so the next upgrade makes a new one and every config downloaded since this upgrade stops working (a second re-issue):\n"
+	)
+	keyAtUp := strings.Replace(upShim, "  build) exit", "  up) mkdir -p \"$(dirname \"$SHIM_KEY_PATH\")\"; echo KEY > \"$SHIM_KEY_PATH\"; exit 0 ;;\n  build) exit", 1)
+	for name, rw := range map[string]struct {
+		rig  func() *upRig
+		env  []string
+		args []string
+		has  bool
+	}{
+		"the key was there":                 {func() *upRig { return newUpRig(t, "KEY\n", true) }, nil, nil, true},
+		"the key was there, a proxy master": {func() *upRig { return newProxyRig(t, true) }, proxyEnv(), withFiles(proxyFiles), true},
+		"this run made the key":             {func() *upRig { return newUpRig(t, "", true) }, []string{"SHIM_MAKE_KEY=1"}, []string{"--accept-client-reissue"}, false},
+		"the first start of an empty data directory made the key": {func() *upRig {
+			r := newUpRig(t, "", false)
+			if err := os.WriteFile(filepath.Join(r.shim, "docker"), []byte(keyAtUp), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return r
+		}, nil, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := rw.rig()
+			r.health = "http://127.0.0.1:1/ping" // answers nothing
+			rc, stdout, stderr, _ := r.run(rw.env, append([]string{"--yes", "--health-timeout", "1"}, rw.args...)...)
+			if rc == 0 || len(r.backups()) != 1 {
+				t.Fatalf("rc %d, backups %v\n%s\n%s", rc, r.backups(), stdout, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(r.easy, "pki", "tls-crypt-v2-server.key")); err != nil {
+				t.Fatalf("the row has no key after the run: %v", err)
+			}
+			b, err := exec.Command("tar", "-tzf", r.backups()[0]).Output()
+			if err != nil || strings.Contains(string(b), "easyrsa_master/pki/tls-crypt-v2-server.key\n") != rw.has {
+				t.Errorf("the archive holds the key: want %v (%v)\n%s", rw.has, err, b)
+			}
+			want, bad := []string{stepHasNo, dataHasNo}, []string{stepHas, dataHas}
+			if rw.has {
+				want, bad = bad, []string{"it has no tls-crypt-v2-server.key", "Do NOT restore the backup", "you re-issue all of them", "(a second re-issue)"}
+			}
+			for _, w := range append(want, "  tar -xzf "+filepath.Join(mustEvalSymlinks(t, r.proj), "backups", filepath.Base(r.backups()[0]))+" -C ") {
+				if strings.Count(stderr, w) != 1 {
+					t.Errorf("the rollback has %d of %q, want 1:\n%s", strings.Count(stderr, w), w, stderr)
+				}
+			}
+			for _, w := range bad {
+				if strings.Contains(stderr, w) {
+					t.Errorf("the rollback says %q:\n%s", w, stderr)
+				}
+			}
+		})
+	}
+}
+
 func TestUpgradeSh_AnOpenvpnThatDoesNotServeAfterTheRecreateIsAnErrorWithThePanelStarted(t *testing.T) {
 	r := newRootRig(t)
 	rc, _, stderr, calls := r.run(rootEnv("SHIM_EXEC_FAIL=1"), append([]string{"--yes", "--mgmt-timeout", "2"}, rootInstallArgs...)...)

@@ -124,12 +124,13 @@ ROOT_DEPS_UP=(up -d --no-build --no-deps ovpn-admin)
 DEPS_TXT="ovpn-admin"
 # the separator of the fields in a docker --format (not whitespace, so an empty field stays an empty field)
 FIELD_SEP=$'\x1f'
-# compose command, set by detect_compose(): (docker compose) for V2, (docker-compose) for V1 >= 1.25
+# compose command: the plugin, checked by detect_compose()
 COMPOSE_CMD=(docker compose)
 COMPOSE_STR="docker compose"
-COMPOSE_V1=0
 BACKUP_FILE=""
 BACKUP_DONE=0
+# 1 when the archive of this run holds pki/tls-crypt-v2-server.key; set by backup(), read by print_rollback only
+KEY_IN_BACKUP=0
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 STAGE="preflight"
 
@@ -240,40 +241,33 @@ pin_text() {
   [[ -z "$ALPINE_PIN" ]] || printf ' --build-arg ALPINE_VERSION=%s' "$ALPINE_PIN"
 }
 
-# V1 (docker-compose) lists stopped containers in "ps" by default and only got "ps -a" later; V2 needs -a
-compose_ps_all() {
-  if [[ $COMPOSE_V1 -eq 1 ]]; then compose ps; else compose ps -a; fi
-}
-
-# V2 plugin ("docker compose") first, else the standalone V1 "docker-compose" (>= 1.25), else a clear error
+# v0.7.5: only the "docker compose" plugin, v2.22.0 or newer. Measured on real Docker: v2.20.3 and v2.21.0 hand the engine the literal network
+# "service:openvpn" at the last "up -d --no-deps", so the panel and the sync proxy are removed and do not start again; v2.22.0 does not. The
+# standalone docker-compose (V1) fails the build, the root flags and, on a current engine, every recreate. It is never called, also not as a
+# fallback. A version that cannot be read is refused: the script does not guess.
 detect_compose() {
-  local out first major minor
-  if docker compose version >/dev/null 2>&1; then
-    COMPOSE_CMD=(docker compose)
-    COMPOSE_STR="docker compose"
-    COMPOSE_V1=0
-    docker compose version
-    return 0
-  fi
-  if command -v docker-compose >/dev/null 2>&1 && out=$(docker-compose version 2>&1); then
-    first=$(head -n 1 <<<"$out")
-    [[ "$first" =~ ([0-9]+)\.([0-9]+) ]] || die "could not read the version of docker-compose from: $first"
-    major=$((10#${BASH_REMATCH[1]}))
-    minor=$((10#${BASH_REMATCH[2]}))
-    if [[ $major -lt 1 || ( $major -eq 1 && $minor -lt 25 ) ]]; then
-      die "docker-compose ${major}.${minor} is too old: this script needs docker-compose >= 1.25 (V1) or the 'docker compose' plugin (V2). Upgrade Compose and re-run."
+  local out first major minor found=""
+  local re='^Docker Compose version v?([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})([-+~,[:space:]].*)?$'
+  if ! out=$(docker compose version 2>/dev/null); then
+    found="'docker compose version' failed, so the plugin is not installed, or not for the user that runs this script"
+  else
+    first=${out%%$'\n'*}
+    if [[ ! "$first" =~ $re ]]; then
+      found="its version could not be read from '${first:0:120}'"
+    else
+      major=$((10#${BASH_REMATCH[1]}))
+      minor=$((10#${BASH_REMATCH[2]}))
+      # the floor has patch 0, so major and minor decide; only a pre-release of 2.22.0 itself is older than the floor
+      if [[ $major -lt 2 || ( $major -eq 2 && $minor -lt 22 ) || "$major.$minor.${BASH_REMATCH[3]}${BASH_REMATCH[4]}" =~ ^2\.22\.0[-~](alpha|beta|rc) ]]; then
+        found="found '$first'; with an older one the panel and the sync proxy can stay down after the upgrade"
+      fi
     fi
-    COMPOSE_CMD=(docker-compose)
-    COMPOSE_STR="docker-compose"
-    COMPOSE_V1=0
-    [[ $major -ge 2 ]] || COMPOSE_V1=1
-    log "using standalone docker-compose: $first"
-    return 0
   fi
-  die "neither 'docker compose' (the Compose V2 plugin) nor 'docker-compose' (V1 >= 1.25) is available; install one of them"
+  [[ -z "$found" ]] || die "this script needs the Docker Compose plugin ('docker compose') v2.22.0 or newer: ${found}. The standalone docker-compose (V1) is not supported. Upgrade Compose and re-run. Nothing was changed."
+  docker compose version
 }
 
-# the key of tls-crypt-v2 is in the data directory at this moment: then the backup must NOT be restored
+# the key of tls-crypt-v2 is in the data directory at this moment: then the rollback keeps the data (print_rollback)
 server_key_present() {
   [[ -n "$EASYRSA_DIR" ]] || return 1
   [[ -e "$EASYRSA_DIR/pki/tls-crypt-v2-server.key" || -L "$EASYRSA_DIR/pki/tls-crypt-v2-server.key" ]]
@@ -282,9 +276,11 @@ server_key_present() {
 print_rollback() {
   local prev="${PREVIOUS_REF:-<previous tag or commit>}"
   local keep_data=0 s
-  # v0.5.0 (SPEC.md section 6): once the key exists, restoring the backup throws it away, and every config downloaded since this upgrade stops
-  # working: a second re-issue. The text then says to keep the data, and the restore is shown only for damaged data. When the key does not
-  # exist at the failure (the script failed before the init command) there is nothing to lose yet and the text is the one of every release.
+  # v0.5.0 (SPEC.md section 6): once the key exists the text says to keep the data, and the restore is shown only for damaged data. When the
+  # key was made after the backup, restoring the backup throws it away, and every config downloaded since this upgrade stops working: a second
+  # re-issue. When it was there before (every upgrade from v0.5.0 on), the backup holds it (KEY_IN_BACKUP) and a restore costs no re-issue.
+  # When the key does not exist at the failure (the script failed before the init command) there is nothing to lose yet and the text is the
+  # one of every release.
   if server_key_present; then keep_data=1; fi
   cat >&2 <<EOF
 
@@ -296,7 +292,11 @@ Run these steps by hand, in the project dir:
   # 1. stop the stack (no "down -v", volumes stay)
   ${COMPOSE_STR} -p ${PROJECT_NAME} ${F_STR} stop
 EOF
-  if [[ $keep_data -eq 1 ]]; then
+  if [[ $keep_data -eq 1 && $KEY_IN_BACKUP -eq 1 ]]; then
+    cat >&2 <<EOF
+  # 2. keep the data as it is: this run did not touch the tls-crypt-v2 server key. The backup holds the same tls-crypt-v2-server.key; restore it only if the data itself is damaged (see below).
+EOF
+  elif [[ $keep_data -eq 1 ]]; then
     cat >&2 <<EOF
   # 2. keep the data as it is. Do NOT restore the backup: it has no tls-crypt-v2-server.key. Without that key every config downloaded since this upgrade stops working, and you re-issue all of them a second time.
 EOF
@@ -338,10 +338,17 @@ EOF
   curl -fsS ${HEALTH_URL}
 EOF
   if [[ $keep_data -eq 1 ]]; then
-    cat >&2 <<EOF
+    if [[ $KEY_IN_BACKUP -eq 1 ]]; then
+      cat >&2 <<EOF
+
+Only if the data itself is damaged: restore the backup. It holds the tls-crypt-v2-server.key, so restoring it does not cause a second re-issue:
+EOF
+    else
+      cat >&2 <<EOF
 
 Only if the data itself is damaged: restore the backup, and know that it has no tls-crypt-v2-server.key, so the next upgrade makes a new one and every config downloaded since this upgrade stops working (a second re-issue):
 EOF
+    fi
     for s in "${SOURCES[@]+"${SOURCES[@]}"}"; do
       printf '  mv %s %s.failed-upgrade\n' "$s" "$s" >&2
     done
@@ -1061,6 +1068,9 @@ check_master_root() {
 
 # set when the installer has ended with status 0 in this run
 ROOT_INSTALLED=0
+# set by check_root_mode when the journal of an interrupted install is there: this run is the resume, and the archive it takes holds the
+# half-installed PKI. The backup from before the install is the one of the run that was interrupted.
+ROOT_RESUMED=0
 
 # the arguments of the root modes, read against the compose file: the panel's mount of the easy-rsa directory, the PKI of an existing
 # install, and the bundle directory inside that mount. Only reads; refuses before the plan with nothing changed.
@@ -1090,6 +1100,7 @@ check_root_mode() {
     die "no openvpn container of the compose project '$PROJECT_NAME' is running. The request is made beside the running stack, in its network namespace. Start the stack as it runs today, then run this command again. Nothing was changed."
   fi
   [[ "$MODE" == root-install ]] || return 0
+  [[ ! -e "$EASYRSA_DIR/root-install.journal" ]] || ROOT_RESUMED=1
   b=$ROOT_BUNDLE_ARG
   [[ "$b" == /* ]] || b="$PROJECT_DIR/$b"
   b=$(realpath -m -- "$b")
@@ -1205,19 +1216,27 @@ root_recreate() {
   fi
 }
 
+# what the archive of a resumed root install is, and which backup is the one from before the install
+root_resume_archive() {
+  log "The resume-run archive (the backup that this run took) is: ${BACKUP_FILE}"
+  log "It holds the half-installed PKI with the installer's journal, not the data from before the install."
+  log "Keep the backup of the first run, the one that the interrupted run named: it is the only one from before the install."
+}
+
 # what to do after a stop of the root install, printed by on_exit (11.1 step 8 and step 14, in their words)
 print_root_resume() {
-  local cmd f files="" dc="$COMPOSE_STR -p $PROJECT_NAME $F_STR" start
+  local cmd f files="" dc="$COMPOSE_STR -p $PROJECT_NAME $F_STR" start archive="The backup of this run is: ${BACKUP_FILE}"
   for f in "${COMPOSE_FILES[@]}"; do files+=" --compose-file $f"; done
   start="  $dc up -d openvpn ovpn-admin"
   [[ $WITH_PROXY -eq 0 ]] || start="  $dc up -d openvpn"$'\n'"  $dc ${DEPS_UP[*]}"
   cmd="$PROG --project-dir $PROJECT_DIR --project-name $PROJECT_NAME$files --target-version $TARGET_VERSION --root-bundle $ROOT_BUNDLE_ARG --root-fingerprint <yours>"
+  [[ $ROOT_RESUMED -eq 0 ]] || archive=$(root_resume_archive)
   if [[ $ROOT_INSTALLED -eq 1 ]]; then
     cat >&2 <<EOF
 
 ================ THE ROOT IS INSTALLED; THE START DID NOT FINISH ================
 The installer ended with status 0. What failed is the start of the new containers (stage above).
-The backup of this run is: ${BACKUP_FILE}
+${archive}
 Read the openvpn log (${dc} logs openvpn), fix what it names, then start it:
 ${start}
 To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14.
@@ -1225,10 +1244,11 @@ To go back instead: UPGRADING.md, v0.5.0 to v0.6.0, step 14.
 EOF
     return 0
   fi
+  [[ $ROOT_RESUMED -eq 1 ]] || archive+=$'\n'"Keep it: it is the backup from before the install."
   cat >&2 <<EOF
 
 ================ THE ROOT INSTALL DID NOT FINISH (nothing was rolled back) ================
-The backup of this run is: ${BACKUP_FILE}
+${archive}
 Run the same command again. It finishes what was begun:
   ${cmd}
 One exception: if that run refuses and names a backup directory (pki/server-backup-<digits>), the stop came while the
@@ -1375,6 +1395,8 @@ backup() {
   entries=$(tar -tzf "$BACKUP_FILE" | wc -l)
   [[ "$entries" -gt 0 ]] || die "backup archive has no entries: $BACKUP_FILE"
   sum=$(sha256sum "$BACKUP_FILE" | cut -d' ' -f1)
+  # asked of the archive itself: a key can also be made after the backup without KEY_TO_MAKE (the first start of a directory without a PKI)
+  if tar -tzf "$BACKUP_FILE" "${EASYRSA_DIR#"$PROJECT_DIR"/}/pki/tls-crypt-v2-server.key" >/dev/null 2>&1; then KEY_IN_BACKUP=1; fi
   BACKUP_DONE=1
   log "backup archive: $BACKUP_FILE"
   log "size (bytes):   $size"
@@ -1440,11 +1462,7 @@ START_FAILED=""
 # then the wait goes on to its timeout as before. Reads only. sw_seen is the caller's: when the record was first seen.
 start_failed() {
   local cid="" st="" line="" rec=""
-  if [[ $COMPOSE_V1 -eq 1 ]]; then
-    cid=$(compose ps -q openvpn 2>/dev/null | head -n 1) || cid=""
-  else
-    cid=$(compose ps -a -q openvpn 2>/dev/null | head -n 1) || cid=""
-  fi
+  cid=$(compose ps -a -q openvpn 2>/dev/null | head -n 1) || cid=""
   if [[ -n "$cid" ]]; then
     st=$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null) || st=""
     case "${st%% *}" in
@@ -1538,7 +1556,7 @@ wait_management() {
       log "ovpn-admin was NOT started or recreated."
     fi
     log "-- container status"
-    compose_ps_all || true
+    compose ps -a || true
     log "-- last 40 openvpn log lines (passwords and tokens redacted)"
     compose logs --no-color --tail=40 openvpn 2>&1 | redact || true
   } >&2
@@ -1569,7 +1587,7 @@ health() {
   {
     log "NOT healthy: $HEALTH_URL did not answer 2xx within ${HEALTH_TIMEOUT}s"
     log "-- container status"
-    compose_ps_all || true
+    compose ps -a || true
     log "-- last 20 log lines (passwords and tokens redacted)"
     compose logs --no-color --tail=20 2>&1 | redact || true
   } >&2
@@ -1620,7 +1638,12 @@ main() {
       log "Dry run finished: nothing was changed or started."
       return 0
     fi
-    log "Upgrade to ${TARGET_VERSION} finished: the root is installed and the stack runs on the new images. Backup kept at: $BACKUP_FILE"
+    if [[ $ROOT_RESUMED -eq 1 ]]; then
+      log "Upgrade to ${TARGET_VERSION} finished: the root is installed and the stack runs on the new images."
+      root_resume_archive
+    else
+      log "Upgrade to ${TARGET_VERSION} finished: the root is installed and the stack runs on the new images. Backup kept at: $BACKUP_FILE"
+    fi
     log "Next (UPGRADING.md, v0.5.0 to v0.6.0): step 10, Confirm the server certificate in the panel once you have seen a client"
     log "connect (the installer renewed it); step 11, upgrade every slave the same day, after this master."
     log "One exception to step 10: while a start waits on the end date of the old CA certificate (pki/legacy-ca.crt), no client can"
