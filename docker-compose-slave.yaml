@@ -29,7 +29,7 @@ services:
       # IPv4 firewall backend; older Docker hosts set iptables-legacy
       OVPN_IPTABLES_BIN: "${OVPN_IPTABLES_BIN:-iptables}"
       # connection audit log written by the OpenVPN hooks into the shared ./audit_slave mount, read by ovpn-admin. Besides it the
-      # tree holds only rehash-failed/, the reports of the login hook (owned by nobody, the user the hooks run as). The OpenVPN log, the ban list (bans.tsv) and history, the ban control
+      # tree holds only its archives (OVPN_AUDIT_MAX_BYTES below) and rehash-failed/, the reports of the login hook (owned by nobody, the user the hooks run as). The OpenVPN log, the ban list (bans.tsv) and history, the ban control
       # queue, the admin audit trail and the ban event log live in the root-only ./state_slave mount (/var/lib/ovpn-admin).
       OVPN_AUDIT_LOG: "/etc/openvpn/audit/audit.tsv"
       # Ban engine (fail2ban inside this container, IPv4 and IPv6): bans a source address after OVPN_BAN_MAXRETRY failed
@@ -51,6 +51,14 @@ services:
       OVPN_LOG_MAX_BYTES: "${OVPN_LOG_MAX_BYTES:-10485760}"
       OVPN_LOG_KEEP: "${OVPN_LOG_KEEP:-3}"
       OVPN_LOG_ROTATE_INTERVAL: "${OVPN_LOG_ROTATE_INTERVAL:-60}"
+      # The connection audit log (audit.tsv) is renamed to ovpn-admin-audit.v1.<YYYYMMDD>T<hhmmss>Z (UTC) in its own directory when it is
+      # larger than OVPN_AUDIT_MAX_BYTES bytes, checked at start and every OVPN_LOG_ROTATE_INTERVAL seconds. Only the OVPN_AUDIT_KEEP newest
+      # archives (1 to 99) are kept: OLDER HISTORY IS DELETED for good, in every check, also after OVPN_AUDIT_KEEP was lowered. Names of
+      # that form in the audit directory are reserved: move such files of your own out of it before the first start.
+      # 0 = off, nothing is renamed or deleted; other values are 4096 to 1099511627776. The value has to reach this service: a line in .env
+      # does nothing without the line here. "docker compose config openvpn" shows it before a start.
+      OVPN_AUDIT_MAX_BYTES: "${OVPN_AUDIT_MAX_BYTES:-10485760}"
+      OVPN_AUDIT_KEEP: "${OVPN_AUDIT_KEEP:-5}"
       OVPN_BAN_ENABLED: "${OVPN_BAN_ENABLED:-true}"
       # true: the container stops if fail2ban cannot start; false: OpenVPN runs without bans and logs an error
       OVPN_BAN_REQUIRED: "${OVPN_BAN_REQUIRED:-false}"
@@ -104,7 +112,7 @@ services:
     volumes:
       - ./easyrsa_slave:/etc/openvpn/easyrsa
       - ./ccd_slave:/etc/openvpn/ccd
-      # event file (audit.tsv) and the login hook's failure reports (rehash-failed/), nobody:nogroup 0700
+      # event file (audit.tsv), its archives and the login hook's failure reports (rehash-failed/), nobody:nogroup 0700
       - ./audit_slave:/etc/openvpn/audit
       # ban state, OpenVPN log, ban control queue, admin audit and ban event logs: root:root 0700. Written by both services, so no :ro
       - ./state_slave:/var/lib/ovpn-admin

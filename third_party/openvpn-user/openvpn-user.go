@@ -86,6 +86,14 @@ var (
 	auditProbeCommandAuditLogFlag = auditProbeCommand.Flag("audit-log", "Path of the event file the connection hooks write.").Required().String()
 	auditProbeCommandAsUserFlag   = auditProbeCommand.Flag("as-user", "User to become before opening.").Required().String()
 	auditProbeCommandAsGroupFlag  = auditProbeCommand.Flag("as-group", "Group to become before opening.").Required().String()
+
+	// LOCAL PATCH (ovpn-admin), ninth modification: rotation of the event file, see src/audit_rotate.go. Run as root: it becomes --as-user and --as-group first. Every value is checked there, against fixed ones.
+	auditRotateCommand             = kingpin.Command("audit-rotate", "One rotation round of the event file of the connection hooks, as the hook user: rename it when it is larger than the limit, make a new one, delete the oldest archives.")
+	auditRotateCommandAuditLogFlag = auditRotateCommand.Flag("audit-log", "Path of the event file, only /etc/openvpn/audit/audit.tsv.").Required().String()
+	auditRotateCommandAsUserFlag   = auditRotateCommand.Flag("as-user", "User to become first, only nobody.").Required().String()
+	auditRotateCommandAsGroupFlag  = auditRotateCommand.Flag("as-group", "Group to become first, only nogroup.").Required().String()
+	auditRotateCommandMaxBytesFlag = auditRotateCommand.Flag("max-bytes", "Rotate when the file is larger than this many bytes, 4096 to 1099511627776.").Required().String()
+	auditRotateCommandKeepFlag     = auditRotateCommand.Flag("keep", "Number of archives to keep, 1 to 99.").Required().String()
 )
 
 // LOCAL PATCH (ovpn-admin), fifth modification: whether --password was on the command line (an empty --password= counts).
@@ -107,6 +115,12 @@ func passwordOrFatal(given string, givenSet, fromStdin, required, allowEmptyStdi
 func main() {
 
 	args := kingpin.Parse()
+
+	// LOCAL PATCH (ovpn-admin), ninth modification: this command has nothing to do with the database and ends before it is set up.
+	if args == auditRotateCommand.FullCommand() {
+		os.Exit(src.AuditRotateMain(src.AuditRotateArgs{AuditLog: *auditRotateCommandAuditLogFlag, AsUser: *auditRotateCommandAsUserFlag,
+			AsGroup: *auditRotateCommandAsGroupFlag, MaxBytes: *auditRotateCommandMaxBytesFlag, Keep: *auditRotateCommandKeepFlag}, os.Stdout, os.Stderr))
+	}
 
 	db, err := sql.Open("sqlite3", *dbPath)
 	if err != nil {

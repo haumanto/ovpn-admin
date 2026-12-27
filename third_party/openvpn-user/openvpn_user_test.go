@@ -567,3 +567,118 @@ func TestAuditT4_ProbeThatCannotBecomeTheUserOpensAndWritesNothing(t *testing.T)
 	check("unknown user", runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user=no-such-user-ovpn", "--as-group="+asGroup))
 	check("unknown group", runMain(t, nil, "", "audit-probe", "--audit-log="+file, "--as-user="+asUser, "--as-group=no-such-group-ovpn"))
 }
+
+// ---- audit-rotate (the ninth modification): the real command as a subprocess ---------------------------------------------------
+
+func rotateCmdArgs(change map[string]string) []string {
+	args := []string{"audit-rotate"}
+	for _, f := range [][2]string{{"audit-log", "/etc/openvpn/audit/audit.tsv"}, {"as-user", "nobody"}, {"as-group", "nogroup"}, {"max-bytes", "4096"}, {"keep", "2"}} {
+		v, ok := change[f[0]]
+		if !ok {
+			v = f[1]
+		}
+		if v != "-" { // "-" leaves the flag out
+			args = append(args, "--"+f[0]+"="+v)
+		}
+	}
+	return args
+}
+
+// hooksTree makes the one directory the command works on, with a live file over the limit. It must not exist on the machine that
+// runs the suite: a test never works on a real audit directory.
+func hooksTree(t *testing.T) (dir string, uid, gid int) {
+	t.Helper()
+	needRoot(t)
+	uid, gid = lookupIDs(t, "nobody", "nogroup")
+	if _, err := os.Lstat("/etc/openvpn"); !os.IsNotExist(err) {
+		t.Skip("/etc/openvpn exists on this machine: the test makes and removes it")
+	}
+	if err := os.MkdirAll("/etc/openvpn", 0755); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll("/etc/openvpn") })
+	dir = "/etc/openvpn/audit"
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, size := range map[string]int{"audit.tsv": 5000, "ovpn-admin-audit.v1.20240101T000000Z": 1, "ovpn-admin-audit.v1.20240102T000000Z": 2, "audit.tsv.1.gz": 3} {
+		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("x"), size), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(filepath.Join(dir, name), uid, gid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chown(dir, uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	return dir, uid, gid
+}
+
+func TestAuditRotateCommand_RotatesAsTheHookUserAndTouchesNoDatabase(t *testing.T) {
+	dir, uid, gid := hooksTree(t)
+	db := filepath.Join(worldDir(t), "users.db")
+	res := runMain(t, nil, "", append(rotateCmdArgs(nil), "--db.path="+db)...)
+	m := regexp.MustCompile(`^openvpn-user: audit rotate rotated size=5000 limit=4096 name=(ovpn-admin-audit\.v1\.[0-9]{8}T[0-9]{6}Z)\n` +
+		`openvpn-user: audit rotate deleted name=ovpn-admin-audit\.v1\.20240101T000000Z\nopenvpn-user: audit rotate status=ok errno=none\n$`).FindStringSubmatch(res.stdout)
+	if res.code != 0 || m == nil || res.stderr != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	if got := strings.Join(names(t, dir), " "); got != "audit.tsv audit.tsv.1.gz ovpn-admin-audit.v1.20240102T000000Z "+m[1] {
+		t.Errorf("the directory holds %s", got)
+	}
+	for name, size := range map[string]int64{"audit.tsv": 0, m[1]: 5000} {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := fi.Sys().(*syscall.Stat_t); int(st.Uid) != uid || int(st.Gid) != gid || fi.Mode() != 0600 || fi.Size() != size {
+			t.Errorf("%s: %d:%d %v, %d bytes", name, st.Uid, st.Gid, fi.Mode(), fi.Size())
+		}
+	}
+	if _, err := os.Lstat(db); !os.IsNotExist(err) {
+		t.Errorf("the command touched the database path: %v", err)
+	}
+	// it ends before the database is set up
+	src, err := os.ReadFile("openvpn-user.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, j := strings.Index(string(src), "auditRotateCommand.FullCommand()"), strings.Index(string(src), "sql.Open("); i < 0 || j < 0 || i > j {
+		t.Errorf("audit-rotate is dispatched at %d, the database is opened at %d", i, j)
+	}
+}
+
+func TestAuditRotateCommand_AWrongValueByHandIsRefusedAndTouchesNothing(t *testing.T) {
+	dir, _, _ := hooksTree(t)
+	state := func() string {
+		var out []string
+		for _, n := range append([]string{"."}, names(t, dir)...) {
+			var st syscall.Stat_t
+			if err := syscall.Lstat(filepath.Join(dir, n), &st); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, n+" "+strconv.FormatUint(st.Ino, 10)+" "+strconv.FormatInt(st.Size, 10)+" "+strconv.FormatInt(st.Ctim.Nano(), 10))
+		}
+		return strings.Join(out, "\n")
+	}
+	before := state()
+	for _, c := range []map[string]string{
+		{"audit-log": "/etc/openvpn/audit/audit.tsv.1.gz"}, {"audit-log": "/etc/openvpn/audit/../audit/audit.tsv"}, {"audit-log": ""},
+		{"as-user": "root"}, {"as-user": "0"}, {"as-user": "daemon"}, {"as-group": "root"}, {"as-group": "0"}, {"as-group": "nobody"},
+		{"max-bytes": "0"}, {"max-bytes": "4095"}, {"max-bytes": "1099511627777"}, {"max-bytes": "010"}, {"max-bytes": "-1"}, {"max-bytes": ""},
+		{"keep": "0"}, {"keep": "100"}, {"keep": "05"}, {"keep": ""},
+	} {
+		if res := runMain(t, nil, "", rotateCmdArgs(c)...); res.code != 1 || res.stdout != "openvpn-user: audit rotate status=args errno=other\n" || res.stderr == "" {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q", c, res.code, res.stdout, res.stderr)
+		}
+	}
+	for _, f := range []string{"audit-log", "as-user", "as-group", "max-bytes", "keep"} {
+		if res := runMain(t, nil, "", rotateCmdArgs(map[string]string{f: "-"})...); res.code == 0 || res.stdout != "" || !strings.Contains(res.stderr, "required flag") {
+			t.Errorf("without --%s: exit %d, stdout %q, stderr %q", f, res.code, res.stdout, res.stderr)
+		}
+	}
+	if after := state(); after != before {
+		t.Errorf("the tree changed:\n%s\nthen\n%s", before, after)
+	}
+}

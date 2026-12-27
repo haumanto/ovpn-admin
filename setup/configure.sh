@@ -85,6 +85,10 @@ BAN_IPV6_REQUIRED="${OVPN_BAN_IPV6_REQUIRED:-true}"
 LOG_MAX_BYTES="${OVPN_LOG_MAX_BYTES:-10485760}"
 LOG_KEEP="${OVPN_LOG_KEEP:-3}"
 LOG_ROTATE_INTERVAL="${OVPN_LOG_ROTATE_INTERVAL:-60}"
+# the event file of the connection hooks (audit.tsv) is rotated by a rename when it is larger than AUDIT_MAX_BYTES, checked at start and
+# every LOG_ROTATE_INTERVAL seconds; the AUDIT_KEEP newest archives are kept, older ones are deleted (setup/audit-rotate.sh). 0 = off
+AUDIT_MAX_BYTES="${OVPN_AUDIT_MAX_BYTES:-10485760}"
+AUDIT_KEEP="${OVPN_AUDIT_KEEP:-5}"
 # hosts and networks that are never banned: loopback and the Docker bridge subnet of the compose files, nothing else by default
 BAN_IGNOREIP="${OVPN_BAN_IGNOREIP:-127.0.0.0/8 ::1 172.20.0.0/24}"
 for ban_bool in OVPN_BAN_ENABLED:"${BAN_ENABLED}" OVPN_BAN_REQUIRED:"${BAN_REQUIRED}" OVPN_BAN_IPV6_REQUIRED:"${BAN_IPV6_REQUIRED}" OVPN_TELEGRAM_INCLUDE_ADDRESS:"${TG_INCLUDE_ADDRESS}"; do
@@ -112,6 +116,18 @@ if [ "${LOG_KEEP}" -gt 99 ]; then
   echo "ERROR: OVPN_LOG_KEEP must be 1 to 99, got \"${LOG_KEEP}\"" >&2
   exit 1
 fi
+# --- audit rotation settings: begin ---
+# exactly 0, or 4096 to 1099511627776 (1 TiB), in plain decimal digits. The pattern limits the length before any arithmetic, so that no
+# value overflows. The number to keep is checked with the rotation off too. "openvpn-user audit-rotate" checks the same rules again.
+if ! [[ "${AUDIT_MAX_BYTES}" =~ ^(0|[1-9][0-9]{3,12})$ ]] || { [ "${AUDIT_MAX_BYTES}" != "0" ] && { [ "${AUDIT_MAX_BYTES}" -lt 4096 ] || [ "${AUDIT_MAX_BYTES}" -gt 1099511627776 ]; }; }; then
+  echo "ERROR: OVPN_AUDIT_MAX_BYTES must be 0 (rotation off) or a whole number from 4096 to 1099511627776, got \"${AUDIT_MAX_BYTES}\"" >&2
+  exit 1
+fi
+if ! [[ "${AUDIT_KEEP}" =~ ^[1-9][0-9]?$ ]]; then
+  echo "ERROR: OVPN_AUDIT_KEEP must be a whole number from 1 to 99, got \"${AUDIT_KEEP}\"" >&2
+  exit 1
+fi
+# --- audit rotation settings: end ---
 # listener port: a valid port that is not the ovpn-admin port (shared network namespace) or the management port
 ADMIN_PORT="${OVPN_LISTEN_PORT:-8080}"
 if ! [[ "${OVPN_SRV_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${OVPN_SRV_PORT}" -gt 65535 ]; then
@@ -919,9 +935,9 @@ done
 echo "script-security 2" | tee -a /etc/openvpn/openvpn.conf
 echo "client-connect /etc/openvpn/scripts/client-connect.sh" | tee -a /etc/openvpn/openvpn.conf
 echo "client-disconnect /etc/openvpn/scripts/client-disconnect.sh" | tee -a /etc/openvpn/openvpn.conf
-# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file, its transient .audit-probe (the write test of the
-# append probe, see audit-probe.sh) and the reports of the login hook (rehash-failed/, see layout.sh) live in a tree nobody owns
-# (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh).
+# The hooks run as the unprivileged "user nobody" of openvpn.conf, so only the event file, its archives (see audit-rotate.sh), its transient
+# .audit-probe (the write test of the append probe, see audit-probe.sh) and the reports of the login hook (rehash-failed/, see layout.sh)
+# live in a tree nobody owns (/etc/openvpn/audit, 0700, audit.tsv 0600 from the umask 077 in audit.sh).
 # Everything that drives bans, locks or the admin audit is
 # in the root-only tree /var/lib/ovpn-admin (0700): a compromised VPN process cannot rewrite it. layout.sh creates both trees, refuses
 # symbolic links, copies the ban state of an older deployment once, and does nothing on a second run (see the header of layout.sh).
@@ -932,6 +948,12 @@ ovpn_layout_prepare
 # the standing write probe (functions only; the loop is started below, beside the log rotation loop)
 # shellcheck source=rehash-probe.sh
 . "$(dirname "${BASH_SOURCE[0]}")/rehash-probe.sh"
+# rotation and retention of the event file, as the hook user: one round here, in the foreground (at most 30 seconds, and the start goes on
+# whatever it answers), before the append probe tests the file that results from it; then a loop of its own. Not gated on password
+# authentication, the role or the ban engine. OVPN_AUDIT_MAX_BYTES=0: one line and nothing else.
+# shellcheck source=audit-rotate.sh
+. "$(dirname "${BASH_SOURCE[0]}")/audit-rotate.sh"
+audit_rotate_start
 # the standing append probe: can the connection hooks append to their event file? Its first run is made here, in the foreground (the start
 # waits for it, at most 30 seconds, and goes on whatever it answers), then a loop of its own runs it every minute. Not gated on password
 # authentication, the role or the ban engine.
