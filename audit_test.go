@@ -61,6 +61,21 @@ func useAudit(t *testing.T, path string) {
 	t.Cleanup(func() { defaultAuditLog = old })
 }
 
+// readAuditTail opens the live file as the reader does and returns the lines of its window.
+func readAuditTail(path string) ([]byte, os.FileInfo, error) {
+	in, err := openAuditInputs(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer in.close()
+	data, err := in.live.tail(auditMaxReadBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := in.live.f.Stat()
+	return data, info, err
+}
+
 func getAudit(t *testing.T, query string) (int, auditResponse, string) {
 	t.Helper()
 	rec := httptest.NewRecorder()

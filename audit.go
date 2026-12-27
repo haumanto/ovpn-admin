@@ -5,10 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +22,7 @@ import (
 // event is connect, disconnect, auth_ok or auth_fail; a missing value is "-".
 const (
 	auditFieldCount       = 9
-	auditMaxReadBytes     = 2 << 20 // only the tail of the file is read
+	auditMaxReadBytes     = 2 << 20 // only the tail is read: one budget for the live file and the newest archive
 	auditCacheTTL         = 5 * time.Second
 	auditDefaultLimit     = 50
 	auditMaxLimit         = 500
@@ -165,21 +162,24 @@ func parseAuditLine(line string) (auditEvent, error) {
 	return ev, nil
 }
 
-// buildAuditIndex parses the data; malformed lines are skipped and counted.
-func buildAuditIndex(data []byte) (*auditIndex, int) {
+// buildAuditIndex parses the files, the oldest first, each on its own: a line cut at the end of one is never joined with the start of
+// the next. Malformed lines are skipped and counted.
+func buildAuditIndex(files ...[]byte) (*auditIndex, int) {
 	idx := &auditIndex{byUser: map[string][]auditEvent{}}
 	skipped := 0
-	for _, raw := range bytes.Split(data, []byte("\n")) {
-		if len(bytes.TrimSpace(raw)) == 0 {
-			continue
+	for _, data := range files {
+		for _, raw := range bytes.Split(data, []byte("\n")) {
+			if len(bytes.TrimSpace(raw)) == 0 {
+				continue
+			}
+			ev, err := parseAuditLine(string(raw))
+			if err != nil {
+				skipped++
+				log.Debugf("audit: skipping malformed line: %v", err)
+				continue
+			}
+			idx.byUser[ev.Username] = append(idx.byUser[ev.Username], ev)
 		}
-		ev, err := parseAuditLine(string(raw))
-		if err != nil {
-			skipped++
-			log.Debugf("audit: skipping malformed line: %v", err)
-			continue
-		}
-		idx.byUser[ev.Username] = append(idx.byUser[ev.Username], ev)
 	}
 	// hooks of concurrent connections may append slightly out of order; stable sort keeps
 	// file order for equal timestamps, so the later line counts as newer
@@ -189,59 +189,25 @@ func buildAuditIndex(data []byte) (*auditIndex, int) {
 	return idx, skipped
 }
 
-// readAuditTail returns at most auditMaxReadBytes from the end of the file; when the file is
-// larger, the partial first line is dropped. The returned FileInfo is that of the open file.
-func readAuditTail(path string) ([]byte, fs.FileInfo, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
-	size := info.Size()
-	start := int64(0)
-	if size > auditMaxReadBytes {
-		start = size - auditMaxReadBytes
-	}
-	// when truncating, read one byte earlier to tell whether the window starts on a line boundary
-	readFrom := start
-	if start > 0 {
-		readFrom = start - 1
-	}
-	buf := make([]byte, size-readFrom)
-	n, err := f.ReadAt(buf, readFrom)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, nil, err
-	}
-	buf = buf[:n]
-	if start > 0 {
-		if len(buf) > 0 && buf[0] != '\n' {
-			if i := bytes.IndexByte(buf, '\n'); i >= 0 {
-				buf = buf[i:]
-			} else {
-				buf = nil
-			}
-		}
-	}
-	return buf, info, nil
+// auditCacheKey says which files an index was made from.
+type auditCacheKey struct {
+	path          string
+	live, archive auditFileID
 }
 
-// auditLog reads the audit file and caches the parsed index for auditCacheTTL, keyed by the
-// file's (path, mtime, size). The mutex guards the cache.
+// auditLog reads the audit file and its newest archive (audit_reader.go) and caches the parsed index for auditCacheTTL, keyed by the
+// identity of both files. The mutex guards the cache.
 type auditLog struct {
 	pathFn func() string
 	now    func() time.Time
 
-	mu       sync.Mutex
-	path     string
-	mtime    time.Time
-	size     int64
-	loadedAt time.Time
-	idx      *auditIndex
-	reads    int // number of times the file was read; observable by tests
+	mu        sync.Mutex
+	key       auditCacheKey
+	loadedAt  time.Time
+	idx       *auditIndex
+	reads     int    // number of times the files were read; observable by tests
+	problem   string // the last look's, to warn when it changes
+	problemAt time.Time
 }
 
 func newAuditLog(pathFn func() string) *auditLog {
@@ -251,7 +217,8 @@ func newAuditLog(pathFn func() string) *auditLog {
 // defaultAuditLog serves the handlers; it follows the --audit.path flag.
 var defaultAuditLog = newAuditLog(func() string { return *auditPath })
 
-// index returns the current parsed index. A missing or unreadable file is an empty history.
+// index returns the current parsed index. A missing file is an empty history. So is a live file that is unsafe or cannot be read,
+// whatever the archive or the cache holds; an archive that is unsafe or cannot be read leaves the live file alone.
 func (a *auditLog) index() *auditIndex {
 	empty := &auditIndex{byUser: map[string][]auditEvent{}}
 	path := a.pathFn()
@@ -262,34 +229,53 @@ func (a *auditLog) index() *auditIndex {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	st, err := os.Stat(path)
+	in, err := openAuditInputs(path)
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			log.Warnf("audit: stat %s: %v", path, err)
-		}
 		a.idx = nil
+		a.report(fmt.Sprintf("the login history is empty, %s is not read: %v", path, err))
 		return empty
 	}
-	if a.idx != nil && a.path == path && a.mtime.Equal(st.ModTime()) && a.size == st.Size() &&
-		a.now().Sub(a.loadedAt) < auditCacheTTL {
+	defer in.close()
+	key := auditCacheKey{path: path, live: in.live.id, archive: in.archive.id}
+	if a.idx != nil && a.key == key && a.now().Sub(a.loadedAt) < auditCacheTTL {
+		a.report(in.problem)
 		return a.idx
 	}
-
-	data, info, err := readAuditTail(path)
-	a.reads++
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			log.Warnf("audit: read %s: %v", path, err)
-		}
-		a.idx = nil
+	a.idx = nil
+	if !in.live.id.present && !in.archive.id.present {
+		a.report(in.problem)
 		return empty
 	}
-	idx, skipped := buildAuditIndex(data)
+
+	a.reads++
+	// one budget for both files, the live file first
+	live, err := in.live.tail(auditMaxReadBytes)
+	if err != nil {
+		a.report(fmt.Sprintf("the login history is empty, reading %s failed: %v", path, err))
+		return empty
+	}
+	old, err := in.archive.tail(auditMaxReadBytes - in.live.id.size)
+	if err != nil {
+		in.problem = fmt.Sprintf("reading the archive %s failed: %v", in.archive.id.name, err)
+	}
+	a.report(in.problem)
+	idx, skipped := buildAuditIndex(old, live)
 	if skipped > 0 {
 		log.Debugf("audit: %s: skipped %d malformed line(s)", path, skipped)
 	}
-	a.idx, a.path, a.mtime, a.size, a.loadedAt = idx, path, info.ModTime(), info.Size(), a.now()
+	if err == nil {
+		a.idx, a.key, a.loadedAt = idx, key, a.now()
+	}
 	return idx
+}
+
+// report warns when the problem changes and again after an hour, not at every request.
+func (a *auditLog) report(problem string) {
+	if problem != "" && (problem != a.problem || a.now().Sub(a.problemAt) >= time.Hour) {
+		log.Warn("audit: " + problem)
+		a.problemAt = a.now()
+	}
+	a.problem = problem
 }
 
 // userAuditHandler serves GET /api/user/audit?username=<name>&limit=<n>.
