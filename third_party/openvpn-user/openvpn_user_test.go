@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -584,24 +585,99 @@ func rotateCmdArgs(change map[string]string) []string {
 	return args
 }
 
-// hooksTree makes the one directory the command works on, with a live file over the limit. It must not exist on the machine that
-// runs the suite: a test never works on a real audit directory.
+// The command works in /etc/openvpn/audit and nowhere else, so these tests need that path. They use it only when the person who starts
+// them has mounted an empty tmpfs on /etc/openvpn for them alone (docker run --tmpfs /etc/openvpn) and says so with
+// OPENVPN_USER_TEST_ETC=tmpfs. Without the variable they skip; with it, anything else than such a mount is a failure. They never make or
+// remove /etc/openvpn, and they remove only what they made.
+const hooksBase = "/etc/openvpn"
+
+// emptyTmpfs: dir is a real directory, the root of a tmpfs of its own, of this user, with nothing in it.
+func emptyTmpfs(dir string) error {
+	var st, up syscall.Stat_t
+	if err := syscall.Lstat(dir, &st); err != nil {
+		return err
+	}
+	if err := syscall.Lstat(filepath.Dir(dir), &up); err != nil {
+		return err
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(dir, &fs); err != nil {
+		return err
+	}
+	const tmpfsMagic = 0x01021994
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Dev == up.Dev || int64(fs.Type) != tmpfsMagic {
+		return fmt.Errorf("%s is not a tmpfs mounted there for the test", dir)
+	}
+	if int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s belongs to user %d", dir, st.Uid)
+	}
+	ents, err := os.ReadDir(dir)
+	if err == nil && len(ents) != 0 {
+		err = fmt.Errorf("%s is not empty (%s ...): somebody else uses it", dir, ents[0].Name())
+	}
+	return err
+}
+
+// claimDir makes base/audit, which must not exist: mkdir is the claim, and of two claimants one gets it. release takes away the entries
+// that may says belong to the test, one by one, and then the directory. Whatever else is there stays and is an error, and so is a
+// directory that is not the one that was made.
+func claimDir(base string, may func(name string) bool) (dir string, release func() error, err error) {
+	dir = filepath.Join(base, "audit")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return "", nil, err
+	}
+	made, err := os.Lstat(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, func() error {
+		if now, err := os.Lstat(dir); err != nil || !os.SameFile(made, now) {
+			return fmt.Errorf("%s is not the directory the test made (%v): nothing was removed", dir, err)
+		}
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if !may(e.Name()) {
+				return fmt.Errorf("%s holds %q, which the test did not make: nothing was removed", dir, e.Name())
+			}
+		}
+		for _, e := range ents {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+		return os.Remove(dir)
+	}, nil
+}
+
+// hooksTree makes the one directory the command works on, with a live file over the limit.
 func hooksTree(t *testing.T) (dir string, uid, gid int) {
 	t.Helper()
+	switch v := os.Getenv("OPENVPN_USER_TEST_ETC"); v {
+	case "":
+		t.Skip("needs an empty tmpfs of its own on " + hooksBase + " and OPENVPN_USER_TEST_ETC=tmpfs, see README.md")
+	case "tmpfs":
+	default:
+		t.Fatalf("OPENVPN_USER_TEST_ETC is %q, want tmpfs", v)
+	}
 	needRoot(t)
 	uid, gid = lookupIDs(t, "nobody", "nogroup")
-	if _, err := os.Lstat("/etc/openvpn"); !os.IsNotExist(err) {
-		t.Skip("/etc/openvpn exists on this machine: the test makes and removes it")
-	}
-	if err := os.MkdirAll("/etc/openvpn", 0755); err != nil {
-		t.Skip(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll("/etc/openvpn") })
-	dir = "/etc/openvpn/audit"
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := emptyTmpfs(hooksBase); err != nil {
 		t.Fatal(err)
 	}
-	for name, size := range map[string]int{"audit.tsv": 5000, "ovpn-admin-audit.v1.20240101T000000Z": 1, "ovpn-admin-audit.v1.20240102T000000Z": 2, "audit.tsv.1.gz": 3} {
+	files := map[string]int{"audit.tsv": 5000, "ovpn-admin-audit.v1.20240101T000000Z": 1, "ovpn-admin-audit.v1.20240102T000000Z": 2, "audit.tsv.1.gz": 3}
+	dir, release, err := claimDir(hooksBase, func(n string) bool { return files[n] != 0 || src.AuditArchiveNameValid(n) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+	for name, size := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte("x"), size), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -613,6 +689,68 @@ func hooksTree(t *testing.T) (dir string, uid, gid int) {
 		t.Fatal(err)
 	}
 	return dir, uid, gid
+}
+
+// The guards of the fixture, in directories of this test: a directory that is no mount, a claim that comes second, an entry of somebody
+// else and a directory that was replaced. Nothing that the claimant did not make is removed.
+func TestAuditRotateFixture_ACollisionIsAnErrorAndNothingOfOthersIsRemoved(t *testing.T) {
+	mine := func(n string) bool { return n == "mine" }
+	put := func(p string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte("x\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := worldDir(t)
+	if err := emptyTmpfs(base); err == nil {
+		t.Errorf("a directory that is not a mount of its own was accepted")
+	}
+	if err := emptyTmpfs(filepath.Join(base, "none")); err == nil {
+		t.Errorf("a missing directory was accepted")
+	}
+	if err := emptyTmpfs("/proc"); err == nil {
+		t.Errorf("a mount that is no tmpfs was accepted")
+	}
+
+	dir, release, err := claimDir(base, mine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := claimDir(base, mine); !os.IsExist(err) {
+		t.Errorf("a second claim: %v, want \"exists\"", err)
+	}
+	put(filepath.Join(dir, "mine"))
+	put(filepath.Join(dir, "of somebody else"))
+	if err := release(); err == nil || strings.Join(names(t, dir), "|") != "mine|of somebody else" {
+		t.Errorf("release with an entry of somebody else: %v, left %q", err, names(t, dir))
+	}
+	if err := os.Remove(filepath.Join(dir, "of somebody else")); err != nil {
+		t.Fatal(err)
+	}
+
+	aside := filepath.Join(base, "aside")
+	if err := os.Rename(dir, aside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(filepath.Join(dir, "mine"))
+	if err := release(); err == nil || len(names(t, dir)) != 1 || len(names(t, aside)) != 1 {
+		t.Errorf("release of a directory that was replaced: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "mine")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(aside, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := release(); err != nil || len(names(t, base)) != 0 {
+		t.Errorf("release: %v, left %q", err, names(t, base))
+	}
 }
 
 func TestAuditRotateCommand_RotatesAsTheHookUserAndTouchesNoDatabase(t *testing.T) {
@@ -646,6 +784,86 @@ func TestAuditRotateCommand_RotatesAsTheHookUserAndTouchesNoDatabase(t *testing.
 	}
 	if i, j := strings.Index(string(src), "auditRotateCommand.FullCommand()"), strings.Index(string(src), "sql.Open("); i < 0 || j < 0 || i > j {
 		t.Errorf("audit-rotate is dispatched at %d, the database is opened at %d", i, j)
+	}
+}
+
+// The same command with a link to a sentinel of each kind under a reserved name, and the database it is told of: contents, inodes, modes,
+// owners, links and times are the same after the round. The swaps during a round are in src/audit_rotate_test.go (TestAuditRotateSwap).
+func TestAuditRotateCommand_EverySentinelBehindALinkIsUnchanged(t *testing.T) {
+	dir, uid, gid := hooksTree(t)
+	base := worldDir(t)
+	sentinels := []struct {
+		name     string
+		uid, gid int
+		mode     os.FileMode
+	}{{"outside", uid, gid, 0600}, {"root-state", 0, 0, 0600}, {"users.db", 0, 0, 0644}, {"report.json", uid, gid, 0600}}
+	paths := []string{filepath.Join(dir, "audit.tsv.1.gz")} // the foreign file
+	for i, s := range sentinels {
+		p := filepath.Join(base, s.name)
+		if err := os.WriteFile(p, []byte("dummy "+s.name+"\n"), s.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(p, s.uid, s.gid); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "ovpn-admin-audit.v1.2023010"+strconv.Itoa(i+1)+"T000000Z") // older than the others: first to go
+		if err := os.Symlink(p, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Lchown(link, uid, gid); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p, link)
+	}
+	state := func() map[string]string {
+		out := map[string]string{}
+		for _, p := range append([]string{base}, paths...) {
+			var st syscall.Stat_t
+			if err := syscall.Lstat(p, &st); err != nil {
+				t.Fatal(err)
+			}
+			content := ""
+			if st.Mode&syscall.S_IFMT == syscall.S_IFREG {
+				b, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				content = string(b)
+			} else if to, err := os.Readlink(p); err == nil {
+				content = "-> " + to
+			}
+			out[p] = fmt.Sprintf("%q dev %d inode %d mode %o links %d owner %d:%d times %d %d", content, st.Dev, st.Ino, st.Mode, st.Nlink, st.Uid, st.Gid, st.Mtim.Nano(), st.Ctim.Nano())
+		}
+		return out
+	}
+	before := state()
+	res := runMain(t, nil, "", append(rotateCmdArgs(nil), "--db.path="+filepath.Join(base, "users.db"))...)
+	if res.code != 0 || !strings.HasPrefix(res.stdout, "openvpn-user: audit rotate unsafe-archives count=4\nopenvpn-user: audit rotate rotated size=5000 ") ||
+		!strings.HasSuffix(res.stdout, "openvpn-user: audit rotate deleted name=ovpn-admin-audit.v1.20240101T000000Z\nopenvpn-user: audit rotate status=ok errno=none\n") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	changed := func() (out []string) {
+		after := state()
+		for p, b := range before {
+			if after[p] != b {
+				out = append(out, p+"\n"+b+"\n"+after[p])
+			}
+		}
+		return out
+	}
+	if d := changed(); len(d) != 0 {
+		t.Errorf("changed:\n%s", strings.Join(d, "\n"))
+	}
+	// the control: a changed sentinel is found, whichever it is
+	for _, s := range sentinels {
+		p := filepath.Join(base, s.name)
+		before = state()
+		if err := os.Chmod(p, 0640); err != nil {
+			t.Fatal(err)
+		}
+		if d := changed(); len(d) != 1 || !strings.HasPrefix(d[0], p+"\n") {
+			t.Errorf("a changed %s: the comparison says %q", s.name, d)
+		}
 	}
 }
 
