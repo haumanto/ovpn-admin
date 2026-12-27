@@ -10,6 +10,7 @@ ccd_master
 ccd_slave
 /ccd_*/
 audit_master/
+/audit_master.failed-upgrade/
 audit_slave/
 state_master/
 state_slave/
