@@ -89,6 +89,7 @@ type rotateRig struct {
 	max  int64
 	keep int
 	at   time.Time
+	made rotateEntry // the file the last round made: its descriptor, read as soon as the create returned
 }
 
 func newRotateRig(t *testing.T) *rotateRig {
@@ -104,13 +105,35 @@ func newRotateRig(t *testing.T) *rotateRig {
 
 func (r *rotateRig) path(name string) string { return filepath.Join(r.dir, name) }
 
-func (r *rotateRig) put(name, content string) {
+// put writes a file and returns it as its descriptor has it, not as somebody finds it later under the name.
+func (r *rotateRig) put(name, content string) rotateEntry {
 	r.t.Helper()
-	if err := os.WriteFile(r.path(name), []byte(content), 0600); err != nil {
+	f, err := os.OpenFile(r.path(name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
 		r.t.Fatal(err)
 	}
-	if err := os.Chmod(r.path(name), 0600); err != nil {
+	defer f.Close()
+	if _, err := f.WriteString(content); err != nil {
 		r.t.Fatal(err)
+	}
+	if err := f.Chmod(0600); err != nil {
+		r.t.Fatal(err)
+	}
+	e := rotateFstat(r.t, int(f.Fd()))
+	e.content = content
+	return e
+}
+
+// replace puts a separately made file with the same content and mode 0600 in the place of name: only the inode tells the two apart.
+func (r *rotateRig) replace(name string) {
+	r.t.Helper()
+	old := rotateLstat(r.t, r.path(name))
+	r.put("copy", old.content)
+	if err := os.Rename(r.path("copy"), r.path(name)); err != nil {
+		r.t.Fatal(err)
+	}
+	if e := rotateLstat(r.t, r.path(name)); e.ino == old.ino || e.content != old.content || e.mode != syscall.S_IFREG|0600 {
+		r.t.Fatalf("%s was %+v and is %+v, want another file with the same content", name, old, e)
 	}
 }
 
@@ -143,7 +166,16 @@ func (r *rotateRig) round() (events []string, word, errno string) {
 	defer syscall.Close(fd)
 	defer syscall.Umask(syscall.Umask(077))
 	var out bytes.Buffer
-	round := auditRotateRound{sys: r.sys, dir: fd, uid: uint32(os.Geteuid()), gid: uint32(os.Getegid()), max: r.max, keep: r.keep, out: &out}
+	sys := r.sys
+	r.made = rotateEntry{}
+	sys.create = func(dir int, name string) (int, error) {
+		f, err := r.sys.create(dir, name)
+		if err == nil {
+			r.made = rotateFstat(r.t, f)
+		}
+		return f, err
+	}
+	round := auditRotateRound{sys: sys, dir: fd, uid: uint32(os.Geteuid()), gid: uint32(os.Getegid()), max: r.max, keep: r.keep, out: &out}
 	word, err = round.run()
 	for _, l := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
 		if l != "" {
@@ -177,7 +209,7 @@ func rotateLstat(t *testing.T, p string) rotateEntry {
 	if err := syscall.Lstat(p, &st); err != nil {
 		t.Fatal(err)
 	}
-	e := rotateEntry{dev: uint64(st.Dev), ino: st.Ino, nlink: uint64(st.Nlink), mode: st.Mode, uid: st.Uid, gid: st.Gid, mtime: st.Mtim.Nano(), ctime: st.Ctim.Nano()}
+	e := rotateEntryOf(&st)
 	switch st.Mode & syscall.S_IFMT {
 	case syscall.S_IFREG:
 		b, err := os.ReadFile(p)
@@ -193,6 +225,20 @@ func rotateLstat(t *testing.T, p string) rotateEntry {
 		e.content = "-> " + to
 	}
 	return e
+}
+
+func rotateEntryOf(st *syscall.Stat_t) rotateEntry {
+	return rotateEntry{dev: uint64(st.Dev), ino: st.Ino, nlink: uint64(st.Nlink), mode: st.Mode, uid: st.Uid, gid: st.Gid, mtime: st.Mtim.Nano(), ctime: st.Ctim.Nano()}
+}
+
+// rotateFstat is the open file itself, without its content, whatever has its name by now.
+func rotateFstat(t *testing.T, fd int) rotateEntry {
+	t.Helper()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	return rotateEntryOf(&st)
 }
 
 // tree is every entry of the directory.
@@ -216,7 +262,7 @@ func (r *rotateRig) same(before map[string]rotateEntry) {
 
 // rotateWant is the state something must be in, built from the state before by saying what was meant to happen. Whatever is not said must
 // be as it was: content, inode, type and mode, owner, links, times. An entry that expire names went by the retention rule; any other
-// entry that is missing is a loss.
+// entry that is missing is a loss. Of a file made since it must be said which one it is: the one its maker had open.
 type rotateWant struct {
 	want     map[string]rotateEntry
 	inodes   map[[2]uint64]string // of the state before
@@ -255,6 +301,8 @@ func (w *rotateWant) expire(names ...string) *rotateWant {
 func (w *rotateWant) rename(from, to string) *rotateWant {
 	e := w.take(from)
 	e.ctime = 0
+	w.fresh[to] = w.fresh[from]
+	delete(w.fresh, from)
 	return w.is(to, e)
 }
 
@@ -266,7 +314,7 @@ func (w *rotateWant) is(name string, e rotateEntry) *rotateWant {
 	return w
 }
 
-// add: an entry made since, of this type, mode and content.
+// add: a link or a directory made since, of this mode and content. It has no descriptor to name it by: any new one will do.
 func (w *rotateWant) add(name string, mode uint32, content string) *rotateWant {
 	w.fresh[name] = true
 	e := rotateEntry{content: content, mode: mode, uid: w.uid, gid: w.gid, nlink: 1}
@@ -276,8 +324,11 @@ func (w *rotateWant) add(name string, mode uint32, content string) *rotateWant {
 	return w.is(name, e)
 }
 
-func (w *rotateWant) file(name, content string) *rotateWant {
-	return w.add(name, syscall.S_IFREG|0600, content)
+// file: exactly the file made, as its descriptor said when it was made: a copy with the same content and mode is another file. With no
+// file made (the zero value) nothing fits.
+func (w *rotateWant) file(name, content string, made rotateEntry) *rotateWant {
+	w.fresh[name] = true
+	return w.is(name, rotateEntry{content: content, dev: made.dev, ino: made.ino, mtime: made.mtime, ctime: made.ctime, nlink: 1, mode: syscall.S_IFREG | 0600, uid: w.uid, gid: w.gid})
 }
 
 func (w *rotateWant) link(name, target string) *rotateWant {
@@ -320,8 +371,9 @@ func (w *rotateWant) diff(got map[string]rotateEntry) []string {
 		}
 		if old, known := w.inodes[[2]uint64{g.dev, g.ino}]; w.fresh[name] && known {
 			say(name, "inode %d is the one %s had, want a new file", g.ino, old)
-		} else if !w.fresh[name] && (g.dev != e.dev || g.ino != e.ino) {
-			say(name, "inode %d, want %d", g.ino, e.ino)
+		}
+		if (!w.fresh[name] || e.mode&syscall.S_IFMT == syscall.S_IFREG) && (g.dev != e.dev || g.ino != e.ino) {
+			say(name, "inode %d:%d, want %d:%d", g.dev, g.ino, e.dev, e.ino)
 		}
 		if e.nlink != 0 && g.nlink != e.nlink {
 			say(name, "links %d, want %d", g.nlink, e.nlink)
@@ -373,7 +425,7 @@ func TestAuditRotate_OnlyAFileLargerThanTheLimitIsRotated(t *testing.T) {
 	if a := after[name]; a.content != content || a.ino != old.ino || a.mode != old.mode || a.uid != old.uid || a.mtime != old.mtime {
 		t.Errorf("the archive is %+v, want the old live file %+v", a, old)
 	}
-	if l := after[auditRotateLive]; l.content != "" || l.mode != syscall.S_IFREG|0600 || l.ino == old.ino || l.uid != uint32(os.Geteuid()) {
+	if l := after[auditRotateLive]; l.content != "" || l.mode != syscall.S_IFREG|0600 || l.ino == old.ino || l.ino != r.made.ino || l.uid != uint32(os.Geteuid()) {
 		t.Errorf("the new live file is %+v, want an empty regular file of mode 0600", l)
 	}
 	// the next round, a second later, has nothing to do
@@ -696,15 +748,15 @@ func TestAuditRotateClash_NothingIsReplacedWhateverHasTheName(t *testing.T) {
 		r.keep = 1
 		r.archives(3)
 		r.live(5000)
+		before := r.tree()
 		name := auditArchiveName(r.at)
-		r.sys.now = func() time.Time { r.put(name, "late\n"); return r.at }
+		var late rotateEntry
+		r.sys.now = func() time.Time { late = r.put(name, "late\n"); return r.at }
 		ev, word, errno := r.round()
 		if word != "collision" || errno != "eexist" || len(ev) != 0 {
 			t.Fatalf("status=%s errno=%s events %q", word, errno, ev)
 		}
-		if got := r.tree(); got[name].content != "late\n" || len(got[auditRotateLive].content) != 5000 || len(got) != 5 {
-			t.Errorf("the directory is %+v", got)
-		}
+		r.check(rotateWantOf(before).is(name, late))
 	})
 }
 
@@ -753,7 +805,7 @@ func TestAuditRotateScan_ARoundCutShortAtTheBoundRefusesUntilAnEntryIsTakenAway(
 	r.sys.unlink = func(int, string) error { return syscall.EIO }
 	name := auditArchiveName(r.at)
 	r.expect("prune-incomplete", "eio", rotated(5000, name))
-	r.check(rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, ""))
+	r.check(rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, "", r.made))
 	r.sys.unlink = auditRotateOS.unlink
 	r.at = r.at.Add(time.Minute)
 	before := r.tree()
@@ -801,16 +853,14 @@ func TestAuditRotateLive_AMissingOneIsMadeBeforeAnythingIsDeleted(t *testing.T) 
 	r := newRotateRig(t) // a fresh tree
 	r.expect("ok", "none", "live-created")
 	r.has(auditRotateLive)
-	if e := r.tree()[auditRotateLive]; e.mode != syscall.S_IFREG|0600 || e.content != "" {
-		t.Errorf("the live file is %+v", e)
-	}
+	r.check(rotateWantOf(nil).file(auditRotateLive, "", r.made))
 
 	r = newRotateRig(t)
 	r.keep = 1
 	names := r.archives(3)
 	old := r.tree()
 	r.expect("ok", "none", append([]string{"live-created"}, deletedLines(names[:2])...)...)
-	r.check(rotateWantOf(old).file(auditRotateLive, "").expire(names[:2]...))
+	r.check(rotateWantOf(old).file(auditRotateLive, "", r.made).expire(names[:2]...))
 
 	// it cannot be made: nothing is deleted
 	for _, e := range []syscall.Errno{syscall.ENOSPC, syscall.EDQUOT, syscall.EROFS, syscall.EACCES} {
@@ -823,7 +873,7 @@ func TestAuditRotateLive_AMissingOneIsMadeBeforeAnythingIsDeleted(t *testing.T) 
 		r.same(before)
 		r.sys.create = auditRotateOS.create
 		r.expect("ok", "none", append([]string{"live-created"}, deletedLines(names[:2])...)...)
-		r.check(rotateWantOf(before).file(auditRotateLive, "").expire(names[:2]...))
+		r.check(rotateWantOf(before).file(auditRotateLive, "", r.made).expire(names[:2]...))
 	}
 }
 
@@ -911,7 +961,7 @@ func TestAuditRotatePhaseB_ARenameThatFailsChangesNothingAndThereIsNoSecondWay(t
 			sys.now = func() time.Time { return at }
 			r.sys = sys
 			r.expect("ok", "none", append([]string{rotated(5000, auditArchiveName(at))}, deletedLines(names)...)...)
-			r.check(rotateWantOf(before).rename(auditRotateLive, auditArchiveName(at)).file(auditRotateLive, "").expire(names...))
+			r.check(rotateWantOf(before).rename(auditRotateLive, auditArchiveName(at)).file(auditRotateLive, "", r.made).expire(names...))
 		})
 	}
 	// an architecture whose call numbers are not known: not one call
@@ -956,7 +1006,7 @@ func TestAuditRotatePhaseC_TheArchiveStaysWhenTheLiveFileCannotBeMade(t *testing
 			r.sys.create = auditRotateOS.create
 			r.at = r.at.Add(time.Minute)
 			r.expect("ok", "none", append([]string{"live-created"}, deletedLines(names)...)...)
-			r.check(rotateWantOf(before).file(auditRotateLive, "").expire(names...))
+			r.check(rotateWantOf(before).file(auditRotateLive, "", r.made).expire(names...))
 		})
 	}
 }
@@ -966,20 +1016,29 @@ func TestAuditRotatePhaseC_AFileAWriterMadeFirstIsKeptWithItsData(t *testing.T) 
 	r.live(5000)
 	first := r.tree()
 	name := auditArchiveName(r.at)
+	var winner rotateEntry
 	r.sys.create = func(dir int, n string) (int, error) {
-		r.put(auditRotateLive, "event of a hook\n")
+		winner = r.put(auditRotateLive, "event of a hook\n")
 		return auditRotateOS.create(dir, n)
 	}
 	r.expect("ok", "none", rotated(5000, name))
-	r.check(rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, "event of a hook\n"))
+	want := rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, "event of a hook\n", winner)
+	r.check(want)
+	r.at = r.at.Add(time.Second) // and it is still that file after the next round
+	r.expect("ok", "none")
+	r.check(want)
 
 	// the winner is not safe: it is left as it is, and nothing is deleted
-	for kind, make := range map[string]func(r *rotateRig) error{
-		"mode 0644": func(r *rotateRig) error {
-			r.put(auditRotateLive, "w\n")
-			return os.Chmod(r.path(auditRotateLive), 0644)
+	for kind, make := range map[string]func(r *rotateRig) (rotateEntry, error){
+		"mode 0644": func(r *rotateRig) (rotateEntry, error) {
+			e := r.put(auditRotateLive, "w\n")
+			e.mode, e.ctime = syscall.S_IFREG|0644, 0
+			return e, os.Chmod(r.path(auditRotateLive), 0644)
 		},
-		"link": func(r *rotateRig) error { return os.Symlink("nowhere", r.path(auditRotateLive)) },
+		"link": func(r *rotateRig) (rotateEntry, error) {
+			err := os.Symlink("nowhere", r.path(auditRotateLive))
+			return rotateLstat(r.t, r.path(auditRotateLive)), err
+		},
 	} {
 		t.Run(kind, func(t *testing.T) {
 			r := newRotateRig(t)
@@ -988,8 +1047,10 @@ func TestAuditRotatePhaseC_AFileAWriterMadeFirstIsKeptWithItsData(t *testing.T) 
 			r.live(5000)
 			first := r.tree()
 			var before map[string]rotateEntry
+			var winner rotateEntry
 			r.sys.create = func(dir int, n string) (int, error) {
-				if err := make(r); err != nil {
+				var err error
+				if winner, err = make(r); err != nil {
 					t.Fatal(err)
 				}
 				before = r.tree()
@@ -997,14 +1058,14 @@ func TestAuditRotatePhaseC_AFileAWriterMadeFirstIsKeptWithItsData(t *testing.T) 
 			}
 			r.expect("unsafe-live", "none", rotated(5000, name))
 			r.same(before)
-			r.check(rotateWantOf(first).rename(auditRotateLive, name).is(auditRotateLive, before[auditRotateLive]))
+			r.check(rotateWantOf(first).rename(auditRotateLive, name).is(auditRotateLive, winner))
 		})
 	}
 
 	// the new file does not come out as it must (a default ACL of the directory): reported, nothing deleted
 	r = newRotateRig(t)
 	r.keep = 1
-	r.archives(2)
+	names := r.archives(2)
 	r.live(5000)
 	first = r.tree()
 	r.sys.fstat = func(fd int, st *syscall.Stat_t) error {
@@ -1013,7 +1074,77 @@ func TestAuditRotatePhaseC_AFileAWriterMadeFirstIsKeptWithItsData(t *testing.T) 
 		return err
 	}
 	r.expect("create-failed", "changed", rotated(5000, name))
-	r.check(rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, ""))
+	want = rotateWantOf(first).rename(auditRotateLive, name).file(auditRotateLive, "", r.made)
+	r.check(want)
+	// the next round finds it as it must be and keeps that very file
+	r.sys.fstat = auditRotateOS.fstat
+	r.at = r.at.Add(time.Minute)
+	r.expect("ok", "none", deletedLines(names)...)
+	r.check(want.expire(names...))
+}
+
+// A copy with the same content and the mode 0600 in the place of the file that was made is found, whoever made that file: a writer that
+// has it open would write into a file without a name. The round itself looks at its new file once, by descriptor, and says create-failed
+// when the name is already gone from it; the copy comes right after that look.
+func TestAuditRotatePhaseC_NegativeControl_ACopyOfTheNewFileIsFound(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		live    int    // the size of the live file, 0 for none
+		content string // what a writer put into the new one before the round could make it, "" for no such writer
+	}{
+		{"the file of a writer that was first", 5000, "event of a hook\n"},
+		{"the file of a round that rotates", 5000, ""},
+		{"the file of a round that found none", 0, ""},
+	} {
+		for _, copied := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, copied %v", c.name, copied), func(t *testing.T) {
+				r := newRotateRig(t)
+				r.archives(2)
+				if c.live > 0 {
+					r.live(c.live)
+				}
+				before := r.tree()
+				var writers rotateEntry
+				if c.content != "" {
+					r.sys.create = func(dir int, n string) (int, error) {
+						writers = r.put(n, c.content)
+						if copied {
+							r.replace(n)
+						}
+						return auditRotateOS.create(dir, n)
+					}
+				} else if copied {
+					r.sys.fstat = func(fd int, st *syscall.Stat_t) error {
+						err := syscall.Fstat(fd, st)
+						r.replace(auditRotateLive)
+						return err
+					}
+				}
+				if _, word, errno := r.round(); word != "ok" || errno != "none" { // the round does not see the copy
+					t.Fatalf("status=%s errno=%s", word, errno)
+				}
+				want, made := rotateWantOf(before), r.made
+				if c.live > 0 {
+					want.rename(auditRotateLive, auditArchiveName(r.at))
+				}
+				if c.content != "" {
+					made = writers
+				}
+				want.file(auditRotateLive, c.content, made)
+				if !copied {
+					r.check(want)
+					return
+				}
+				diff := want.diff(r.tree())
+				rotateFinds(t, diff, auditRotateLive, "inode")
+				for _, l := range diff {
+					if !strings.HasPrefix(l, auditRotateLive+": inode") && !strings.HasPrefix(l, auditRotateLive+": times") {
+						t.Errorf("more than the file differs: %s", l)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestAuditRotatePhaseC_TheFlagsOfTheNewFile(t *testing.T) {
@@ -1175,7 +1306,8 @@ func TestAuditRotate_ARoundWithNothingToDoAsksForNoChange(t *testing.T) {
 
 // The child is this test binary: it makes one round in AUDIT_ROTATE_CHILD and kills itself with SIGKILL at the point
 // AUDIT_ROTATE_KILL, or, with AUDIT_ROTATE_CHILD_MAIN, runs the whole command there and reports its credentials at every operation. With
-// AUDIT_ROTATE_SWAP it also plays another process of the hook user, which swaps an entry right before one operation (rotateSwap).
+// AUDIT_ROTATE_SWAP it also plays another process of the hook user, which swaps an entry right before one operation (rotateSwap). Without
+// that variable, or with an empty one, nothing is swapped.
 func TestAuditRotateChild(t *testing.T) {
 	dir := os.Getenv("AUDIT_ROTATE_CHILD")
 	if dir == "" {
@@ -1198,6 +1330,10 @@ func TestAuditRotateChild(t *testing.T) {
 	sys.create = func(d int, n string) (int, error) {
 		kill("before-create")
 		fd, err := auditRotateOS.create(d, n)
+		if err == nil { // which file it is, from its descriptor, before anything else can happen
+			e := rotateFstat(t, fd)
+			fmt.Fprintf(os.Stderr, "CREATED %s %d %d %d %d\n", n, e.dev, e.ino, e.mtime, e.ctime)
+		}
 		kill("after-create")
 		return fd, err
 	}
@@ -1235,7 +1371,7 @@ func TestAuditRotateChild(t *testing.T) {
 	swapAt, victim, target := os.Getenv("AUDIT_ROTATE_SWAP"), os.Getenv("AUDIT_ROTATE_VICTIM"), os.Getenv("AUDIT_ROTATE_TARGET")
 	swapped, archive := false, ""
 	swap := func(point, name string) {
-		if swapped || point != swapAt {
+		if swapped || swapAt == "" || point != swapAt {
 			return
 		}
 		swapped = true
@@ -1305,6 +1441,16 @@ func rotateChild(t *testing.T, dir string, attr func(*exec.Cmd), env ...string) 
 	return so.String(), se.String(), cmd.ProcessState
 }
 
+// rotateMade is the live file a child said it made, or the zero value when it did not say so exactly once.
+func rotateMade(stderr string) (e rotateEntry) {
+	if m := regexp.MustCompile(`(?m)^CREATED .*$`).FindAllString(stderr, -1); len(m) == 1 {
+		if _, err := fmt.Sscanf(m[0], "CREATED "+auditRotateLive+" %d %d %d %d", &e.dev, &e.ino, &e.mtime, &e.ctime); err != nil {
+			return rotateEntry{}
+		}
+	}
+	return e
+}
+
 // All three archives of the start expire in this round (keep 1, and the round makes a newer one), so the third deletion is the last thing
 // the round does before it returns.
 func TestAuditRotateKilled_TheNextRoundReconcilesAndNoArchiveIsLost(t *testing.T) {
@@ -1322,12 +1468,13 @@ func TestAuditRotateKilled_TheNextRoundReconcilesAndNoArchiveIsLost(t *testing.T
 				t.Fatal(err)
 			}
 			fmt.Fprint(f, late)
+			hook := rotateFstat(t, int(f.Fd()))
 			f.Close()
 			written := rotateWantOf(before)
 			if _, there := before[auditRotateLive]; there {
 				written.appended(auditRotateLive, late)
 			} else {
-				written.file(auditRotateLive, late)
+				written.file(auditRotateLive, late, hook)
 			}
 			r.check(written)
 
@@ -1340,13 +1487,14 @@ func TestAuditRotateKilled_TheNextRoundReconcilesAndNoArchiveIsLost(t *testing.T
 				}
 			}
 			r.at = time.Now().Add(2 * time.Second)
-			want, events := rotateWantOf(before), deletedLines(left)
+			want, events, name := rotateWantOf(before), deletedLines(left), auditArchiveName(r.at)
 			if point == "before-rename" { // the late event went into the file that this round rotates
-				name := auditArchiveName(r.at)
-				want.rename(auditRotateLive, name).file(auditRotateLive, "")
 				events = append([]string{rotated(5000+len(late), name)}, events...)
 			}
 			r.expect("ok", "none", events...)
+			if point == "before-rename" {
+				want.rename(auditRotateLive, name).file(auditRotateLive, "", r.made)
+			}
 			r.check(want.expire(left...))
 
 			// and the round after that has nothing to do
@@ -1392,7 +1540,9 @@ func rotateKilled(t *testing.T, point string) (r *rotateRig, names []string, arc
 		want.rename(auditRotateLive, archive)
 	}
 	if point == "after-create" || deletions > 0 {
-		want.file(auditRotateLive, "")
+		want.file(auditRotateLive, "", rotateMade(stderr))
+	} else if strings.Contains(stderr, "CREATED ") {
+		t.Fatalf("the child made a file before %s: %q", point, stderr)
 	}
 	return r, names, archive, want.expire(names[:deletions]...)
 }
@@ -1427,17 +1577,11 @@ func TestAuditRotateKilled_TheThirdDeletionIsTheLastOne(t *testing.T) {
 			archive = n
 		}
 	}
-	r.check(rotateWantOf(before).rename(auditRotateLive, archive).file(auditRotateLive, "").expire(names...))
+	r.check(rotateWantOf(before).rename(auditRotateLive, archive).file(auditRotateLive, "", rotateMade(stderr)).expire(names...))
 }
 
 // The check of the kills finds every kind of damage to a survivor and to the new live file, and says which entry it is.
 func TestAuditRotateKilled_NegativeControl_AWrongSurvivorIsFound(t *testing.T) {
-	replace := func(t *testing.T, r *rotateRig, n string) {
-		r.put("copy", r.tree()[n].content)
-		if err := os.Rename(r.path("copy"), r.path(n)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	damages := []struct {
 		name, finds string
 		do          func(t *testing.T, r *rotateRig, n string)
@@ -1466,18 +1610,15 @@ func TestAuditRotateKilled_NegativeControl_AWrongSurvivorIsFound(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"a copy in its place", "inode", replace},
+		{"a copy in its place", "inode", func(t *testing.T, r *rotateRig, n string) { r.replace(n) }},
 		{"gone", "lost", func(t *testing.T, r *rotateRig, n string) {
 			if err := os.Remove(r.path(n)); err != nil {
 				t.Fatal(err)
 			}
 		}},
 	}
-	for _, c := range []struct{ point, which string }{{"after-unlink-1", "older survivor"}, {"after-unlink-3", "new archive"}, {"after-unlink-3", "live file"}} {
+	for _, c := range []struct{ point, which string }{{"after-unlink-1", "older survivor"}, {"after-unlink-3", "new archive"}, {"after-create", "live file"}, {"after-unlink-3", "live file"}} {
 		for _, d := range damages {
-			if c.which == "live file" && d.finds == "inode" {
-				continue // below: any new file is as good as another one there, an old file is not
-			}
 			t.Run(c.point+", "+c.which+", "+d.name, func(t *testing.T) {
 				r, names, archive, want := rotateKilled(t, c.point)
 				r.check(want)
@@ -1674,10 +1815,40 @@ func rotateHookOnly(t *testing.T, stderr string, uid, gid int) (ops map[string]i
 	return ops, want
 }
 
+// rotatePlain compares a round of the whole command that nobody disturbed, keep 1 on a tree of hookTree, with all it must do: one
+// rename, one new file and two deletions, each made and each answered with success, and nothing else in the directory. A move is not a
+// deletion. It returns what is wrong.
+func rotatePlain(t *testing.T, before map[string]rotateEntry, dir string, archives []string, uid, gid int, stdout, stderr string) (wrong []string) {
+	t.Helper()
+	if strings.Contains(stderr, "SWAPPED") || strings.Contains(stderr, "CRED swap ") {
+		wrong = append(wrong, fmt.Sprintf("swap: %q", regexp.MustCompile(`(?m)^SWAPPED.*$`).FindString(stderr)))
+	}
+	archive := ""
+	if m := regexp.MustCompile(` name=(\S+)\n`).FindStringSubmatch(stdout); m != nil && AuditArchiveNameValid(m[1]) {
+		archive = m[1]
+	}
+	did, said := "DID rename "+auditRotateLive+" "+archive+": none\nDID create "+auditRotateLive+": none\n", "rotated size=5000 limit=4096 name="+archive+"\n"
+	for _, n := range archives {
+		did += "DID unlink " + n + ": none\n"
+		said += "openvpn-user: audit rotate deleted name=" + n + "\n"
+	}
+	if got := strings.Join(regexp.MustCompile(`(?m)^DID .*\n`).FindAllString(stderr, -1), ""); got != did {
+		wrong = append(wrong, fmt.Sprintf("operations: %q, want %q", got, did))
+	}
+	if said = "openvpn-user: audit rotate " + said + "openvpn-user: audit rotate status=ok errno=none\n"; stdout != said {
+		wrong = append(wrong, fmt.Sprintf("output: %q, want %q", stdout, said))
+	}
+	want := rotateWantOf(before)
+	want.uid, want.gid = uint32(uid), uint32(gid)
+	want.rename(auditRotateLive, archive).file(auditRotateLive, "", rotateMade(stderr)).expire(archives...)
+	return append(wrong, want.diff(rotateTree(t, dir))...)
+}
+
 // The whole command, started by root: the credentials the kernel holds for the working thread at every operation on the directory.
 func TestAuditRotateDrop_EveryOperationIsMadeAsTheHookUserWithNoRightLeft(t *testing.T) {
 	uid, gid := rotateHookIDs(t)
 	_, dir, archives := hookTree(t, uid, gid)
+	before := rotateTree(t, dir)
 	stdout, stderr, state := rotateChild(t, dir, func(c *exec.Cmd) {
 		c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{0, 1, 2}}}
 	}, "AUDIT_ROTATE_CHILD_MAIN=1")
@@ -1690,16 +1861,30 @@ func TestAuditRotateDrop_EveryOperationIsMadeAsTheHookUserWithNoRightLeft(t *tes
 			t.Errorf("no %s was seen: %v", op, ops)
 		}
 	}
-	tree := rotateTree(t, dir)
-	if live := tree[auditRotateLive]; live.uid != uint32(uid) || live.content != "" || live.mode != syscall.S_IFREG|0600 {
-		t.Errorf("the new live file is %+v", live)
+	if ops["swap"] != 0 || ops["rename"] != 1 || ops["create"] != 1 || ops["unlink"] != 2 {
+		t.Errorf("operations seen: %v, want no swap, one rename, one create and two unlinks", ops)
 	}
-	for _, n := range archives {
-		if _, ok := tree[n]; ok {
-			t.Errorf("%s was not deleted (keep 1)", n)
-		}
+	if wrong := rotatePlain(t, before, dir, archives, uid, gid, stdout, stderr); len(wrong) != 0 {
+		t.Errorf("the round is not the one it must be:\n%s", strings.Join(wrong, "\n"))
 	}
 	t.Logf("operations seen: %v, each with %s", ops, want)
+	t.Logf("%s", regexp.MustCompile(`(?m)^DID .*$`).FindAllString(stderr, -1))
+}
+
+// An archive that was moved aside is gone from its name, and the command still says ok: the comparison above must not take that for the
+// second deletion. The link that would take the place has an empty target, so making it fails.
+func TestAuditRotateDrop_NegativeControl_AMoveIsNotADeletion(t *testing.T) {
+	uid, gid := rotateHookIDs(t)
+	s := newRotateScene(t, uid, gid)
+	before := rotateTree(t, s.dir)
+	stdout, stderr, code := s.round("stat victim", "link", "")
+	if code != 0 || !strings.HasSuffix(stdout, "openvpn-user: audit rotate status=ok errno=none\n") || !strings.Contains(stderr, "SWAPPED stat victim: error symlink ") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	wrong := rotatePlain(t, before, s.dir, s.archives, uid, gid, stdout, stderr)
+	for _, w := range [][2]string{{"swap", ""}, {"operations", ""}, {"output", ""}, {rotateAside, "unexpected"}} {
+		rotateFinds(t, wrong, w[0], w[1])
+	}
 }
 
 func TestAuditRotateDrop_NegativeControls(t *testing.T) {
@@ -1816,13 +2001,17 @@ func TestAuditRotateDrop_NegativeControls(t *testing.T) {
 		})
 	}
 	// the control of the controls: the same start as the hook user itself, with nothing left over, works
-	_, dir, _ := hookTree(t, uid, gid)
+	_, dir, archives := hookTree(t, uid, gid)
+	before := rotateTree(t, dir)
 	stdout, stderr, state := rotateChild(t, dir, func(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: hook}
 		cmd.Path, cmd.Dir = rotateCopyExe(t), "/"
 	}, "AUDIT_ROTATE_CHILD_MAIN=1")
 	if state.ExitCode() != 0 || !strings.Contains(stdout, "rotated size=5000") {
 		t.Errorf("started as the hook user: exit %v, stdout %q, stderr %q", state, stdout, stderr)
+	}
+	if wrong := rotatePlain(t, before, dir, archives, uid, gid, stdout, stderr); len(wrong) != 0 {
+		t.Errorf("started as the hook user, the round is not the one it must be:\n%s", strings.Join(wrong, "\n"))
 	}
 }
 
@@ -1859,6 +2048,7 @@ type rotateScene struct {
 	archives []string
 	class    map[string]string // the file or directory that is compared, all of it
 	sentinel map[string]string // the file in it a link is made to
+	made     rotateEntry       // the live file the last round made
 }
 
 // newRotateScene: dummy files only, in a new directory. Two archives and a live file over the limit, so that a round of keep 1 renames,
@@ -1965,9 +2155,13 @@ func rotateSwap(dir, name, kind, target string) string {
 
 func (s *rotateScene) round(point, kind, target string, env ...string) (stdout, stderr string, code int) {
 	s.t.Helper()
+	if point == "" {
+		s.t.Fatal("a round with a swap needs the operation the swap comes before")
+	}
 	stdout, stderr, state := rotateChild(s.t, s.dir, func(c *exec.Cmd) {
 		c.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{0, 1, 2}}}
 	}, append([]string{"AUDIT_ROTATE_CHILD_MAIN=1", "AUDIT_ROTATE_SWAP=" + point, "AUDIT_ROTATE_KIND=" + kind, "AUDIT_ROTATE_TARGET=" + target, "AUDIT_ROTATE_VICTIM=" + s.archives[0]}, env...)...)
+	s.made = rotateMade(stderr)
 	return stdout, stderr, state.ExitCode()
 }
 
@@ -1993,7 +2187,7 @@ func TestAuditRotateSwap_EveryProtectedClassIsUnchangedAtEveryBoundary(t *testin
 	}{
 		{point: "rename live", was: reg, next: "rename audit.tsv a: none", status: "prune-incomplete errno=changed",
 			want: func(s *rotateScene, w *rotateWant, a string, put func(string)) {
-				w.rename(auditRotateLive, rotateAside).file(auditRotateLive, "")
+				w.rename(auditRotateLive, rotateAside).file(auditRotateLive, "", s.made)
 				put(a) // the swapped entry itself was renamed
 			}},
 		{point: "rename archive", was: "enoent", next: "rename audit.tsv a: eexist", status: "collision errno=eexist", norename: true,
@@ -2005,26 +2199,26 @@ func TestAuditRotateSwap_EveryProtectedClassIsUnchangedAtEveryBoundary(t *testin
 			}},
 		{point: "stat archive", was: reg, next: "", status: "prune-incomplete errno=changed",
 			want: func(s *rotateScene, w *rotateWant, a string, put func(string)) {
-				w.rename(auditRotateLive, rotateAside).file(auditRotateLive, "")
+				w.rename(auditRotateLive, rotateAside).file(auditRotateLive, "", s.made)
 				put(a)
 			}},
 		{point: "stat live", was: reg, next: "", status: "unsafe-live errno=none",
 			want: func(s *rotateScene, w *rotateWant, a string, put func(string)) {
-				w.rename(auditRotateLive, a).file(rotateAside, "")
+				w.rename(auditRotateLive, a).file(auditRotateLive, "", s.made).rename(auditRotateLive, rotateAside)
 				put(auditRotateLive)
 			}},
 		{point: "stat victim", was: reg, next: "unlink w: none", status: "ok errno=none", deleted: "w",
 			want: func(s *rotateScene, w *rotateWant, a string, put func(string)) {
-				w.rename(auditRotateLive, a).file(auditRotateLive, "").rename(s.archives[0], rotateAside).expire(s.archives[1])
+				w.rename(auditRotateLive, a).file(auditRotateLive, "", s.made).rename(s.archives[0], rotateAside).expire(s.archives[1])
 				put(s.archives[0])
 			}},
 		{point: "unlink victim", was: reg, next: "unlink v: none", status: "ok errno=none", deleted: "vw",
 			want: func(s *rotateScene, w *rotateWant, a string, put func(string)) { // the link was deleted, not what it names
-				w.rename(auditRotateLive, a).file(auditRotateLive, "").rename(s.archives[0], rotateAside).expire(s.archives[1])
+				w.rename(auditRotateLive, a).file(auditRotateLive, "", s.made).rename(s.archives[0], rotateAside).expire(s.archives[1])
 			},
 			dirNext: "unlink v: eisdir", dirStatus: "prune-incomplete errno=eisdir",
 			dirWant: func(s *rotateScene, w *rotateWant, a string, put func(string)) {
-				w.rename(auditRotateLive, a).file(auditRotateLive, "").rename(s.archives[0], rotateAside)
+				w.rename(auditRotateLive, a).file(auditRotateLive, "", s.made).rename(s.archives[0], rotateAside)
 				put(s.archives[0])
 			}},
 	}
@@ -2158,7 +2352,7 @@ func TestAuditRotateSwap_TheDirectoryItself(t *testing.T) {
 	pinned := s.dir + ".pinned"
 	want := rotateWantOf(tree)
 	want.uid, want.gid = uint32(uid), uint32(gid)
-	want.rename(auditRotateLive, m[1]).file(auditRotateLive, "").expire(s.archives...)
+	want.rename(auditRotateLive, m[1]).file(auditRotateLive, "", s.made).expire(s.archives...)
 	if d := want.diff(rotateTree(t, pinned)); len(d) != 0 {
 		t.Errorf("the open directory is not as it must be:\n%s", strings.Join(d, "\n"))
 	}

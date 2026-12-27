@@ -618,8 +618,9 @@ func emptyTmpfs(dir string) error {
 	return err
 }
 
-// claimDir makes base/audit, which must not exist: mkdir is the claim, and of two claimants one gets it. release takes away the entries
-// that may says belong to the test, one by one, and then the directory. Whatever else is there stays and is an error, and so is a
+// claimDir makes base/audit, which must not exist: mkdir is the claim, and of two claimants one gets it. release takes away the files
+// that may says belong to the test, one by one, and then the directory, if it is empty. The test makes no directory in there, so one is
+// somebody else's whatever its name is. Whatever else is there stays and is an error, found before the first removal, and so is a
 // directory that is not the one that was made.
 func claimDir(base string, may func(name string) bool) (dir string, release func() error, err error) {
 	dir = filepath.Join(base, "audit")
@@ -639,16 +640,22 @@ func claimDir(base string, may func(name string) bool) (dir string, release func
 			return err
 		}
 		for _, e := range ents {
+			if e.IsDir() {
+				return fmt.Errorf("%s holds the directory %q, which the test did not make: nothing was removed", dir, e.Name())
+			}
 			if !may(e.Name()) {
 				return fmt.Errorf("%s holds %q, which the test did not make: nothing was removed", dir, e.Name())
 			}
 		}
-		for _, e := range ents {
-			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-				return err
+		for _, e := range ents { // unlink and rmdir, not os.Remove, which takes either: a directory that is there by now stays
+			if err := syscall.Unlink(filepath.Join(dir, e.Name())); err != nil {
+				return fmt.Errorf("cannot remove the file %q in %s: %w", e.Name(), dir, err)
 			}
 		}
-		return os.Remove(dir)
+		if err := syscall.Rmdir(dir); err != nil {
+			return fmt.Errorf("cannot remove %s: %w", dir, err)
+		}
+		return nil
 	}, nil
 }
 
@@ -750,6 +757,87 @@ func TestAuditRotateFixture_ACollisionIsAnErrorAndNothingOfOthersIsRemoved(t *te
 	}
 	if err := release(); err != nil || len(names(t, base)) != 0 {
 		t.Errorf("release: %v, left %q", err, names(t, base))
+	}
+}
+
+// A directory with a name the cleanup may remove is somebody else's all the same, empty or not. It stays, and so does every file next to
+// it; one that takes the place of a file after the check stays too, because files are removed with unlink.
+func TestAuditRotateFixture_ADirectoryWithAnArchiveNameIsNotRemoved(t *testing.T) {
+	const older, other, newer = "ovpn-admin-audit.v1.20240102T000000Z", "ovpn-admin-audit.v1.20240103T000000Z", "ovpn-admin-audit.v1.20240104T000000Z"
+	claim := func(t *testing.T, may func(string) bool, files ...string) (dir string, release func() error) {
+		t.Helper()
+		dir, release, err := claimDir(worldDir(t), may)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range files {
+			if err := os.WriteFile(filepath.Join(dir, n), []byte(n), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, release
+	}
+	state := func(t *testing.T, dir string) (out []string) {
+		t.Helper()
+		if err := filepath.Walk(dir, func(p string, fi os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			st := fi.Sys().(*syscall.Stat_t)
+			out = append(out, fmt.Sprintf("%s inode %d %v links %d times %d %d", strings.TrimPrefix(p, dir), st.Ino, fi.Mode(), st.Nlink, st.Mtim.Nano(), st.Ctim.Nano()))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, inside := range []string{"", "file"} {
+		t.Run(map[string]string{"": "empty", "file": "with a file in it"}[inside], func(t *testing.T) {
+			dir, release := claim(t, src.AuditArchiveNameValid, older, newer)
+			if err := os.Mkdir(filepath.Join(dir, other), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if inside != "" {
+				if err := os.WriteFile(filepath.Join(dir, other, inside), []byte("x\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := state(t, dir)
+			err := release()
+			if err == nil || !strings.Contains(err.Error(), "the directory \""+other+"\"") {
+				t.Errorf("release: %v, want an error that names the directory", err)
+			}
+			if after := state(t, dir); strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Errorf("before\n%s\nafter\n%s", strings.Join(before, "\n"), strings.Join(after, "\n"))
+			}
+		})
+	}
+	t.Run("in the place of a file after the check", func(t *testing.T) {
+		dir := ""
+		dir, release := claim(t, func(n string) bool {
+			p := filepath.Join(dir, n)
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(p, 0700); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		}, other)
+		if err := release(); err == nil {
+			t.Errorf("release removed a directory")
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, other)); err != nil || !fi.IsDir() {
+			t.Errorf("the directory is gone: %v", err)
+		}
+	})
+	// the control: the same files without the directory are removed, and the claimed directory with them
+	dir, release := claim(t, src.AuditArchiveNameValid, older, newer)
+	if err := release(); err != nil {
+		t.Errorf("release: %v", err)
+	}
+	if left := names(t, filepath.Dir(dir)); len(left) != 0 {
+		t.Errorf("left %q", left)
 	}
 }
 
