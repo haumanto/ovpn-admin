@@ -84,7 +84,9 @@ Not tested: OpenVPN Connect and Tunnelblick, on any system; any client older tha
 
 **What has been run, and what has not.** QA ran parts A to E once, in this order, on real Docker, and every check passed (card `t_407eee7f`). The master was a v0.7.3 one with the sync proxy and an offline root, started from three compose files, one of them outside the project directory. The script of v0.7.4 refused it first, with nothing changed. It went to v0.7.4 by hand, and then one slave did. The `DC` form of part C picked the right mount and gave outcome 2: the key was already there. The lab was Docker 29.10.2 with Compose v5.4.0, on one x86_64 host, as root.
 
-**Not run:** part F (the digest file, the rollback, the restore from the archive); outcomes 1 and 3 of part C through the `DC` form, and its literal `docker compose -p openvpn-master` form; the commands under a **Failure**, because no check failed; a connected VPN client; `sudo` from a user that is not root; the other cases that go by hand; `linux/arm64`; the upgrade to v0.5.0 itself. All of these are written from the code and the shipped compose files. The init **script** of part C, `tls-crypt-v2-init.sh`, was run on a live one-file stack for v0.5.0 (the release note's `[LS]` and `[Q2]` rows), as a plain `docker run --init`, not through Compose. The file-list comparison of part A, step 5, was also run on a throwaway tree with the state directory left out, and it caught that.
+Later QA ran it on the released v0.7.5, in a lab of the same kind, again as root (card `t_b54a18eb`). Parts A to E took a master from v0.7.3 to v0.7.5, and another time from v0.7.3 to v0.7.4 and on to v0.7.5. Part F ran too: the digest file, the rollback to v0.7.3 and to v0.7.4, and the restore of damaged directories from the archive. The slave stayed on its old version and went on syncing.
+
+**Not run:** a rollback to v0.4.4; outcomes 1 and 3 of part C through the `DC` form, and its literal `docker compose -p openvpn-master` form; the commands under a **Failure** in parts A to E, because no check failed; a connected VPN client; this procedure typed by a user that is not root (the script and its rollback did run that way: [v0.7.4 → v0.7.5](#v074--v075-the-script-needs-compose-v2220)); the other cases that go by hand; `linux/arm64`; the upgrade to v0.5.0 itself. All of these are written from the code and the shipped compose files. The init **script** of part C, `tls-crypt-v2-init.sh`, was run on a live one-file stack for v0.5.0 (the release note's `[LS]` and `[Q2]` rows), as a plain `docker run --init`, not through Compose. The file-list comparison of part A, step 5, was also run on a throwaway tree with the state directory left out, and it caught that.
 
 The procedure does what it says only if you do what it says: each part ends with a check, and you do not go on to the next part until the check shows what it should. A check that fails is a stop, not a warning.
 
@@ -158,7 +160,7 @@ Do part A **before step 3** (the checkout; for v0.7.4 it is step 1 of [its secti
 
    ```bash
    install -d -m 700 backups
-   TARGET=v0.7.4           # the version you upgrade to; scripts/upgrade.sh names its archives the same way
+   TARGET=v0.7.5           # the version you upgrade to; scripts/upgrade.sh names its archives the same way
    ARCHIVE="$PWD/backups/pre-$TARGET-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
    sed 's#^/##' "$CTX/backup-sources.txt" > "$CTX/backup-sources.rel"
    (umask 077; sudo tar -czpf "$ARCHIVE" -C / -T "$CTX/backup-sources.rel"); echo "tar exit status: $?"
@@ -186,6 +188,7 @@ What comes between part A and part B depends on the version you go to:
 
 - **To v0.5.0:** do steps 1 to 5 above, in that order: tell your users, note your version, update the checkout, and edit your own `openvpn.conf` and client template if you have them. Then upgrade every slave first (step 6, first bullet). Then come back here for part B.
 - **From v0.7.3 to v0.7.4:** only note your version and check out v0.7.4. **Steps 1, 4 and 5 above do not apply:** they belong to the new client configs of v0.5.0, and here no user needs a new file. Then go on with part B. **The master goes first, then every slave,** after part E. This is the order that ran.
+- **To v0.7.5, from v0.7.3 or v0.7.4:** the same as from v0.7.3 to v0.7.4, with v0.7.5 checked out. (Both ran on the master. The slave was not upgraded in those runs.)
 
 #### B. Build both images, and compare the stack with what you captured
 
@@ -280,7 +283,7 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
 - **The digest file.** If the key is the good one and only the `.sha256` file is missing (a key made by hand, or restored without it), record it with the same context: `"${DC[@]}" run --rm --no-deps --entrypoint /bin/sh openvpn -c 'cd /etc/openvpn/easyrsa/pki && sha256sum tls-crypt-v2-server.key > tls-crypt-v2-server.key.sha256'`. Then run part D again. It does not record a digest for a damaged key; see step 6, the paragraph after the by-hand bullet.
 - **The self-test (step 7)** on the master: `"${DC[@]}" exec ovpn-admin /app/ovpn-admin --selftest`.
 - **Each slave (step 9)** uses **its own** project name and **its own** compose files, never `"${DC[@]}"` of the master and never the master's overlay list: `docker compose -p SLAVE_PROJECT -f SLAVE_FILE [-f SLAVE_OVERLAY ...] exec ovpn-admin /app/ovpn-admin --selftest --role=slave --easyrsa.path=... --ccd.path=...`, with the flags that the slave's own compose file gives its panel.
-- **Rollback.** Do not restore the data backup and do not delete `tls-crypt-v2-server.key` (step 13). **Put your own files back before you build and recreate, never after.** The old `openvpn` container does not inspect the config it is given: it starts and reads whatever `openvpn.conf` is there, and a v0.5.0 one still has its `tls-crypt-v2` line, so the server keeps the new wrap and refuses every old client config. The old panel cannot render a v0.5.0 client template either (`{{ .TLSCryptV2 }}` is not a field it has). Part E, checks 1 to 3, pass in that state: a rollback with the files put back late, or never followed by a recreate, looks green and is not. Do not reorder these steps. Check out the version in `$CTX/version.txt`, put back the copies you made in part A, and compare the stack with what you captured:
+- **Rollback.** Do not restore the data backup and do not delete `tls-crypt-v2-server.key` (step 13). **Put your own files back before you build and recreate, never after.** The `openvpn` container copies its config into place when it starts, so a file that you put back later is not in force. Part E, checks 1 to 3, pass in that state: a rollback with the files put back late, or never followed by a recreate, looks green and is not. (Ran on a rollback to v0.7.3: check 4 said PASS too, and the server still ran with the newer file.) On a rollback to v0.4.4 this locks your users out. The v0.4.4 `openvpn` container does not inspect the config it is given, and a v0.5.0 one still has its `tls-crypt-v2` line, so the server keeps the new wrap and refuses every old client config. The v0.4.4 panel cannot render a v0.5.0 client template either (`{{ .TLSCryptV2 }}` is not a field it has). Do not reorder these steps. Check out the version in `$CTX/version.txt`, put back the copies you made in part A, and compare the stack with what you captured:
 
   ```bash
   git checkout "$(cat "$CTX/version.txt")"
@@ -289,21 +292,31 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
   diff "$CTX/config.rendered.yaml" <("${DC[@]}" config) && echo "the stack is described as before the upgrade"
   ```
 
-  Use only the `cp` lines for files you have: the old server needs its `tls-auth` lines back, and the old panel needs a template with `<tls-auth>` in it. Put each file at the path your stack mounts it from (`$CTX/live-mounts.txt` lists the sources). A difference in the `diff` is something to understand before you go on, as in part B. Then rebuild and recreate with the same context, naming the same services:
+  Use only the `cp` lines for files you have. (On a rollback to v0.4.4 the server needs its `tls-auth` lines back, and the panel needs a template with `<tls-auth>` in it.) Put each file at the path your stack mounts it from (`$CTX/live-mounts.txt` lists the sources). A difference in the `diff` is something to understand before you go on, as in part B. Then rebuild and recreate with the same context, naming the same services:
 
   ```bash
   "${DC[@]}" build --pull openvpn ovpn-admin   # add sync-proxy only if the version you went back to builds it (v0.7.4 and newer)
   "${DC[@]}" up -d --force-recreate openvpn ovpn-admin sync-proxy
   ```
 
-  `grep -n 'build:' docker-compose.sync-proxy.yaml`, after the `git checkout`, tells which: no line means the proxy is a registry image, as in v0.7.3 and older. Then prove that the old wrap is in force, and only then run part E, checks 1 to 3:
+  `grep -n 'build:' docker-compose.sync-proxy.yaml`, after the `git checkout`, tells which: no line means the proxy is a registry image, as in v0.7.3 and older. Then look at the config the container started with, before you run part E:
 
   ```bash
   "${DC[@]}" exec -T openvpn grep -nE '^(tls-auth|tls-crypt-v2|key-direction)' /etc/openvpn/openvpn.conf
-  sudo ls -l "$PKI/pki/ta.key"
   ```
 
-  **Expect** a `tls-auth` line, a `key-direction 0` line and no `tls-crypt-v2` line, and `pki/ta.key` still there (the old server reads it; step 13 says when it may go). The `openvpn` container copies its config into place at every start, so this shows the config the container started with. **Failure:** a `tls-crypt-v2` line, or no `tls-auth` line: the files were not in place when the container started. Put them back and run the `up -d --force-recreate` again. Then download one config in the panel and open it: it must carry `<tls-auth>` and no `<tls-crypt-v2>`. A download that fails, or a file with `<tls-crypt-v2>`, means the panel still has the v0.5.0 template.
+  What it must show depends on the version you went back to.
+
+  - **To v0.5.0 or newer** (v0.7.3 and v0.7.4, for example): **expect** a `tls-crypt-v2` line and no `tls-auth` line. These versions use the same wrap as the one you left, so this is a good rollback, not a failed one. On the rollbacks to v0.7.3 and to v0.7.4 it printed:
+
+    ```
+    18:tls-crypt-v2 /etc/openvpn/easyrsa/pki/tls-crypt-v2-server.key
+    ```
+
+    `pki/ta.key` was not there in either run. These versions do not need it, so do not look for it.
+
+    That line is the same before and after the rollback, so it does not show whether your **own** `openvpn.conf` is the old one again. If you mount your own, look for a line that only the old file has: `"${DC[@]}" exec -T openvpn grep -nF 'A LINE ONLY THE OLD FILE HAS' /etc/openvpn/openvpn.conf`. **Failure:** it prints nothing. The file was not in place when the container started: put it back and run the `up -d --force-recreate` again. (Ran: the old file was in force after that.) Then run part E, checks 1 to 4.
+  - **To v0.4.4** (read from the code, not run): **expect** a `tls-auth` line, a `key-direction 0` line and no `tls-crypt-v2` line. `sudo ls -l "$PKI/pki/ta.key"` must still show the file (the old server reads it; step 13 says when it may go). **Failure:** a `tls-crypt-v2` line, or no `tls-auth` line: the files were not in place when the container started. Put them back and run the `up -d --force-recreate` again. Then run part E, checks 1 to 3. Then download one config in the panel and open it: it must carry `<tls-auth>` and no `<tls-crypt-v2>`. A download that fails, or a file with `<tls-crypt-v2>`, means the panel still has the v0.5.0 template.
 
   Restore the archive of part A only if the data itself is damaged, and then **only the damaged sources, never the whole archive**. Extracting everything puts the pre-upgrade copy of every tree back over the ones that were not damaged: for example `pki/index.txt` of an undamaged PKI goes back to the old version while the certificates issued since stay on disk, and the PKI contradicts itself. Stop the stack with `"${DC[@]}" stop`. Move each damaged source aside (`sudo mv SOURCE SOURCE.damaged`). Then extract only those members, named after `-C /` by their relative paths, which are the lines of `$CTX/backup-sources.rel` without the leading `/`:
 
@@ -312,6 +325,16 @@ Wait for the first check up to about 3 minutes, the time `scripts/upgrade.sh` gi
   ```
 
   A command with no path after `-C /` extracts every source: do not run it. `sudo tar -tzf "$ARCHIVE" | grep -F home/you/openvpn/state_master` shows that a path is a member of the archive (use your own path). **Before you restore the PKI, look whether the archive holds the server key:** `grep -F pki/tls-crypt-v2-server.key "$CTX/archive.list"` prints the key and its `.sha256` if it does. If the key was made during this upgrade (a master that came from v0.4.4 or older), the archive was taken before the key existed and does not have it: if you restore the PKI from it, the next upgrade makes a new key, and every config handed out since this upgrade is refused, a second re-issue. Only if the key existed before the upgrade (a master already on v0.5.0 or newer) does the archive hold it, and restoring it does not force another re-issue.
+
+  **Then start the stack again.** After the extraction, start the containers you stopped, and run part E, checks 1 to 4 (checks 1 to 3 on v0.4.4):
+
+  ```bash
+  "${DC[@]}" start
+  ```
+
+  This starts the same containers, on the version they had when you stopped them. To go back to the old version as well, do the rollback above first: that is the order that ran. One sync of a slave can fail right after the start, and the next one succeeds.
+
+  **Keep the `.damaged` directories until the stack runs and part E passes, then remove them by hand.** They are what the [Rollback](#rollback) section and the v0.6.0 section call `*.failed-upgrade`: only the name differs. The set-aside audit directory has the login history written after the backup; keep it if you want that history.
 
 ## v0.5.x → v0.6.0: the offline root
 
@@ -757,15 +780,21 @@ The first import after this can log a timeout error (`the VPN server did not ans
 
 3. **A master started from `docker-compose.yaml` alone:** the same two commands without `--compose-file`.
 
-Everything else is as in the [v0.7.4 section](#v073--v074-the-script-upgrades-a-sync-proxy-master): what to prepare, what to expect, the refusals, the stacks that are still upgraded by hand, and the rollback (go back to `v0.7.4` there). **Then every slave,** after the master, both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file).
+**The real run asks before it starts:** `Back up and upgrade now? [y/N]`. Answer `y`. The question needs a terminal. Without one (a cron job, a pipe) the script stops before the backup, with nothing changed: `ERROR: stdin is not a terminal; pass --yes to run without the confirmation prompt`. The option `--yes` leaves the question out. (The prompt and this stop ran on v0.7.5; that proof did not use `--yes`.)
+
+Everything else is as in the [v0.7.4 section](#v073--v074-the-script-upgrades-a-sync-proxy-master): what to prepare, what to expect, the refusals, the stacks that are still upgraded by hand, and the rollback (go back to `v0.7.4` there). If the data itself is damaged, use [Rollback](#rollback) instead: it also restores the backup. **Then every slave,** after the master, both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file).
 
 **From v0.7.3** go straight to v0.7.5: follow the v0.7.4 section and write `v0.7.5` where its commands say `v0.7.4`.
 
 **What ran, and what did not.** QA ran the changed script on real Docker 29.10.2, on x86_64 (card `t_9d9c41a5`).
 
 - **Ran:** the refusals on plugin v2.20.3, on v2.21.0 and on a host with V1 only, with nothing changed; the dry run on v2.22.0, v2.24.7 and v2.40.3; one full upgrade of a v0.7.3 proxy master on v2.22.0, before the version string became `0.7.5`.
-- **Reasoned, not run:** the step from v0.7.4 to v0.7.5 itself.
-- **Not run:** `linux/arm64`; another Docker engine; `sudo` from a user who is not root; a slave beside the changed script.
+- **Ran later, on the released v0.7.5** (card `t_b54a18eb`, the same Docker, Compose v5.4.0), typed by a user who is not root, with `sudo`:
+  - the step from v0.7.4 to v0.7.5, on a proxy master with a slave syncing and on a master of one compose file;
+  - the rollback to v0.7.4 with the data kept, on the proxy master;
+  - the restore from the archive with the rollback to v0.7.4, on both masters, and on the proxy master the upgrade once more after it.
+- **By hand, as root** (the same card): the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master) to v0.7.5, with the digest file, the rollback and the restore of its part F.
+- **Not run:** `linux/arm64`; another Docker engine; a connected VPN client; the upgrade of a slave to v0.7.5; a `sudo` that asks for a password.
 
 ## v0.7.3 → v0.7.4: the script upgrades a sync-proxy master
 
@@ -844,7 +873,7 @@ The script of v0.7.4 does not: its last line, `Backup kept at: ...`, names the a
 **Rollback.** After a failure the script prints these steps with your names filled in (add `--previous-ref v0.7.3` to its command, and the version is filled in too). By hand:
 
 ```bash
-DC=(docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
+DC=(sudo docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
 "${DC[@]}" stop
 git checkout v0.7.3
 "${DC[@]}" build
@@ -852,7 +881,7 @@ git checkout v0.7.3
 curl -fsS http://127.0.0.1:8080/ping
 ```
 
-**Repeat the last command for up to a minute.** Right after the start it can fail (`Recv failure: Connection reset by peer`); in the lab the panel answered 12 seconds later. Keep the data as it is, and do not restore the backup unless the data itself is damaged. (v0.7.3 does not build the proxy, so there `build` makes two images and Compose uses the nginx image of v0.7.3.)
+**Repeat the last command for up to a minute.** Right after the start it can fail (`Recv failure: Connection reset by peer`); in the lab the panel answered 12 seconds later. Keep the data as it is, and do not restore the backup unless the data itself is damaged. If it is, use the block for a proxy master under [Rollback](#rollback) instead of this one. (v0.7.3 does not build the proxy, so there `build` makes two images and Compose uses the nginx image of v0.7.3.)
 
 **Then every slave,** after the master (by script or by hand), both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file). The script does not upgrade a slave.
 
@@ -886,7 +915,8 @@ More paths ran later, on v0.7.4 and real Docker, on x86_64 (cards `t_407eee7f`, 
 - **By hand:** parts A to E of the by-hand procedure, for a stack with a compose file outside the project directory, then its slave.
 - **A slave on a second host** (two Docker daemons on one physical host): it synced through the new proxy.
 - **Older Compose:** the final step failed on plugin v2.20.3 and v2.21.0 and passed on v2.22.0, v2.23.3, v2.24.7 and v2.40.3. With `docker-compose` V1, as it comes, the build failed.
-- **Not run:** `sudo` itself (the labs ran as root); a connected VPN client; the restore from the archive; the rollback of the by-hand procedure; the other cases under "Still by hand"; an interruption at another step of the installer; `linux/arm64`.
+- **On v0.7.5** (card `t_b54a18eb`): `sudo` from a user who is not root, the restore from the archive, and the rollback of the by-hand procedure. See the [v0.7.5 section](#v074--v075-the-script-needs-compose-v2220).
+- **Not run:** a connected VPN client; the other cases under "Still by hand"; an interruption at another step of the installer; `linux/arm64`.
 
 ## v0.4.3 → v0.4.4: the connection hooks' event file is proven
 
@@ -1321,7 +1351,7 @@ Options:
 --previous-ref REF      tag or commit you are leaving; fills in the rollback steps
 --backup-only           preflight and backup, then stop (nothing is built or started)
 --dry-run               print the plan and every command, change nothing
---yes                   no confirmation prompt
+--yes                   no confirmation prompt; without it the real run asks ("Back up and upgrade now? [y/N]") and needs a terminal
 ```
 
 **Ordered start.** The script runs `up -d --no-deps openvpn`, waits until the management interface answers inside the container (`nc` to `127.0.0.1:8989`, up to `--mgmt-timeout` seconds), and only then runs `up -d --no-deps ovpn-admin`. When the compose files define the sync proxy, that last command is `up -d --no-deps --force-recreate ovpn-admin sync-proxy`: both live in the network namespace of `openvpn` and must join the new one. (The probe holds the connection open for a second: BusyBox `nc` exits on end of input and would otherwise drop the reply.) ovpn-admin connects to that management interface, and on a first start OpenVPN can take ~20s to generate DH parameters before it listens; a single `up -d` starts both at once and the admin retries against a port that is not open yet. If the interface does not answer in time, the script does not start or recreate ovpn-admin or the sync proxy, prints the last 40 openvpn log lines and the rollback steps, and exits non-zero.
@@ -1731,14 +1761,45 @@ Never use `down -v` and never delete `easyrsa_master/` (it holds your CA) or `au
 
 ## Rollback
 
-`scripts/upgrade.sh` never rolls back by itself. On a failure after the backup it prints these steps with your paths filled in (the `audit_master` line appears when the compose file mounts it). For a master that runs the sync proxy, use the rollback of [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master): it recreates all three services in one command.
+`scripts/upgrade.sh` never rolls back by itself. On a failure after the backup it prints the steps for your stack, with your paths filled in.
+
+**The two blocks below also restore the data from the backup. After an upgrade to v0.5.0 or newer, do that only if the data itself is damaged.** If the data is good, keep it, and use the rollback in the section of the version you upgraded to. For v0.7.4 and v0.7.5 on a master that runs the sync proxy, that is the rollback of [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master). For those versions on a master of one compose file, it is the first block below without its `mv` and `tar` lines. If you came from v0.4.4 or older, read step 13 of [v0.4.4 → v0.5.0](#v044--v050) first: that archive does not hold the server key.
+
+Before you start:
+
+* **Work in the project directory, in one shell,** with your variables in `.env`: `sudo` drops exported variables.
+* **The archive is `backups/pre-<target version>-<timestamp>.tar.gz`.** The target version is the one you upgraded to, as given with `--target-version`: a run to v0.7.5 makes `backups/pre-v0.7.5-<timestamp>.tar.gz`. The last line of the upgrade prints the exact name (`Upgrade to v0.7.5 finished. Backup kept at: ...`), and after a failure the rollback text does (`The backup is: ...`). `backups/` belongs to root: if you no longer have that line, use `sudo ls backups`.
+* **`<previous tag or commit>`** is the version you noted before the upgrade.
+* The `mv` line needs no `sudo` when you own the project directory. If you do not, put `sudo` in front of each `mv`. Leave out the `audit_master` move if your compose file does not mount it.
+
+**A master started from `docker-compose.yaml` alone:**
 
 ```bash
-docker compose -p openvpn-master stop
+sudo docker compose -p openvpn-master stop
 mv easyrsa_master easyrsa_master.failed-upgrade && mv ccd_master ccd_master.failed-upgrade && mv audit_master audit_master.failed-upgrade
-tar -xzf backups/pre-v0.1.3-<timestamp>.tar.gz -C .
+sudo tar -xzf backups/pre-<target version>-<timestamp>.tar.gz -C .
 git checkout <previous tag or commit>
-docker compose -p openvpn-master up -d --build   # registry images: pull, then up -d
-curl -fsS http://127.0.0.1:8080/ping             # it can fail right after the start: repeat it for up to a minute
+sudo docker compose -p openvpn-master up -d --build   # registry images: pull, then up -d
+curl -fsS http://127.0.0.1:8080/ping                  # it can fail right after the start: repeat it for up to a minute
 ```
-Keep the `*.failed-upgrade` directories until the old version runs, then remove them by hand. `audit_master.failed-upgrade` has the login history written after the backup; keep it if you want that history.
+
+**A master that runs the sync proxy** (name every file the stack was started with, in that order):
+
+```bash
+DC=(sudo docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
+"${DC[@]}" stop
+mv easyrsa_master easyrsa_master.failed-upgrade && mv ccd_master ccd_master.failed-upgrade && mv audit_master audit_master.failed-upgrade
+sudo tar -xzf backups/pre-<target version>-<timestamp>.tar.gz -C .
+git checkout <previous tag or commit>
+"${DC[@]}" build
+"${DC[@]}" up -d --no-build --force-recreate openvpn ovpn-admin sync-proxy
+curl -fsS http://127.0.0.1:8080/ping                  # it can fail right after the start: repeat it for up to a minute
+```
+
+The last `up` names all three services, because the panel and the proxy live in the network namespace of `openvpn`.
+
+**What a restore undoes:** every change to users, certificates and ccd files since the backup. A user made since then is gone, and a user revoked since then is valid again. The archive does not hold `state_master/`, so that directory stays as it is.
+
+Keep the `*.failed-upgrade` directories until the old version runs and `/ping` answers, then remove them by hand. `audit_master.failed-upgrade` has the login history written after the backup; keep it if you want that history. (Part F of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master) names such directories `*.damaged`. The same rule holds.)
+
+**What ran** (card `t_b54a18eb`): each block once, from v0.7.5 back to v0.7.4, typed by a user who is not root. The restored files were the files of the archive, with their modes and owners, `/ping` answered 12 seconds after the first try, and on the proxy master the slave's next sync got `200`. **Not run:** the first block between two versions whose `openvpn` image differs.
