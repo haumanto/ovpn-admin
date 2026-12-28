@@ -932,6 +932,10 @@ QA ran this release at commit `c1a51f1` on real Docker 29.10.2 with Compose v5.4
 - **Real VPN clients** logged in before and after rotations, on both roles. On the master, one stayed connected across a rotation, and each of its events was kept once.
 - **Not run, of the steps above:** part A of the by-hand procedure for step 1 (QA made a plain `tar`); the host jail commands of step 6; the script as a user who is not root, with its question answered in a terminal; the upgrade of a slave from v0.7.5 with the documented commands; the upgrade of a master with the sync proxy; the by-hand procedure to v0.8.0, and a restore from its archive; a `docker-compose.override.yaml` with the script; an upgrade straight from v0.7.3 or v0.7.4.
 - **Not run, of the hosts:** `linux/arm64`; an old kernel, an old Docker or an old seccomp profile (`status=unsupported` ran only with a made-up profile that refuses the rename); a real full disk or quota; a power loss; a host outside the lab, or another disk file system such as XFS, btrfs or NFS; the host fail2ban jail across a rename, which stays unsupported.
+- **Not run, of the rest:**
+  - client re-hash with real clients, Telegram messages, and the ban engine, across a rotation;
+  - images from the registry: the tests used images built from the source, and no signature and no SBOM was made or checked;
+  - CI does not run the tests of `openvpn-user`, where the rotation lives. They were run by hand.
 
 ## v0.7.4 → v0.7.5: the script needs Compose v2.22.0
 
