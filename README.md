@@ -2,7 +2,7 @@
 
 A web panel and API to manage OpenVPN users and certificates, shipped with an OpenVPN container that bans abusive sources. Go backend, Vue frontend, Docker Compose deployment.
 
-**Status:** v0.7.5 (current release, [release notes](RELEASE-v0.7.5.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
+**Status:** v0.8.0 (current release, [release notes](RELEASE-v0.8.0.md)). Maintained fork of [palark/ovpn-admin](https://github.com/palark/ovpn-admin); original authors are credited under [Authors](#authors). Linux only, `linux/amd64` and `linux/arm64`.
 
 ## What it does
 
@@ -54,7 +54,7 @@ Open `http://127.0.0.1:8080` and log in. The panel shows an empty list (`No user
 
 - **Set the public address first.** `OVPN_SERVER` of the `ovpn-admin` service in [docker-compose.yaml](docker-compose.yaml) is `127.0.0.1:7777:tcp`. Change it to `your.host:7777:tcp` before you download configs, or clients dial themselves.
 - **Ports.** The VPN is published on host port 7777. The panel is published on `127.0.0.1:8080` only. Reach it through a TLS reverse proxy (see [Security](#security)).
-- **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file.
+- **Data** lives in `easyrsa_master/`, `ccd_master/`, `audit_master/` and `state_master/` next to the compose file. The connection log in `audit_master/` is rotated by default, and old history is deleted ([Connection log](#connection-log)).
 - **Check the install:** `docker compose -p openvpn-master exec ovpn-admin /app/ovpn-admin --selftest`. On compose the result is PASS with WARN lines: 4 on a stock master with password authentication on, 5 until the first client has connected. Each has a known cause, listed under [Expected WARN](#health-and-observability). Do not add `CAP_NET_ADMIN` to the web-facing container to clear `admin_fence` and `ban_jail`.
 
 ## Other setups
@@ -168,7 +168,7 @@ Other checks WARN only in one configuration each. `credentials`: `--insecure-no-
 
 **Password re-hash (`hash_cost`).** A password hash below bcrypt cost 12 is raised at that user's next successful VPN login with a password. **WARN** means old hashes exist and the re-hash can still happen: nothing to do. **FAIL** means it cannot happen (the login hook cannot write, the write test is silent, a re-hash failed) or a login proved it did not. The panel sends a Telegram reminder every `OVPN_SELFTEST_HASH_REMINDER_DAYS` days (default 7). The same verdict is at `GET /api/hash-cost`. Details: [RELEASE-v0.4.2.md](RELEASE-v0.4.2.md).
 
-**Connection events (`audit_append`).** The connection hooks write one line per login, connect and disconnect into the event file (`/etc/openvpn/audit/audit.tsv` in the `openvpn` container). When they cannot append to it, VPN logins keep working and the events are lost for good. Once a minute the `openvpn` container asks, as the hook user, the question the hook asks: can I open the file for appending? It writes no byte into the file. Beside it, it writes and removes 4096 bytes, to learn whether there is room. Root writes the two answers as `audit-probe.json` in the state directory. **PASS** means that the file opened for appending as the hook user and that 4096 bytes fitted beside it, in a record at most 4 minutes old. It does not mean that an event was written. **FAIL** names the file, the reason and the fix, or says "cannot prove" when there is no fresh record (the `openvpn` container is older than the panel, paused or dead, or its disk is full). There is no WARN. Both images must come from the same release. The same verdict is at `GET /api/audit-append` (admin only, read-only, no self-test, no audit record, no log line per request): `{"state": "ok|failing|unproven|blind", ...}`. The users view shows one banner while the state is not `ok`. With Telegram on, the panel also sends a message when the fault has lasted 2 minutes and one when it ends. Telegram is off by default; then the signals are the check, the banner and one error line in the panel log. To run the write test by hand, as the loop runs it:
+**Connection events (`audit_append`).** The connection hooks write one line per login, connect and disconnect into the event file (`/etc/openvpn/audit/audit.tsv` in the `openvpn` container). When they cannot append to it, VPN logins keep working and the events are lost for good. Once a minute the `openvpn` container asks, as the hook user, the question the hook asks: can I open the file for appending? It writes no byte into the file. Beside it, it writes and removes 4096 bytes, to learn whether there is room. Root writes the two answers as `audit-probe.json` in the state directory. **PASS** means that the file opened for appending as the hook user and that 4096 bytes fitted beside it, in a record at most 4 minutes old. It does not mean that an event was written, and it proves nothing about the rotation of the file, about how much history is kept, or about whether an event is safe on disk ([Connection log](#connection-log)). **FAIL** names the file, the reason and the fix, or says "cannot prove" when there is no fresh record (the `openvpn` container is older than the panel, paused or dead, or its disk is full). There is no WARN. Both images must come from the same release. The same verdict is at `GET /api/audit-append` (admin only, read-only, no self-test, no audit record, no log line per request): `{"state": "ok|failing|unproven|blind", ...}`. The users view shows one banner while the state is not `ok`. With Telegram on, the panel also sends a message when the fault has lasted 2 minutes and one when it ends. Telegram is off by default; then the signals are the check, the banner and one error line in the panel log. To run the write test by hand, as the loop runs it:
 
 ```bash
 docker compose -p openvpn-master exec openvpn openvpn-user audit-probe --audit-log=/etc/openvpn/audit/audit.tsv --as-user=nobody --as-group=nogroup
@@ -234,7 +234,7 @@ To set any other one, add it to that block, unless you run the binary directly. 
 | `--ccd`, `--ccd.path` | `OVPN_CCD`, `OVPN_CCD_PATH` | `false`, `./ccd` | Per-user static addresses and routes. |
 | `--auth.password`, `--auth.db` | `OVPN_AUTH`, `OVPN_AUTH_DB_PATH` | `false`, `./easyrsa/pki/users.db` | Second secret per user. |
 | `--role`, `--master.host`, `--master.sync-token` | `OVPN_ROLE`, `OVPN_MASTER_HOST`, `OVPN_MASTER_TOKEN` | `master`, `http://127.0.0.1`, empty | Master/slave sync. A slave needs `OVPN_MASTER_HOST`: its compose file refuses to start without it. |
-| `--state.dir`, `--audit.path` | `OVPN_STATE_DIR`, `OVPN_AUDIT_PATH` | empty, `/var/log/openvpn-audit/audit.tsv` | State files and the connection log. |
+| `--state.dir`, `--audit.path` | `OVPN_STATE_DIR`, `OVPN_AUDIT_PATH` | empty, `/var/log/openvpn-audit/audit.tsv` | State files and the connection log. Compose sets the log to `/mnt/audit/audit.tsv`: only with that path does the panel also read the newest archive. |
 | `--cert.days` | `OVPN_CERT_DAYS` | `825` | Validity of certificates the panel issues (1 to 3650). |
 | `--listen.host`, `--listen.port` | `OVPN_LISTEN_HOST`, `OVPN_LISTEN_PORT` | all interfaces, `8080` | Panel listener. |
 
@@ -244,6 +244,7 @@ The `openvpn` container reads its own variables, set in [docker-compose.yaml](do
 - **IPv6 pool:** `OVPN_SERVER_NET6`.
 - **Protocol and password auth:** `OVPN_PROTO`, and `OVPN_PASSWD_AUTH` (`true` makes OpenVPN check each user's password).
 - **Ban engine:** `OVPN_BAN_ENABLED`, `OVPN_BAN_MAXRETRY` (3), `OVPN_BAN_FINDTIME` (600 s), `OVPN_BAN_ESCALATION` (`10m,1h,24h,0`; `0` is permanent) and `OVPN_BAN_IGNOREIP` (replaces the default list `127.0.0.0/8 ::1 172.20.0.0/24`; keep `172.20.0.0/24`).
+- **Rotation of the connection log:** `OVPN_AUDIT_MAX_BYTES` (`10485760`, 10 MiB; `0` switches it off, else 4096 to 1099511627776) and `OVPN_AUDIT_KEEP` (`5`, 1 to 99, checked also when it is off). Both compose files pass them to the `openvpn` service. A host with an old kernel or an old libseccomp (next two points) may refuse the rename that this needs: the log then says `audit rotation: status=unsupported` and the file grows as before. Which hosts do was not tested. See [Connection log](#connection-log).
 - **Old kernel netfilter** (no nf_tables, for example CentOS 7 with kernel 3.10): set `OVPN_IPTABLES_BIN=iptables-legacy` and `OVPN_IP6TABLES_BIN=ip6tables-legacy` together (defaults `iptables`, `ip6tables`). The **kernel** decides this, not the Docker version.
 - **Old libseccomp** (CentOS 7 has 2.3.1), even with a current Docker (reported with Docker 26.1.4): build the `openvpn` image on Alpine 3.23, not the default 3.24. The **libseccomp** decides this, not the Docker version. The musl 1.2.6 of Alpine 3.24 calls `pwritev2`, which such a host refuses with `EPERM`; SQLite writes in that image then fail with `disk I/O error`.
   - Build once, then start without `--build`: `docker compose -p openvpn-master build --build-arg ALPINE_VERSION=3.23 openvpn`, then `docker compose -p openvpn-master up -d`. Check the base: `docker compose -p openvpn-master exec openvpn cat /etc/alpine-release` prints `3.23.x`.
@@ -251,24 +252,48 @@ The `openvpn` container reads its own variables, set in [docker-compose.yaml](do
 
 Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
 
+### Connection log
+
+The connection hooks write one line per login, connect and disconnect into `audit.tsv` (`audit_master/` on a master, `audit_slave/` on a slave). From v0.8.0 the `openvpn` container rotates this file, on both roles:
+
+- **When:** once at the start, then every `OVPN_LOG_ROTATE_INTERVAL` seconds (60). A file larger than `OVPN_AUDIT_MAX_BYTES` is renamed to `ovpn-admin-audit.v1.<YYYYMMDD>T<hhmmss>Z` (UTC) in the same directory, and a new `audit.tsv` is made.
+- **What is kept:** the `OVPN_AUDIT_KEEP` newest archives. **Older history is deleted for good.** With the defaults that is about 60 MiB on disk. This is a nominal size, not a hard limit.
+- **What the panel shows:** the live file and the newest archive, at most 2 MiB together, the live file first. Older archives stay on disk, but the panel does not show them.
+- **Reserved names:** names of that form in the audit directory belong to the product. When you move a file away, move it out of that directory.
+- **When a round fails,** the VPN and the start go on. The log of the `openvpn` container has a line `audit rotation: status=<word> errno=<word>`, once when the failure begins or changes and then about every hour. Nothing else reports it: `audit_append` PASS does not cover the rotation.
+
+What each word means, and what to do: [the hardening guide, step 5](docs/hardening/README.md#5-keep-the-logs-from-growing).
+
 ## Upgrading
+
+**To v0.8.0: read this before the first start, on the master and on every slave.** The upgrade script starts the new container by itself. The commands for each point are in [UPGRADING.md](UPGRADING.md#v075--v080-the-connection-log-is-rotated-by-default).
+
+1. **The connection log is rotated by default.** History older than the 5 newest archives is deleted for good.
+2. **Names of the form `ovpn-admin-audit.v1.<stamp>Z` in the audit directory are reserved.** List them and move them out first, on each role, also when you switch the rotation off. Follow no link and overwrite nothing.
+3. **Remove the host rule `/etc/logrotate.d/ovpn-admin-audit` first,** if you installed it. Never run both rotations.
+4. **The optional host fail2ban jail on `audit.tsv` is not supported while the rotation is on.** Switch off one of the two. Do not widen the jail to a wildcard. The ban engine in the container goes on banning; right after a rotation a ban message can lack the user name.
+5. **The off switch, `OVPN_AUDIT_MAX_BYTES=0`, must reach the `openvpn` service.** An old compose file does not pass it on, and then the rotation is on. Check the value that the service will get before any start, and stop if it is missing or not `0`. After the start, `docker compose -p openvpn-master exec openvpn printenv OVPN_AUDIT_MAX_BYTES` must print `0` and the log must have the line `audit rotation: off`. Never print the whole environment: it holds passwords.
+6. **With a custom `--audit.path` the panel shows no history across a rotation.** It reads the live file only.
+7. **A host whose kernel, file system or seccomp profile refuses the rename that never overwrites gets no rotation** (`status=unsupported` in the log). The file then grows as before.
+
+For every upgrade:
 
 - Follow the section for your version in [UPGRADING.md](UPGRADING.md). `scripts/upgrade.sh` backs up the PKI, ccd and audit directories its compose files mount (`easyrsa_master/`, `ccd_master/` and `audit_master/` in the shipped file), but **not `state_master/`**. Copy that directory yourself: it holds the TOTP secret (`admin-totp.json`), the permanent ban history, the admin audit trail and its sentinel, and the login-lock and alert state.
 - **A master that runs the sync proxy, or any stack started from several compose files inside the project directory:** from v0.7.4 `scripts/upgrade.sh` upgrades it. Name every file, in the order the stack was started with, one `--compose-file` each:
 
   ```bash
-  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5 --dry-run
-  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.7.5
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.8.0 --dry-run
+  sudo scripts/upgrade.sh --project-dir DIR --compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml --target-version v0.8.0
   ```
 
   - The script compares your list with the stack and refuses, with nothing changed, when they differ.
   - Put `OVPN_SYNC_PROXY_CONF`, `OVPN_SYNC_TLS_DIR` and your other variables in `DIR/.env` or on the command line: `sudo` drops exported variables.
   - The proxy's nginx file and its TLS directory are not in the backup. Copy them yourself.
-  - The script of v0.7.3 and older refuses such a stack, and a few stacks are still upgraded by hand: [the list](UPGRADING.md#v073--v074-the-script-upgrades-a-sync-proxy-master), [the by-hand procedure](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master). Parts A to E of the by-hand procedure ran once on real Docker, from v0.7.3 to v0.7.4; its rollback (part F) has not been run.
-- Back up before you start. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
+  - The script of v0.7.3 and older refuses such a stack, and a few stacks are still upgraded by hand: [the list](UPGRADING.md#v073--v074-the-script-upgrades-a-sync-proxy-master), [the by-hand procedure](UPGRADING.md#by-hand-upgrade-of-a-multi-file-master). The by-hand procedure ran on real Docker, its rollback (part F) included, up to v0.7.5; not to v0.8.0.
+- Back up before you start, and check the backup. The one that the script takes is made while the stack runs, and it does not cover a slave. Both images can change, and restarting the `openvpn` container ends live VPN sessions.
 - A slave's two images, `openvpn` and `ovpn-admin`, must come from the same release: the `openvpn` container waits for the panel's `api/sync/last/applied`, which an older panel image does not have (it answers 404 and the wait never ends; the container log says so). `docker compose -f docker-compose-slave.yaml up -d --build` builds both from the checkout and keeps them in step. Do not pin one image or reuse an old image of the other.
 - On a host with an old libseccomp, `scripts/upgrade.sh` rebuilds the `openvpn` image on Alpine 3.24 unless you set `ALPINE_VERSION=3.23` for it (see [Configuration](#configuration)).
-- Latest release: [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md).
+- Latest release: [RELEASE-v0.8.0.md](RELEASE-v0.8.0.md).
 
 ## Known limits
 
@@ -282,7 +307,8 @@ Ban details: [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md).
   - **What to do:** after you recreate `openvpn`, recreate `ovpn-admin` **and** `sync-proxy` as well, with all your `-f` files in their original order, or recreate the whole stack. A panel from the old namespace does not notice.
   - **The upgrade script:** from v0.7.4 `scripts/upgrade.sh` recreates `ovpn-admin` and `sync-proxy` together after `openvpn`, when it is given both compose files ([Upgrading](#upgrading)).
 - **No 32-bit builds.** Images and release binaries are `amd64` and `arm64` only.
-- **Retention of `audit.tsv` is manual.** Nothing rotates the connection log; rotate it yourself ([docs/hardening/README.md](docs/hardening/README.md)). `openvpn.log` and `fail2ban.log` are rotated in the container.
+- **The login history is bounded, and old history is deleted.** The container keeps `audit.tsv` and its 5 newest archives (defaults). The panel shows the live file and the newest archive only, at most 2 MiB together, so a user whose last login is older shows no last login. There is no screen for the other archives, no deletion by age and no compression ([Connection log](#connection-log)). `openvpn.log` and `fail2ban.log` are rotated in the container too, by their own settings.
+- **The host fail2ban jail on `audit.tsv` is not supported while that rotation is on** ([docs/hardening/README.md](docs/hardening/README.md#3-install-the-fail2ban-filters-and-jails)).
 - **A user without an access list is unrestricted** inside the tunnel ([RELEASE-v0.2.0.md](RELEASE-v0.2.0.md)).
 - **TOTP covers the panel login only.** A VPN user's own one-time code in `openvpn-user` is not supported.
 

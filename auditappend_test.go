@@ -245,7 +245,7 @@ func auditRowCases() []auditRowCase {
 		{"eacces", "permission denied", "restart the openvpn container, which sets owner and mode of the file and its directory"},
 		{"eperm", "not permitted, as with an immutable flag", "on the host, remove the immutable flag from the file or its directory (chattr -i)"},
 		{"erofs", "read-only file system", "mount the audit directory writable in the openvpn container"},
-		{"eisdir", "it is a directory", "move the directory away on the host; the hooks make the file at the next event"},
+		{"eisdir", "it is a directory", "move the directory out of the audit directory, which has reserved names; the next event makes the file"},
 		{"enotdir", "a path part is not a directory", "on the host, make the audit directory's path a directory again; a restart before that fails"},
 		{"enospc", "it is absent and cannot be made: no space or no free inode", "free space in the host directory mounted as the audit directory"},
 		{"edquot", "it is absent and cannot be made: disk quota exceeded", "raise the quota or free space in the host's audit directory"},
@@ -255,9 +255,9 @@ func auditRowCases() []auditRowCase {
 		out = append(out, auditRowCase{r[0], "ok", func(f, a string) string { return wantStrong(f, a, r[1], r[2]) }})
 	}
 	weak := [][3]string{
-		{"eloop", "it is a symbolic link", "move it away on the host; the hooks make the file at the next event; a restart before that fails"},
-		{"notreg", "it is not a regular file", "move it away on the host; the hooks make the file at the next event"},
-		{"enxio", "it is a FIFO with no reader, or a socket", "move it away on the host; the hooks make the file at the next event"},
+		{"eloop", "it is a symbolic link", "move it out of the audit directory: it has reserved names; a restart fails until then; a new file is made"},
+		{"notreg", "it is not a regular file", "move it out of the audit directory: it has reserved names; the next event makes a file"},
+		{"enxio", "it is a FIFO with no reader, or a socket", "move it out of the audit directory: it has reserved names; the next event makes a file"},
 		{"enoent", "its directory does not exist", "restart the openvpn container, which makes the directory"},
 		{"other", "an error the write test has no word for", "run the write test by hand as the README says ('audit-probe'); it prints the error"},
 	}
@@ -608,7 +608,7 @@ func TestAuditT16_EveryStateWithItsExactFields(t *testing.T) {
 		{"failing", auditJSON(now, 42*time.Second, "eperm", "ok"), map[string]any{"state": "failing", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "eperm", "space": "ok",
 			"reason": "not permitted, as with an immutable flag", "fix": "on the host, remove the immutable flag from the file or its directory (chattr -i)"}},
 		{"unproven, a word of the weak class", auditJSON(now, 42*time.Second, "enxio", "ok"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "enxio", "space": "ok",
-			"reason": "it is a FIFO with no reader, or a socket", "fix": "move it away on the host; the hooks make the file at the next event"}},
+			"reason": "it is a FIFO with no reader, or a socket", "fix": "move it out of the audit directory: it has reserved names; the next event makes a file"}},
 		{"unproven, space gone", auditJSON(now, 42*time.Second, "ok", "enospc"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "ok", "space": "enospc",
 			"reason": "writing beside the event file failed: no space left on device, or no free inode", "fix": "free space in the host directory mounted as the audit directory"}},
 		{"unproven, the directory", auditJSON(now, 42*time.Second, "ok", "erofs"), map[string]any{"state": "unproven", "tested": tested, "ageSeconds": 42.0, "age": "under a minute", "append": "ok", "space": "erofs",

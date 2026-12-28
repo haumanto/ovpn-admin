@@ -7,6 +7,12 @@
 ignoreip = 127.0.0.1/8 ::1
 
 # --- OpenVPN: wrong passwords, from the audit log written by the OpenVPN hooks -------------------
+# WARNING: not supported while the openvpn container rotates audit.tsv, and from v0.8.0 it does by default. The rotation renames
+# the file and makes a new one, and nobody has shown that this jail goes on counting across that. Choose one:
+#   - keep the rotation: set enabled = false here. The ban engine in the openvpn container still bans; it reads openvpn.log.
+#   - keep this jail: set OVPN_AUDIT_MAX_BYTES=0 and check BEFORE any start that the openvpn service gets it (UPGRADING.md,
+#     v0.7.5 to v0.8.0, step 7). An old compose file does not pass it on.
+# Do not change logpath to a wildcard over the archives (ovpn-admin-audit.v1.*).
 [ovpn-admin-audit]
 enabled   = true
 filter    = ovpn-admin-audit

@@ -9,7 +9,8 @@ Pick your section:
 * [v0.5.x → v0.6.0: the offline root](#v05x--v060-the-offline-root) (it follows the v0.5.0 section)
   * [by hand, for a master that runs the sync proxy](#a-master-that-runs-the-sync-proxy) (script older than v0.7.4, or a stack the script refuses)
 * [v0.6.x → v0.7.0: the start reads the transition from the CA file](#v06x--v070-the-start-reads-the-transition-from-the-ca-file) (it follows the v0.6.0 section)
-* [v0.7.4 → v0.7.5: the script needs Compose v2.22.0](#v074--v075-the-script-needs-compose-v2220) (it follows the v0.7.0 section)
+* [v0.7.5 → v0.8.0: the connection log is rotated by default](#v075--v080-the-connection-log-is-rotated-by-default) (it follows the v0.7.0 section; **seven warnings to read before the first start**)
+* [v0.7.4 → v0.7.5: the script needs Compose v2.22.0](#v074--v075-the-script-needs-compose-v2220) (it follows the v0.8.0 section)
 * [v0.7.3 → v0.7.4: the script upgrades a sync-proxy master](#v073--v074-the-script-upgrades-a-sync-proxy-master) (it follows the v0.7.5 section)
 * [v0.4.4 → v0.5.0](#v044--v050)
   * [by hand, for a master started from several compose files or running the sync proxy](#by-hand-upgrade-of-a-multi-file-master) (script older than v0.7.4, or a stack the script refuses)
@@ -160,7 +161,7 @@ Do part A **before step 3** (the checkout; for v0.7.4 it is step 1 of [its secti
 
    ```bash
    install -d -m 700 backups
-   TARGET=v0.7.5           # the version you upgrade to; scripts/upgrade.sh names its archives the same way
+   TARGET=v0.8.0           # the version you upgrade to; scripts/upgrade.sh names its archives the same way
    ARCHIVE="$PWD/backups/pre-$TARGET-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
    sed 's#^/##' "$CTX/backup-sources.txt" > "$CTX/backup-sources.rel"
    (umask 077; sudo tar -czpf "$ARCHIVE" -C / -T "$CTX/backup-sources.rel"); echo "tar exit status: $?"
@@ -189,6 +190,7 @@ What comes between part A and part B depends on the version you go to:
 - **To v0.5.0:** do steps 1 to 5 above, in that order: tell your users, note your version, update the checkout, and edit your own `openvpn.conf` and client template if you have them. Then upgrade every slave first (step 6, first bullet). Then come back here for part B.
 - **From v0.7.3 to v0.7.4:** only note your version and check out v0.7.4. **Steps 1, 4 and 5 above do not apply:** they belong to the new client configs of v0.5.0, and here no user needs a new file. Then go on with part B. **The master goes first, then every slave,** after part E. This is the order that ran.
 - **To v0.7.5, from v0.7.3 or v0.7.4:** the same as from v0.7.3 to v0.7.4, with v0.7.5 checked out. (Both ran on the master. The slave was not upgraded in those runs.)
+- **To v0.8.0, from v0.7.3 or newer:** the same, with v0.8.0 checked out. **Before part D, do steps 1 to 7 of [v0.7.5 → v0.8.0](#v075--v080-the-connection-log-is-rotated-by-default) on the master, and before a slave is recreated do them there.** Part D is the first start of v0.8.0, and it can delete old login history. (Not run.)
 
 #### B. Build both images, and compare the stack with what you captured
 
@@ -201,7 +203,7 @@ diff "$CTX/config.rendered.yaml" <("${DC[@]}" config) && echo "the stack is desc
 
 On a host with an old libseccomp, add `--build-arg ALPINE_VERSION=3.23` to the build, and never add `--build` to a later `up` (README, Configuration). The images must be built **before part C**: `setup/tls-crypt-v2-init.sh` is inside the built `openvpn` image, so the command in part C works only after this build.
 
-**Failure:** the build fails. Stop. **A difference in the `diff`** means the checkout or your environment changed the stack: the files, a mount or a setting. Read every difference; the `diff` prints the values that differ, secrets included, so do not paste it anywhere. For a stack on the shipped files expect none: between v0.4.4 and this release the two master compose files do not change (`git diff --stat eb86d0a b459ded -- 'docker-compose*.yaml'` names only `docker-compose-slave.yaml`, one comment; `eb86d0a` is the v0.4.4 commit). If the checkout crosses from v0.7.3 or older to v0.7.4 or newer, expect one, in `sync-proxy`: a `build:` section and `image: sync-proxy:local` in place of the nginx image. A difference you did not intend is a reason to stop and fix it here, not after the restart.
+**Failure:** the build fails. Stop. **A difference in the `diff`** means the checkout or your environment changed the stack: the files, a mount or a setting. Read every difference; the `diff` prints the values that differ, secrets included, so do not paste it anywhere. For a stack on the shipped files expect none: between v0.4.4 and this release the two master compose files do not change (`git diff --stat eb86d0a b459ded -- 'docker-compose*.yaml'` names only `docker-compose-slave.yaml`, one comment; `eb86d0a` is the v0.4.4 commit). If the checkout crosses from v0.7.3 or older to v0.7.4 or newer, expect one, in `sync-proxy`: a `build:` section and `image: sync-proxy:local` in place of the nginx image. If it crosses from v0.7.5 or older to v0.8.0, expect two new lines in `openvpn`: `OVPN_AUDIT_KEEP` and `OVPN_AUDIT_MAX_BYTES`. If they are missing, your compose files are the old ones, and a `0` in `.env` does not switch the rotation off. A difference you did not intend is a reason to stop and fix it here, not after the restart.
 
 #### C. Create the server key, or confirm the one you have, with the real mount
 
@@ -760,6 +762,168 @@ The first import after this can log a timeout error (`the VPN server did not ans
 
 **Rollback.** Check out the version you noted and build and recreate the same way. This release writes nothing that v0.6.1 cannot read (reasoned, not run as a rollback). A slave whose copy of `legacy-ca.crt` has ended waits again on v0.6.x: `docs/ROOT-CA.md`, section 5.3, has the step by hand. A transition that has closed stays closed.
 
+## v0.7.5 → v0.8.0: the connection log is rotated by default
+
+**Read the seven warnings and do steps 1 to 7 before the first start of v0.8.0, on the master and on every slave. The first start can already delete files, and nothing brings them back.** The upgrade script starts the new `openvpn` container by itself, so for a master "before the first start" means before the real run of the script.
+
+**What changes for you.** The connection log `audit.tsv` no longer grows without limit. When it is larger than 10 MiB, the `openvpn` container renames it to an archive beside it and starts a new file. It keeps the 5 newest archives and deletes the older ones. The panel shows the live file and the newest archive. There is no new screen, no data migration and no new file for any user. [RELEASE-v0.8.0.md](RELEASE-v0.8.0.md) has the changes and the limits.
+
+Two new variables of the `openvpn` service set this, in `docker-compose.yaml` and in `docker-compose-slave.yaml`:
+
+| Variable | Default | Valid values |
+|---|---|---|
+| `OVPN_AUDIT_MAX_BYTES` | `10485760` (10 MiB) | `0` (off), or a whole number from `4096` to `1099511627776` |
+| `OVPN_AUDIT_KEEP` | `5` | a whole number from `1` to `99`; checked also when the rotation is off |
+
+A bad value stops the container at the start, with an `ERROR` line that names the variable, before anything on disk is changed.
+
+### The seven warnings
+
+1. **The rotation is on by default, and it deletes history for good.** Only the 5 newest archives are kept. Whatever is older is deleted for good, and no backup of it is made for you. The deletion runs at every start and at every check, also when `audit.tsv` is small and also after you lowered `OVPN_AUDIT_KEEP`.
+2. **Names of the form `ovpn-admin-audit.v1.<stamp>Z` in the audit directory are reserved for the product,** for example `ovpn-admin-audit.v1.20261227T051500Z`. A file of yours with such a name is taken for an archive: it can be deleted, it can stop the rotation, or it can hide the real archives from the panel. List such names and move them out before the first start (steps 3 and 4), **on each role, also when you switch the rotation off**. Never follow a link and never overwrite a file while you do it. Do not make names that start with `ovpn-admin-audit.` there later.
+3. **Remove the host rule `/etc/logrotate.d/ovpn-admin-audit` first** (step 5). Earlier versions of the hardening guide told you to install it. Never run both: two rotations on one file are not supported.
+4. **The optional host fail2ban jail on `audit.tsv` (`ovpn-admin-audit`) is not supported while the rotation is on.** Nobody has shown that it goes on counting when the file is renamed and a new one appears. Switch the jail off, or switch the rotation off (step 6). Do not widen the jail to a wildcard over the archives. The ban engine inside the `openvpn` container is not affected: it reads `openvpn.log`. Right after a rotation, a ban message can lack the user name. The ban itself is made.
+5. **The off switch must reach the service.** `OVPN_AUDIT_MAX_BYTES=0` in `.env` does nothing with a compose file from before v0.8.0, because that file does not pass the variable on. The rotation is then on, whatever `.env` says. Check the value that the `openvpn` service will get **before any start** (step 7). If it is missing or is not `0`, stop: you have not switched it off.
+6. **A custom `--audit.path` shows no history across a rotation.** The panel looks for archives only at the path of the shipped compose files, `/mnt/audit/audit.tsv`. With any other path it reads the live file alone, so the history starts again at each rotation. No part of the path may be a symbolic link: the history is then empty, and the panel log says why.
+7. **On some hosts there is no rotation at all.** It needs a rename that never overwrites (`renameat2` with `RENAME_NOREPLACE`). Where the kernel, the file system or the seccomp profile refuses that call, the log says `status=unsupported`, `audit.tsv` grows as in v0.7.5, and the VPN runs. Which old hosts these are was not tested.
+
+### Before the first start, on each role
+
+Do this on the master and on each slave, each in its own project directory. Do not start v0.8.0 before the last step is good. The commands are for GNU tools, as on Debian, Ubuntu and CentOS.
+
+1. **Note your version and make a backup of your own.** `git describe --tags --always` prints the version. Do not rely on the backup of `scripts/upgrade.sh` for this step: it is taken while the stack runs, so it is not a quiet copy; it does not cover a slave; and it does not hold `state_master/`. Take one with part A of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master), which includes the state directory and compares the archive with the live files. For a quiet copy, stop the stack after its step 3 (`"${DC[@]}" stop`) and start it again after its step 5 (`"${DC[@]}" start`): the VPN is down in between. On a slave use its own project name and files. Keep the archive on another host: it holds the CA key.
+2. **Check out the release:** `git fetch --tags && git checkout v0.8.0`. **Use its compose files.** If you keep a compose file of your own, add these two lines to the `environment` block of its `openvpn` service:
+
+   ```yaml
+         OVPN_AUDIT_MAX_BYTES: "${OVPN_AUDIT_MAX_BYTES:-10485760}"
+         OVPN_AUDIT_KEEP: "${OVPN_AUDIT_KEEP:-5}"
+   ```
+
+3. **List the reserved names in the audit directory.** It is the host directory that is mounted at `/etc/openvpn/audit`: `audit_master` on a shipped master, `audit_slave` on a shipped slave.
+
+   ```bash
+   AUDIT="$PWD/audit_master"        # on a slave: "$PWD/audit_slave"; or the directory of your own mount
+   sudo test -d "$AUDIT" && ! sudo test -L "$AUDIT" && echo "real directory: $AUDIT" || echo "STOP: not a real directory"
+   sudo env LC_ALL=C find "$AUDIT" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/ovpn-admin-audit\.v1\.[0-9]{8}T[0-9]{6}Z' -printf '%y %u:%g %m %n %f\n'
+   ```
+
+   `STOP` means that the path is wrong or is a link: `find` would print nothing there, and that would prove nothing. After `real directory`, no more output means that there is no reserved name: go on with step 5. Each other line is one hit: type (`f` file, `d` directory, `l` link, `p` FIFO), owner, mode, number of links, name.
+4. **Move every hit to a new directory outside the audit directory,** in the same shell:
+
+   ```bash
+   Q="/root/ovpn-audit-quarantine-$(date -u +%Y%m%dT%H%M%SZ)"
+   sudo mkdir -m 700 "$Q" && sudo env LC_ALL=C find "$AUDIT" -mindepth 1 -maxdepth 1 -regextype posix-extended -regex '.*/ovpn-admin-audit\.v1\.[0-9]{8}T[0-9]{6}Z' -exec mv -n -t "$Q" -- {} +
+   sudo ls -lA "$Q"
+   ```
+
+   `mkdir` fails when the directory exists, and then nothing is moved. `mv -n` overwrites nothing, and a link is moved as a link. **Run the `find` of step 3 again: it must print nothing.** Do not move the files back later. Other names, such as `audit.tsv.1.gz`, are never touched by the product and can stay.
+5. **Remove the host rule for `audit.tsv`:**
+
+   ```bash
+   sudo rm -f /etc/logrotate.d/ovpn-admin-audit
+   sudo grep -rl 'audit\.tsv' /etc/logrotate.conf /etc/logrotate.d
+   ```
+
+   The second command must print nothing. A file that it names is a rule under another name: remove its `audit.tsv` part too. (To keep the host rule instead, switch the rotation off in step 7.)
+6. **If you installed the host jail `ovpn-admin-audit`:** set `enabled = false` in its section of `/etc/fail2ban/jail.d/ovpn-admin.local`, then run `sudo systemctl restart fail2ban` and `sudo fail2ban-client status`. The list must not name it. The jail `ovpn-admin-http-401` reads the nginx log and can stay. To keep the audit jail, switch the rotation off in step 7.
+7. **Look at the two values that the `openvpn` service will get.** Use the project name, the files and the order that your stack is started with, and `sudo` if you start it with `sudo`:
+
+   ```bash
+   DC=(sudo docker compose -p openvpn-master -f docker-compose.yaml)
+   # with the sync proxy: DC=(sudo docker compose -p openvpn-master -f docker-compose.yaml -f docker-compose.sync-proxy.yaml)
+   # on a slave:          DC=(sudo docker compose -p openvpn-slave -f docker-compose-slave.yaml)
+   "${DC[@]}" config openvpn | grep -E '^ *OVPN_AUDIT_(MAX_BYTES|KEEP):'
+   ```
+
+   Keep the `grep`: without it the command prints your passwords.
+
+   - **To use the rotation,** expect `OVPN_AUDIT_MAX_BYTES: "10485760"` and `OVPN_AUDIT_KEEP: "5"`, or your own values.
+   - **To switch it off,** put `OVPN_AUDIT_MAX_BYTES=0` in `.env` of the project directory and run the command again. It must print `OVPN_AUDIT_MAX_BYTES: "0"`. **If the line is missing or shows another value, stop and do not start anything.** A missing line means an old compose file (step 2). Another value usually comes from a variable of your shell, which wins over `.env`.
+
+### Upgrade
+
+**The master,** with the script. Add `--compose-file docker-compose.yaml --compose-file docker-compose.sync-proxy.yaml` to both commands on a master that runs the sync proxy:
+
+```bash
+sudo scripts/upgrade.sh --project-dir DIR --target-version v0.8.0 --dry-run
+sudo scripts/upgrade.sh --project-dir DIR --target-version v0.8.0
+```
+
+The script names its files with `-f`, so Compose does not read a `docker-compose.override.yaml`. If your two values are in such a file, they do not arrive. The rest is as in the [v0.7.4 section](#v073--v074-the-script-upgrades-a-sync-proxy-master): what to prepare, what to expect, the refusals and the stacks that are still upgraded by hand. For those, use the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master), with steps 1 to 7 above before its part D.
+
+**Then every slave,** after its own steps 1 to 7, both images together, with the two commands of the [v0.7.0 section](#v06x--v070-the-start-reads-the-transition-from-the-ca-file).
+
+**From v0.7.3 or v0.7.4** you can go straight to v0.8.0 in the same way (reasoned, not run). From an older version, read the sections in between first.
+
+Both images of a stack must be v0.8.0. A v0.7.5 panel beside a v0.8.0 `openvpn` container does not read the archives.
+
+**What the first start does.** Before OpenVPN starts, the container makes one round, for at most 30 seconds. An `audit.tsv` over the limit becomes one archive, whatever its size. An `audit.tsv` of the limit or less stays as it is. Archives beyond the number to keep are deleted.
+
+### After the start
+
+```bash
+"${DC[@]}" exec openvpn printenv OVPN_AUDIT_MAX_BYTES
+"${DC[@]}" logs openvpn | grep 'audit rotation:'
+```
+
+- **Rotation on:** the first prints the limit. The log has a line that starts with `audit rotation: on limit=10485760 keep=5 interval=60`.
+- **Rotation off:** the first prints `0`, and the log has the line `audit rotation: off`. Nothing is renamed or deleted from then on.
+
+Always name the one variable: `printenv` alone also prints passwords and tokens. This check confirms step 7. It does not replace it, because a first start with the rotation on has already deleted what it deletes.
+
+Every line of the rotation, what each failure means and what to do about it: [the hardening guide, step 5](docs/hardening/README.md#5-keep-the-logs-from-growing).
+
+### What to know when it runs
+
+- **The panel shows the live file and the newest archive, nothing older.** Up to 5 archives are on disk, but there is no screen for the others. From the two files it reads at most 2 MiB together, the live file first. A user whose last login is older than that has no "last login" in the panel.
+- **A live file that is not safe empties both views.** If `audit.tsv` is a link, a FIFO, a directory or has a second hard link, the panel shows no last login and no history, and does not read the archive either. If the newest reserved name is unsafe, the panel shows the live file only and does not look for an older archive. The panel log names the file and the reason.
+- **When a message tells you to move a file away, move it out of the audit directory.** Never give it a reserved name in there.
+- **`audit_append` PASS does not prove any of this.** It says that the hooks can open the file for appending. It says nothing about rotation, about how much history is kept, or about whether an event is safe on disk. Watch the lines `audit rotation:`, the free space and the free inodes yourself.
+- **About 60 MiB is the nominal size, not a hard limit:** 5 archives and the live file, 10 MiB each. An archive can be larger, because the check runs once a minute (`OVPN_LOG_ROTATE_INTERVAL`, 60 seconds) and because the first archive takes the whole old file.
+
+### Back to v0.7.5
+
+Keep the data as it is, and go back with both images: `git checkout v0.7.5`, then the rollback block of the [v0.7.4 section](#v073--v074-the-script-upgrades-a-sync-proxy-master), with `v0.7.5` in its `git checkout` line. On a master of one compose file, use the first block under [Rollback](#rollback) without its `mv` and `tar` lines. On a slave, check out `v0.7.5` and run the two commands of the v0.7.0 section.
+
+- The v0.7.5 panel shows only what is in `audit.tsv`. The archives stay on disk, untouched, and are not shown.
+- History that was deleted does not come back.
+- Nothing rotates `audit.tsv` on v0.7.5. If you had a host rule for it, put it back, and remove it again before you return to v0.8.0.
+- When you return to v0.8.0, step 3 also lists the archives that v0.8.0 made itself. You can leave those. They count towards the number to keep.
+
+### Restore the login history from a backup
+
+This replaces the audit directory with the one in a backup. It is for lost history only: **do not restore `state_master/`** (or the PKI) to get history back. That would undo bans, login locks and the admin audit trail, or users and certificates.
+
+1. Stop the writers: `"${DC[@]}" stop`.
+2. Name the archive, and look whether it holds the file. The command must print `audit_master/audit.tsv`:
+
+   ```bash
+   ARCHIVE=backups/pre-v0.8.0-<timestamp>.tar.gz
+   sudo tar -tzf "$ARCHIVE" | grep -Fx audit_master/audit.tsv
+   ```
+
+   This is the archive of `scripts/upgrade.sh`, on a master. For one from part A of the by-hand procedure, do step 3 only as far as the `mv`, then extract the audit directory alone as in its part F. On a slave the directory is `audit_slave`.
+3. Move the current directory to a **new name that nothing uses yet**, and unpack only the audit directory:
+
+   ```bash
+   ASIDE="audit_master.before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+   if sudo test -e "$ASIDE" || sudo test -L "$ASIDE"; then
+     echo "STOP: $ASIDE exists"
+   else
+     sudo mv -T audit_master "$ASIDE" && sudo tar -xzpf "$ARCHIVE" --numeric-owner -C . audit_master
+   fi
+   ```
+
+   **Never move it to an `audit_master.failed-upgrade` that is already there.** `mv` would put the directory inside the old one. The rollback text of `scripts/upgrade.sh` prints that fixed name: if you have such a directory from an earlier rollback, use a new name in its place.
+4. Start again: `"${DC[@]}" start`. The rotation applies to the restored files too: archives beyond the number to keep are deleted at this start. To keep them all, set `OVPN_AUDIT_KEEP` higher first, check it as in step 7, and use `up -d --force-recreate` with all the services of part D of the by-hand procedure in place of `start`.
+5. Check the history of a user in the panel. The directory you set aside has the events since the backup. Move it out of the project directory before you build an image again: `.dockerignore` does not name it, and it would go into the build.
+
+### What ran, and what did not
+
+- **Ran** on real Docker (29.7.2, Compose v5.4.0, x86_64), on the code of this release: the images on Alpine 3.24 and 3.23; the rotation, the deletion and the panel's reading of the live file and the newest archive, on a master and, in a reduced form, on a slave; unsafe files in both places. The events came from the shipped hook script. No VPN client logged in. The audit directory was a Docker volume in memory, not a directory of the host.
+- **Tried on dummy files only,** not on an install: the commands of steps 3 and 4 and of the restore. The `config` command of step 7 ran against the compose files of v0.7.5 and of v0.8.0: with the old ones the two lines are missing.
+- **Not run when this was written:** an upgrade from v0.7.5; the way back; a restore on a real stack; the rotation switched off on a running stack; a real full disk or quota; a host with an old kernel or an old seccomp profile; `linux/arm64`; the host fail2ban jail across a rename.
+
 ## v0.7.4 → v0.7.5: the script needs Compose v2.22.0
 
 **What changes for you.** `scripts/upgrade.sh` now checks your Compose version first, and two of its messages about the backup are corrected. The panel changes only in its version string. There is no data migration, no config change and no new file for any user. [RELEASE-v0.7.5.md](RELEASE-v0.7.5.md) has the full list of changes and limits.
@@ -942,7 +1106,7 @@ Status: shipped in v0.4.4. Nothing is deployed for you: these steps are yours to
 - **The hook user can spoil its own proof.** A process of the hook user can make a test fail or pass for a moment. It cannot write the record.
 - **A single fault under 2 minutes sends no message.** It is a FAIL of the check and a banner while it lasts.
 - **The proof opens the path the openvpn container is configured with; the panel reads the path it is configured with.** Nothing compares the two.
-- **An `OVPN_AUDIT_LOG` other than the default `/etc/openvpn/audit/audit.tsv` does not move the hooks' file, and should be removed.** OpenVPN gives a hook its own set of variables, so the hooks always write the default file. The probe opens that file, so its answer is true of the file that matters. The layout, the ban engine's reader and the older `rehash-probe` still follow the variable and the hooks do not. The start prints the line `audit probe: OVPN_AUDIT_LOG is set to <value>, but the connection hooks do not see that variable ...` when the two differ. Both shipped compose files set the variable to the default, so a shipped install has one path.
+- **An `OVPN_AUDIT_LOG` other than the default `/etc/openvpn/audit/audit.tsv` does not move the hooks' file, and should be removed.** OpenVPN gives a hook its own set of variables, so the hooks always write the default file. The probe opens that file, so its answer is true of the file that matters. The layout, the ban engine's reader and the older `rehash-probe` still follow the variable and the hooks do not. The start prints the line `audit probe: OVPN_AUDIT_LOG is set to <value>, but the connection hooks do not see that variable ...` when the two differ. Both shipped compose files set the variable to the default, so a shipped install has one path. From v0.8.0 the rotation too works on the default file only, as `nobody:nogroup`: it ignores `OVPN_AUDIT_LOG` and `OVPN_AUDIT_OWNER`, and the start prints a `WARNING` line when one of them is set to something else.
 - **With Telegram off nobody is pushed.** Somebody has to look.
 - **The last-login column and the login history carry no mark.** With the event file frozen they show old data, and the banner above the list is what says they are old. The tooltip and the empty history now say that new logins "may" be missing while the banner reports a fault.
 - **Not run by anybody:** a link, a FIFO or a socket at the path on a full production stack, a quota, slave mode and a full disk with both trees on one filesystem other than `tmpfs`.
@@ -952,7 +1116,7 @@ Status: shipped in v0.4.4. Nothing is deployed for you: these steps are yours to
 
 **Also in this release.**
 
-- **A directory at the event file's path no longer stops the start.** The layout step prints one line, `ERROR: audit event file: <path> exists and is not a regular file; the connection hooks cannot record events until it is moved away (the start continues)`, and goes on. A symbolic link at that path still stops the start, and so does an owner or mode the layout cannot set.
+- **A directory at the event file's path no longer stops the start.** The layout step prints one line, `ERROR: audit event file: <path> exists and is not a regular file; the connection hooks cannot record events until it is moved away (the start continues)`, and goes on. A symbolic link at that path still stops the start, and so does an owner or mode the layout cannot set. Move such a file or directory **out of** the audit directory: from v0.8.0 some names in there are reserved ([v0.7.5 → v0.8.0](#v075--v080-the-connection-log-is-rotated-by-default), warning 2).
 - **The first run of the write test is made in the foreground at the start**, under a 30 second limit, so the start can wait that long when the test hangs. It cannot stop the start.
 - **While `audit_append` is FAIL, the scheduled log carries no WARN line of another check.** On a FAIL verdict the scheduled run logs only the failed checks. A new panel beside an old `openvpn` container keeps the verdict at FAIL, so a WARN of another check does not reach the scheduled log until the pair is whole. The check asked by hand shows every line as before.
 - **An operator's own compose file without `init: true`** gets two orphan processes a minute instead of one (the write test's `timeout` leaves one, as the password probe's does). Keep `init: true` as the shipped files have it.
@@ -1366,7 +1530,8 @@ v0.1.1 adds a shared directory, `audit_master/` next to the compose file, mounte
 * The backup includes it, together with `easyrsa_master/` and `ccd_master/`.
 * If it is missing, the script creates it with mode 0755 before the backup, so the first start does not leave a surprise root-owned directory. The openvpn container sets its own owner and mode (700) on start.
 * The script never edits your compose file. If the compose file has no audit mount (`/etc/openvpn/audit` or `OVPN_AUDIT_PATH`) it prints a warning, and the upgrade goes on: login history will not persist until the v0.1.1 `docker-compose.yaml` is used.
-* Nothing rotates the file. See the README section on the audit log for retention.
+* **From v0.8.0 the file is rotated by default,** at 10 MiB, and only the 5 newest archives (`ovpn-admin-audit.v1.<stamp>Z`, beside it) are kept. Older history is deleted for good. Read [v0.7.5 → v0.8.0](#v075--v080-the-connection-log-is-rotated-by-default) before the first start of v0.8.0. Up to v0.7.5 nothing rotates it.
+* **When you move a file away, move it out of this directory.** Names that start with `ovpn-admin-audit.` belong to the product there.
 
 ## v0.1.0 → v0.1.1
 
@@ -1480,7 +1645,7 @@ Status: release candidate. v0.1.4 is not tagged or published yet. The steps belo
    The backup from `scripts/upgrade.sh` already includes `audit_master/`.
 6. **Optional ban settings** (all have defaults; no setting is required): `OVPN_BAN_ENABLED` (`true`), `OVPN_BAN_MAXRETRY` (`3`), `OVPN_BAN_FINDTIME` (`600`), `OVPN_BAN_BANTIME` (`3600`), `OVPN_BAN_IGNOREIP`, `OVPN_BAN_REQUIRED` (`false`), `OVPN_BAN_IPV6_REQUIRED` (`true`), `OVPN_SERVER_PORT` (`1194`). The full table is in [RELEASE-v0.1.4.md](RELEASE-v0.1.4.md#configuration). `OVPN_BAN_IPV6_REQUIRED=false` is the only way to run IPv6 without IPv6 bans, and it prints a warning on every start.
 7. **Restarts clear the bans but re-derive recent ones.** At start, the ban rules, the ban chains and `bans.tsv` are emptied. Then the engine re-reads `openvpn.log` and bans again any source that still has `OVPN_BAN_MAXRETRY` failures inside `OVPN_BAN_FINDTIME`. Measured in QA: a restart within the findtime banned the same address again 9 seconds later. After the findtime has passed, nothing is banned.
-8. **Log growth:** `openvpn.log` and `fail2ban.log` are rotated past `OVPN_LOG_MAX_BYTES` (10 MiB) and keep `OVPN_LOG_KEEP` (3) copies, checked every `OVPN_LOG_ROTATE_INTERVAL` (60 s). Worst case per log with the defaults: 40 MiB plus one minute of log. `audit.tsv` is not rotated; manage it as before (see the README audit log section).
+8. **Log growth:** `openvpn.log` and `fail2ban.log` are rotated past `OVPN_LOG_MAX_BYTES` (10 MiB) and keep `OVPN_LOG_KEEP` (3) copies, checked every `OVPN_LOG_ROTATE_INTERVAL` (60 s). Worst case per log with the defaults: 40 MiB plus one minute of log. `audit.tsv` is not rotated in v0.1.4 (it is from v0.8.0 on).
 9. **Check the ban engine after the start:**
    ```bash
    docker compose -p openvpn-master exec -T openvpn fail2ban-client status ovpn-admin
@@ -1763,13 +1928,14 @@ Never use `down -v` and never delete `easyrsa_master/` (it holds your CA) or `au
 
 `scripts/upgrade.sh` never rolls back by itself. On a failure after the backup it prints the steps for your stack, with your paths filled in.
 
-**The two blocks below also restore the data from the backup. After an upgrade to v0.5.0 or newer, do that only if the data itself is damaged.** If the data is good, keep it, and use the rollback in the section of the version you upgraded to. For v0.7.4 and v0.7.5 on a master that runs the sync proxy, that is the rollback of [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master). For those versions on a master of one compose file, it is the first block below without its `mv` and `tar` lines. If you came from v0.4.4 or older, read step 13 of [v0.4.4 → v0.5.0](#v044--v050) first: that archive does not hold the server key.
+**The two blocks below also restore the data from the backup. After an upgrade to v0.5.0 or newer, do that only if the data itself is damaged.** If the data is good, keep it, and use the rollback in the section of the version you upgraded to. For v0.7.4 and v0.7.5 on a master that runs the sync proxy, that is the rollback of [v0.7.3 → v0.7.4](#v073--v074-the-script-upgrades-a-sync-proxy-master). For those versions on a master of one compose file, it is the first block below without its `mv` and `tar` lines. For v0.8.0 it is [Back to v0.7.5](#back-to-v075), and to bring back login history alone, [Restore the login history from a backup](#restore-the-login-history-from-a-backup). If you came from v0.4.4 or older, read step 13 of [v0.4.4 → v0.5.0](#v044--v050) first: that archive does not hold the server key.
 
 Before you start:
 
 * **Work in the project directory, in one shell,** with your variables in `.env`: `sudo` drops exported variables.
 * **The archive is `backups/pre-<target version>-<timestamp>.tar.gz`.** The target version is the one you upgraded to, as given with `--target-version`: a run to v0.7.5 makes `backups/pre-v0.7.5-<timestamp>.tar.gz`. The last line of the upgrade prints the exact name (`Upgrade to v0.7.5 finished. Backup kept at: ...`), and after a failure the rollback text does (`The backup is: ...`). `backups/` belongs to root: if you no longer have that line, use `sudo ls backups`.
 * **`<previous tag or commit>`** is the version you noted before the upgrade.
+* **The names `*.failed-upgrade` must be free.** Run `ls -d ./*.failed-upgrade` first. If it prints a name, an earlier rollback left that directory. **Never move into it:** `mv` would put the new directory inside the old one. Use a name that nothing uses yet in the `mv` line, for example `audit_master.failed-upgrade-2`. The same holds for the `mv` lines that the script prints, and for those of the v0.6.0 section.
 * The `mv` line needs no `sudo` when you own the project directory. If you do not, put `sudo` in front of each `mv`. Leave out the `audit_master` move if your compose file does not mount it.
 
 **A master started from `docker-compose.yaml` alone:**

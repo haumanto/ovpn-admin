@@ -7,10 +7,13 @@
 #                                       password hash could not be raised to cost 12 at a login. Made here, never by the hook: a real
 #                                       directory of the hooks' owner, 0700, a symbolic link refused. The panel reads it through its
 #                                       read-only mount of this tree and never writes it.
+#       ovpn-admin-audit.v1.<stamp>Z    archives of audit.tsv, made by a rename and deleted by the rotation (audit-rotate.sh), which works as
+#                                       the hooks' owner in /etc/openvpn/audit only. Never made, checked or re-owned here. The names are
+#                                       reserved: <stamp> is <YYYYMMDD>T<hhmmss>, in UTC.
 #                                       Nothing else lives here but the transient .audit-probe: the write test of the append probe
 #                                       (audit-probe.sh) makes it beside the event file as the hooks' owner, 4096 bytes, and removes it
-#                                       at once. A compromised VPN process can only write its own event file and its own reports. The
-#                                       state tree below is not touched by any of it.
+#                                       at once. A compromised VPN process can only write its own event file, the archives and its own
+#                                       reports. The state tree below is not touched by any of it.
 #   state tree      (OVPN_STATE_DIR, default /var/lib/ovpn-admin)             root:root 0700
 #       openvpn.log                     OpenVPN log (opened by root before OpenVPN drops privileges), read by fail2ban
 #       bans.tsv, bans-history.tsv      ban list and offence history (+ .lock, .removals, .caphits, .boot made by ovpn-ban.sh)

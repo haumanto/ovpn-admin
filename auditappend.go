@@ -133,7 +133,7 @@ type auditTextRow struct{ reason, fix string }
 const (
 	auditFixFreeSpace = "free space in the host directory mounted as the audit directory"
 	auditFixQuota     = "raise the quota or free space in the host's audit directory"
-	auditFixMoveAway  = "move it away on the host; the hooks make the file at the next event"
+	auditFixMoveAway  = "move it out of the audit directory: it has reserved names; the next event makes a file"
 	auditFixByHand    = "run the write test by hand as the README says ('audit-probe'); it prints the error"
 	auditFixRestart   = "restart the openvpn container, which makes the directory"
 	auditFixWritable  = "mount the audit directory writable in the openvpn container"
@@ -148,7 +148,7 @@ var auditAppendStrongRows = map[string]auditTextRow{
 	"eacces":  {"permission denied", "restart the openvpn container, which sets owner and mode of the file and its directory"},
 	"eperm":   {auditReasonEperm, "on the host, remove the immutable flag from the file or its directory (chattr -i)"},
 	"erofs":   {"read-only file system", auditFixWritable},
-	"eisdir":  {"it is a directory", "move the directory away on the host; the hooks make the file at the next event"},
+	"eisdir":  {"it is a directory", "move the directory out of the audit directory, which has reserved names; the next event makes the file"},
 	"enotdir": {"a path part is not a directory", "on the host, make the audit directory's path a directory again; a restart before that fails"},
 	"enospc":  {"it is absent and cannot be made: no space or no free inode", auditFixFreeSpace},
 	"edquot":  {"it is absent and cannot be made: disk quota exceeded", auditFixQuota},
@@ -157,7 +157,7 @@ var auditAppendStrongRows = map[string]auditTextRow{
 // test 1, the weak class: the probe's stricter flags refused the path, or it cannot know what the hook's own mkdir would do, or
 // the errno is unknown
 var auditAppendWeakRows = map[string]auditTextRow{
-	"eloop":  {"it is a symbolic link", "move it away on the host; the hooks make the file at the next event; a restart before that fails"},
+	"eloop":  {"it is a symbolic link", "move it out of the audit directory: it has reserved names; a restart fails until then; a new file is made"},
 	"notreg": {"it is not a regular file", auditFixMoveAway},
 	"enxio":  {"it is a FIFO with no reader, or a socket", auditFixMoveAway},
 	"enoent": {"its directory does not exist", auditFixRestart},
