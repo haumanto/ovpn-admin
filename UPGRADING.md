@@ -792,7 +792,7 @@ A bad value stops the container at the start, with an `ERROR` line that names th
 Do this on the master and on each slave, each in its own project directory. Do not start v0.8.0 before the last step is good. The commands are for GNU tools, as on Debian, Ubuntu and CentOS.
 
 1. **Note your version and make a backup of your own.** `git describe --tags --always` prints the version. Do not rely on the backup of `scripts/upgrade.sh` for this step: it is taken while the stack runs, so it is not a quiet copy; it does not cover a slave; and it does not hold `state_master/`. Take one with part A of the [by-hand procedure](#by-hand-upgrade-of-a-multi-file-master), which includes the state directory and compares the archive with the live files. For a quiet copy, stop the stack after its step 3 (`"${DC[@]}" stop`) and start it again after its step 5 (`"${DC[@]}" start`): the VPN is down in between. On a slave use its own project name and files. Keep the archive on another host: it holds the CA key.
-2. **Check out the release:** `git fetch --tags && git checkout v0.8.0`. **Use its compose files.** If you keep a compose file of your own, add these two lines to the `environment` block of its `openvpn` service:
+2. **Check out the release:** `git fetch --tags && git checkout v0.8.0`. This needs the published tag `v0.8.0`: if `git` does not know it, the release is not out yet, so stop here. **Use its compose files.** If you keep a compose file of your own, add these two lines to the `environment` block of its `openvpn` service:
 
    ```yaml
          OVPN_AUDIT_MAX_BYTES: "${OVPN_AUDIT_MAX_BYTES:-10485760}"
@@ -857,7 +857,7 @@ The script names its files with `-f`, so Compose does not read a `docker-compose
 
 Both images of a stack must be v0.8.0. A v0.7.5 panel beside a v0.8.0 `openvpn` container does not read the archives.
 
-**What the first start does.** Before OpenVPN starts, the container makes one round, for at most 30 seconds. An `audit.tsv` over the limit becomes one archive, whatever its size. An `audit.tsv` of the limit or less stays as it is. Archives beyond the number to keep are deleted.
+**What the first start does.** Before OpenVPN starts, the container makes one round, for at most 30 seconds. An `audit.tsv` over the limit becomes one archive, whatever its size. An `audit.tsv` of the limit or less stays as it is. Archives beyond the number to keep are deleted. The panel can answer `/ping` before the VPN is up: `/ping` is the panel's own health, not the VPN's. `scripts/upgrade.sh` waits for the management interface of `openvpn` first and starts the panel after that.
 
 ### After the start
 
@@ -920,9 +920,18 @@ This replaces the audit directory with the one in a backup. It is for lost histo
 
 ### What ran, and what did not
 
-- **Ran** on real Docker (29.7.2, Compose v5.4.0, x86_64), on the code of this release: the images on Alpine 3.24 and 3.23; the rotation, the deletion and the panel's reading of the live file and the newest archive, on a master and, in a reduced form, on a slave; unsafe files in both places. The events came from the shipped hook script. No VPN client logged in. The audit directory was a Docker volume in memory, not a directory of the host.
-- **Tried on dummy files only,** not on an install: the commands of steps 3 and 4 and of the restore. The `config` command of step 7 ran against the compose files of v0.7.5 and of v0.8.0: with the old ones the two lines are missing.
-- **Not run when this was written:** an upgrade from v0.7.5; the way back; a restore on a real stack; the rotation switched off on a running stack; a real full disk or quota; a host with an old kernel or an old seccomp profile; `linux/arm64`; the host fail2ban jail across a rename.
+QA ran this release at commit `c1a51f1` on real Docker 29.10.2 with Compose v5.4.0, on x86_64, in a test lab with the project directory on ext4 (card `t_e6b318fc`).
+
+- **Ran, on a master of one compose file:**
+  - steps 2 to 5 and step 7 as written, but step 2 with the commit in place of the tag, which did not exist yet;
+  - the upgrade from v0.7.5 with `scripts/upgrade.sh`, as root and with `--yes`: with an `audit.tsv` over the limit, with one under it, with `OVPN_AUDIT_MAX_BYTES=0`, and with an old compose file, where the `0` in `.env` did nothing, as warning 5 says;
+  - the way back to v0.7.5 with the data kept;
+  - the restore of the login history, once, from the backup of the script, with an old `audit_master.failed-upgrade` in place.
+- **Ran, on a master and on a slave:** the rotation, the deletion, the rotation switched off, the panel's reading, and unsafe files in place of the log. The slave also went to v0.7.5 and back on the same data, with images made beforehand and not with the documented commands.
+- **Ran, on the images on Alpine 3.24 and 3.23:** the rotation, and a container killed while events were written.
+- **Real VPN clients** logged in before and after rotations, on both roles. On the master, one stayed connected across a rotation, and each of its events was kept once.
+- **Not run, of the steps above:** part A of the by-hand procedure for step 1 (QA made a plain `tar`); the host jail commands of step 6; the script as a user who is not root, with its question answered in a terminal; the upgrade of a slave from v0.7.5 with the documented commands; the upgrade of a master with the sync proxy; the by-hand procedure to v0.8.0, and a restore from its archive; a `docker-compose.override.yaml` with the script; an upgrade straight from v0.7.3 or v0.7.4.
+- **Not run, of the hosts:** `linux/arm64`; an old kernel, an old Docker or an old seccomp profile (`status=unsupported` ran only with a made-up profile that refuses the rename); a real full disk or quota; a power loss; a host outside the lab, or another disk file system such as XFS, btrfs or NFS; the host fail2ban jail across a rename, which stays unsupported.
 
 ## v0.7.4 → v0.7.5: the script needs Compose v2.22.0
 

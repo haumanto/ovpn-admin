@@ -1,6 +1,6 @@
 # v0.8.0: the connection log is rotated by default, and old login history is deleted
 
-Status: text for v0.8.0, written before the release tests.
+Status: final text for v0.8.0, written after the release tests and before the release. It is not a release approval.
 
 The connection log `audit.tsv` no longer grows without limit. The `openvpn` container now rotates it at 10 MiB and keeps the 5 newest archives. The panel reads the live file and the newest archive. **This is on by default, and history older than the kept archives is deleted for good. Read the seven warnings below before you start v0.8.0.**
 
@@ -78,15 +78,25 @@ On a master with the sync proxy, add `--compose-file docker-compose.yaml --compo
 
 ## What was tested
 
-- **The test suites,** on the code of this release, before the docs and the texts of `audit_append` changed. The main suite on Alpine 3.24: 1377 tests pass, 48 are skipped, and 1 fails. That one fails on v0.7.5's code too: its test setup does not work on Alpine. The suite of `openvpn-user`, on Alpine 3.24 and 3.23: 97 pass, none fails, 1 is skipped because it is a helper and not a test.
-- **Real containers,** on x86_64 with Docker 29.7.2: the images on Alpine 3.24 and on 3.23; the rotation and the deletion; the panel's reading through its read-only mount; links, FIFOs and other unsafe files in both places; a file system with no free inode. This ran on a master, and in a reduced form on a slave. The shipped hook script wrote the events.
+The release tests ran at commit `c1a51f1`. Only this note and `UPGRADING.md` were updated after that, with the results.
 
-## Not covered when this note was written
+**All 16 acceptance criteria of QA passed on real Docker** (29.10.2, Compose v5.4.0, x86_64, in a test lab). QA's result is PASS-WITH-FINDINGS. That is a test result, not a release approval.
 
-- An upgrade from v0.7.5, the way back, and a restore from a backup, on a real stack.
-- The rotation switched off on a running stack.
-- A login of a real VPN client during a rotation.
-- Hosts with an old kernel or an old seccomp profile, a real full disk and a real quota.
-- `linux/arm64`: not run.
-- The host fail2ban jail across a rename. This is why it is not supported.
-- CI does not run the tests of `openvpn-user`, where the rotation lives. They were run by hand.
+- **On a master and on a slave:** the defaults, the rotation at the limit, the deletion, the off switch, what the panel shows, unsafe files in place of the log, and v0.7.5 started again on the data of v0.8.0.
+- **On the default image (Alpine 3.24) and on the Alpine 3.23 image:** the rotation, 2,400 events from 8 writers with none lost, a container killed in the middle of the work, and the user that the command works as.
+- **Upgrade and way back, on a master:** from v0.7.5 with `scripts/upgrade.sh`, with a log over the limit, with one under it, and with the rotation switched off; back to v0.7.5; and the restore of the login history from the backup of the script.
+- **Real VPN clients** logged in before and after rotations. One stayed connected across a rotation, and each of its events was kept once. The 2,400 events above came from the shipped hook script, not from logins.
+- **The main test suite,** on Alpine 3.24 with easy-rsa: 1385 tests pass, 1 fails, 40 are skipped. The one that fails is `TestAuditT5_ACommandThatRunsTooLongIsNoanswerTwice`. It is an old fault of the test setup on the Alpine test images: it fails on v0.7.5 too, and it passes on Debian. It is not a fault of this release. On Alpine 3.23 a second test fails, on v0.7.5 too, because that test image has an older easy-rsa than the panel image; with the panel's easy-rsa it passes.
+- **The suite of `openvpn-user`,** on Alpine 3.24 and 3.23: 97 pass, none fails, 1 is skipped because it is a helper and not a test.
+
+## Not covered by the release tests
+
+- **`linux/arm64`.** Everything ran on x86_64.
+- **An old kernel, an old Docker or an old seccomp profile.** `status=unsupported` was tested only with a made-up seccomp profile that refuses the rename.
+- **A real full disk, a real quota, and a power loss.** An earlier test round only used up the inodes of a small file system in memory.
+- **A host outside the test lab.** The audit directory was on ext4. Other file systems, such as XFS, btrfs and NFS, were not tried.
+- **Some upgrade paths:** a slave from v0.7.5 with the documented commands, a master with the sync proxy, and the by-hand procedure to v0.8.0.
+- **The host fail2ban jail across a rename.** The tests checked only that the documents call it unsupported and that the off switch works. It stays unsupported while the rotation is on, and so does a jail that you edited yourself.
+- **Client re-hash with real clients, Telegram messages, and the ban engine, across a rotation.**
+- **Images from the registry.** The tests used images built from the source. No signature and no SBOM was made or checked.
+- **CI does not run the tests of `openvpn-user`,** where the rotation lives. They were run by hand.
